@@ -2,15 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/40285824): Remove this and convert code to safer constructs.
-#pragma allow_unsafe_buffers
-#endif
-
 #include "chrome/browser/ui/extensions/extension_action_view_controller.h"
 
 #include <stddef.h>
 
+#include <array>
 #include <memory>
 
 #include "base/command_line.h"
@@ -19,19 +15,19 @@
 #include "base/run_loop.h"
 #include "base/strings/stringprintf.h"
 #include "base/strings/utf_string_conversions.h"
-#include "chrome/browser/extensions/api/extension_action/extension_action_api.h"
 #include "chrome/browser/extensions/api/side_panel/side_panel_service.h"
 #include "chrome/browser/extensions/chrome_test_extension_loader.h"
+#include "chrome/browser/extensions/extension_action_dispatcher.h"
 #include "chrome/browser/extensions/extension_action_runner.h"
 #include "chrome/browser/extensions/extension_action_test_util.h"
-#include "chrome/browser/extensions/extension_service.h"
 #include "chrome/browser/extensions/extension_util.h"
 #include "chrome/browser/extensions/load_error_reporter.h"
+#include "chrome/browser/extensions/permissions/permissions_updater.h"
 #include "chrome/browser/extensions/permissions/scripting_permissions_modifier.h"
 #include "chrome/browser/extensions/permissions/site_permissions_helper.h"
+#include "chrome/browser/extensions/scoped_test_mv2_enabler.h"
 #include "chrome/browser/extensions/test_extension_system.h"
 #include "chrome/browser/extensions/user_script_listener.h"
-#include "chrome/browser/ui/extensions/extension_action_test_helper.h"
 #include "chrome/browser/ui/extensions/extensions_container.h"
 #include "chrome/browser/ui/extensions/icon_with_badge_image_source.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
@@ -48,8 +44,8 @@
 #include "content/public/test/browser_test.h"
 #include "extensions/browser/extension_action.h"
 #include "extensions/browser/extension_action_manager.h"
+#include "extensions/browser/extension_registrar.h"
 #include "extensions/browser/extension_registry.h"
-#include "extensions/browser/extension_system.h"
 #include "extensions/browser/permissions_manager.h"
 #include "extensions/browser/test_extension_registry_observer.h"
 #include "extensions/common/api/extension_action/action_info.h"
@@ -105,7 +101,7 @@ class ExtensionActionViewControllerBrowserTest : public InProcessBrowserTest {
                                 bool wants_to_run) {
     action->SetIsVisible(
         sessions::SessionTabHelper::IdForTab(web_contents).id(), wants_to_run);
-    extensions::ExtensionActionAPI::Get(browser()->profile())
+    extensions::ExtensionActionDispatcher::Get(browser()->profile())
         ->NotifyChange(action, web_contents, browser()->profile());
   }
 
@@ -129,6 +125,11 @@ class ExtensionActionViewControllerBrowserTest : public InProcessBrowserTest {
                                                            {});
   }
 
+  void GrantActivePermissions(const extensions::Extension* extension) {
+    extensions::PermissionsUpdater(browser()->profile())
+        .GrantActivePermissions(extension);
+  }
+
   scoped_refptr<const extensions::Extension>
   CreateAndAddExtensionWithGrantedHostPermissions(
       const std::string& name,
@@ -142,23 +143,27 @@ class ExtensionActionViewControllerBrowserTest : public InProcessBrowserTest {
             .Build();
 
     if (!permissions.empty()) {
-      extension_service()->GrantPermissions(extension.get());
+      GrantActivePermissions(extension.get());
     }
 
-    extension_service()->AddExtension(extension.get());
+    extension_registrar()->AddExtension(extension.get());
     return extension;
   }
 
-  extensions::ExtensionService* extension_service() {
-    return extensions::ExtensionSystem::Get(browser()->profile())
-        ->extension_service();
+  extensions::ExtensionRegistrar* extension_registrar() {
+    return extensions::ExtensionRegistrar::Get(browser()->profile());
   }
+
   ToolbarActionsModel* toolbar_model() {
     return ToolbarActionsModel::Get(browser()->profile());
   }
 
   ExtensionsToolbarContainer* container() {
     return browser()->GetBrowserView().toolbar()->extensions_container();
+  }
+
+  extensions::SidePanelService* side_panel_service() {
+    return extensions::SidePanelService::Get(browser()->profile());
   }
 
   // The standard size associated with a toolbar action view.
@@ -334,8 +339,8 @@ IN_PROC_BROWSER_TEST_P(ExtensionActionViewControllerFeatureRolloutBrowserTest,
           .AddHostPermission("https://www.google.com/*")
           .Build();
 
-  extension_service()->GrantPermissions(extension.get());
-  extension_service()->AddExtension(extension.get());
+  GrantActivePermissions(extension.get());
+  extension_registrar()->AddExtension(extension.get());
   extensions::ScriptingPermissionsModifier permissions_modifier(
       browser()->profile(), extension);
   permissions_modifier.SetWithholdHostPermissions(true);
@@ -435,9 +440,12 @@ enum class PermissionType {
   kExplicitHost,
 };
 
+// TODO(crbug.com/40857680): This test used to be parameterized for
+// PermissionType. However, parent class needs to parameterize the test for
+// feature kExtensionsMenuAccessControl. Once feature is fully rolled out, we
+// can go back to testing::WithParamInterface<PermissionType>.
 class ExtensionActionViewControllerGrayscaleTest
-    : public ExtensionActionViewControllerBrowserTest,
-      public testing::WithParamInterface<PermissionType> {
+    : public ExtensionActionViewControllerFeatureRolloutBrowserTest {
  public:
   enum class ActionState {
     kEnabled,
@@ -527,141 +535,145 @@ ExtensionActionViewControllerGrayscaleTest::GetPageAccess(
   }
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    ,
-    ExtensionActionViewControllerGrayscaleTest,
-    ::testing::Values(PermissionType::kScriptableHost,
-                      PermissionType::kExplicitHost),
-    [](const testing::TestParamInfo<PermissionType>& info) {
-      switch (info.param) {
-        case PermissionType::kScriptableHost:
-          return "ScriptableHost";
-        case PermissionType::kExplicitHost:
-          return "ExplicitHost";
-      }
-    });
+INSTANTIATE_TEST_SUITE_P(,
+                         ExtensionActionViewControllerGrayscaleTest,
+                         testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "FeatureEnabled"
+                                             : "FeatureDisabled";
+                         });
 
 // Tests the behavior for icon grayscaling.
 IN_PROC_BROWSER_TEST_P(ExtensionActionViewControllerGrayscaleTest,
-                       GrayscaleIcon_ExplicitHosts) {
+                       GrayscaleIcon) {
   Init();
 
-  // Create an extension with google.com as either an explicit or scriptable
-  // host permission.
-  PermissionType permission_type = GetParam();
-  std::string host_permission = "https://www.google.com/*";
-  scoped_refptr<const extensions::Extension> extension =
-      CreateExtension(permission_type, host_permission);
-  extension_service()->GrantPermissions(extension.get());
-  extension_service()->AddExtension(extension.get());
+  bool is_feature_enabled = GetParam();
+  static constexpr PermissionType permission_types[] = {
+      PermissionType::kScriptableHost, PermissionType::kExplicitHost};
 
-  extensions::ScriptingPermissionsModifier permissions_modifier(
-      browser()->profile(), extension);
-  permissions_modifier.SetWithholdHostPermissions(true);
-  const GURL kHasPermissionUrl("https://www.google.com/");
-  const GURL kNoPermissionsUrl("https://www.chromium.org/");
+  for (auto permission_type : permission_types) {
+    // Create an extension with google.com as either an explicit or scriptable
+    // host permission.
+    std::string host_permission = "https://www.google.com/*";
+    scoped_refptr<const extensions::Extension> extension =
+        CreateExtension(permission_type, host_permission);
+    GrantActivePermissions(extension.get());
+    extension_registrar()->AddExtension(extension.get());
 
-  // Make sure UserScriptListener doesn't hold up the navigation.
-  extensions::ExtensionsBrowserClient::Get()
-      ->GetUserScriptListener()
-      ->TriggerUserScriptsReadyForTesting(browser()->profile());
+    extensions::ScriptingPermissionsModifier permissions_modifier(
+        browser()->profile(), extension);
+    permissions_modifier.SetWithholdHostPermissions(true);
+    const GURL kHasPermissionUrl("https://www.google.com/");
+    const GURL kNoPermissionsUrl("https://www.chromium.org/");
 
-  // Load up a page that we will navigate for the different test cases.
-  AddTab(browser(), GURL("about:blank"));
+    // Make sure UserScriptListener doesn't hold up the navigation.
+    extensions::ExtensionsBrowserClient::Get()
+        ->GetUserScriptListener()
+        ->TriggerUserScriptsReadyForTesting(browser()->profile());
 
-  static constexpr struct {
-    ActionState action_state;
-    PageAccessStatus page_access;
-    Coloring expected_coloring;
-    BlockedDecoration expected_blocked_decoration;
-  } test_cases[] = {
-      {ActionState::kEnabled, PageAccessStatus::kNone, Coloring::kFull,
-       BlockedDecoration::kNotPainted},
-      {ActionState::kEnabled, PageAccessStatus::kWithheld, Coloring::kFull,
-       BlockedDecoration::kNotPainted},
-      {ActionState::kEnabled, PageAccessStatus::kBlocked, Coloring::kFull,
-       BlockedDecoration::kPainted},
-      {ActionState::kEnabled, PageAccessStatus::kGranted, Coloring::kFull,
-       BlockedDecoration::kNotPainted},
+    // Load up a page that we will navigate for the different test cases.
+    AddTab(browser(), GURL("about:blank"));
 
-      {ActionState::kDisabled, PageAccessStatus::kNone, Coloring::kGrayscale,
-       BlockedDecoration::kNotPainted},
-      {ActionState::kDisabled, PageAccessStatus::kWithheld, Coloring::kFull,
-       BlockedDecoration::kNotPainted},
-      {ActionState::kDisabled, PageAccessStatus::kBlocked, Coloring::kFull,
-       BlockedDecoration::kPainted},
-      {ActionState::kDisabled, PageAccessStatus::kGranted, Coloring::kFull,
-       BlockedDecoration::kNotPainted},
-  };
+    // Note: Action can only have a blocked decoration if the feature is
+    // disabled.
+    struct TestCases {
+      ActionState action_state;
+      PageAccessStatus page_access;
+      Coloring expected_coloring;
+      BlockedDecoration expected_blocked_decoration;
+    };
+    static auto test_cases = std::to_array<TestCases>({
+        {ActionState::kEnabled, PageAccessStatus::kNone, Coloring::kFull,
+         BlockedDecoration::kNotPainted},
+        {ActionState::kEnabled, PageAccessStatus::kWithheld, Coloring::kFull,
+         BlockedDecoration::kNotPainted},
+        {ActionState::kEnabled, PageAccessStatus::kBlocked, Coloring::kFull,
+         is_feature_enabled ? BlockedDecoration::kNotPainted
+                            : BlockedDecoration::kPainted},
+        {ActionState::kEnabled, PageAccessStatus::kGranted, Coloring::kFull,
+         BlockedDecoration::kNotPainted},
 
-  ExtensionActionViewController* const controller =
-      GetViewControllerForId(extension->id());
-  ASSERT_TRUE(controller);
-  content::WebContents* web_contents = GetActiveWebContents();
-  extensions::ExtensionAction* extension_action =
-      extensions::ExtensionActionManager::Get(browser()->profile())
-          ->GetExtensionAction(*extension);
-  extensions::ExtensionActionRunner* action_runner =
-      extensions::ExtensionActionRunner::GetForWebContents(web_contents);
-  int tab_id = sessions::SessionTabHelper::IdForTab(web_contents).id();
+        {ActionState::kDisabled, PageAccessStatus::kNone, Coloring::kGrayscale,
+         BlockedDecoration::kNotPainted},
+        {ActionState::kDisabled, PageAccessStatus::kWithheld, Coloring::kFull,
+         BlockedDecoration::kNotPainted},
+        {ActionState::kDisabled, PageAccessStatus::kBlocked, Coloring::kFull,
+         is_feature_enabled ? BlockedDecoration::kNotPainted
+                            : BlockedDecoration::kPainted},
+        {ActionState::kDisabled, PageAccessStatus::kGranted, Coloring::kFull,
+         BlockedDecoration::kNotPainted},
+    });
 
-  for (size_t i = 0; i < std::size(test_cases); ++i) {
-    SCOPED_TRACE(
-        base::StringPrintf("Running test case %d", static_cast<int>(i)));
-    const auto& test_case = test_cases[i];
+    ExtensionActionViewController* const controller =
+        GetViewControllerForId(extension->id());
+    ASSERT_TRUE(controller);
+    content::WebContents* web_contents = GetActiveWebContents();
+    extensions::ExtensionAction* extension_action =
+        extensions::ExtensionActionManager::Get(browser()->profile())
+            ->GetExtensionAction(*extension);
+    extensions::ExtensionActionRunner* action_runner =
+        extensions::ExtensionActionRunner::GetForWebContents(web_contents);
+    int tab_id = sessions::SessionTabHelper::IdForTab(web_contents).id();
 
-    // Set up the proper state for the test case.
-    switch (test_case.page_access) {
-      case PageAccessStatus::kNone: {
-        NavigateAndCommitActiveTab(kNoPermissionsUrl);
-        // Page access should be denied; verify.
-        extensions::PermissionsData::PageAccess page_access =
-            GetPageAccess(web_contents, extension, permission_type);
-        EXPECT_EQ(extensions::PermissionsData::PageAccess::kDenied,
-                  page_access);
-        break;
+    for (size_t i = 0; i < std::size(test_cases); ++i) {
+      SCOPED_TRACE(
+          base::StringPrintf("Running test case %d", static_cast<int>(i)));
+      const auto& test_case = test_cases[i];
+
+      // Set up the proper state for the test case.
+      switch (test_case.page_access) {
+        case PageAccessStatus::kNone: {
+          NavigateAndCommitActiveTab(kNoPermissionsUrl);
+          // Page access should be denied; verify.
+          extensions::PermissionsData::PageAccess page_access =
+              GetPageAccess(web_contents, extension, permission_type);
+          EXPECT_EQ(extensions::PermissionsData::PageAccess::kDenied,
+                    page_access);
+          break;
+        }
+        case PageAccessStatus::kWithheld: {
+          NavigateAndCommitActiveTab(kHasPermissionUrl);
+          // Page access should already be withheld; verify.
+          extensions::PermissionsData::PageAccess page_access =
+              GetPageAccess(web_contents, extension, permission_type);
+          EXPECT_EQ(extensions::PermissionsData::PageAccess::kWithheld,
+                    page_access);
+          break;
+        }
+        case PageAccessStatus::kBlocked:
+          // Navigate to a page where the permission is currently withheld and
+          // try to inject a script.
+          NavigateAndCommitActiveTab(kHasPermissionUrl);
+          action_runner->RequestScriptInjectionForTesting(
+              extension.get(), extensions::mojom::RunLocation::kDocumentIdle,
+              base::DoNothing());
+          break;
+        case PageAccessStatus::kGranted:
+          // Grant the withheld requested permission and navigate there.
+          permissions_modifier.GrantHostPermission(kHasPermissionUrl);
+          NavigateAndCommitActiveTab(kHasPermissionUrl);
+          break;
       }
-      case PageAccessStatus::kWithheld: {
-        NavigateAndCommitActiveTab(kHasPermissionUrl);
-        // Page access should already be withheld; verify.
-        extensions::PermissionsData::PageAccess page_access =
-            GetPageAccess(web_contents, extension, permission_type);
-        EXPECT_EQ(extensions::PermissionsData::PageAccess::kWithheld,
-                  page_access);
-        break;
+
+      // Enable or disable the action based on the test case.
+      extension_action->SetIsVisible(
+          tab_id, test_case.action_state == ActionState::kEnabled);
+
+      std::unique_ptr<IconWithBadgeImageSource> image_source =
+          controller->GetIconImageSourceForTesting(web_contents, view_size());
+      EXPECT_EQ(test_case.expected_coloring == Coloring::kGrayscale,
+                image_source->grayscale());
+      EXPECT_EQ(
+          test_case.expected_blocked_decoration == BlockedDecoration::kPainted,
+          image_source->paint_blocked_actions_decoration());
+
+      // Clean up permissions state.
+      if (test_case.page_access == PageAccessStatus::kGranted) {
+        permissions_modifier.RemoveGrantedHostPermission(kHasPermissionUrl);
       }
-      case PageAccessStatus::kBlocked:
-        // Navigate to a page where the permission is currently withheld and
-        // try to inject a script.
-        NavigateAndCommitActiveTab(kHasPermissionUrl);
-        action_runner->RequestScriptInjectionForTesting(
-            extension.get(), extensions::mojom::RunLocation::kDocumentIdle,
-            base::DoNothing());
-        break;
-      case PageAccessStatus::kGranted:
-        // Grant the withheld requested permission and navigate there.
-        permissions_modifier.GrantHostPermission(kHasPermissionUrl);
-        NavigateAndCommitActiveTab(kHasPermissionUrl);
-        break;
+      action_runner->ClearInjectionsForTesting(*extension);
     }
-
-    // Enable or disable the action based on the test case.
-    extension_action->SetIsVisible(
-        tab_id, test_case.action_state == ActionState::kEnabled);
-
-    std::unique_ptr<IconWithBadgeImageSource> image_source =
-        controller->GetIconImageSourceForTesting(web_contents, view_size());
-    EXPECT_EQ(test_case.expected_coloring == Coloring::kGrayscale,
-              image_source->grayscale());
-    EXPECT_EQ(
-        test_case.expected_blocked_decoration == BlockedDecoration::kPainted,
-        image_source->paint_blocked_actions_decoration());
-
-    // Clean up permissions state.
-    if (test_case.page_access == PageAccessStatus::kGranted) {
-      permissions_modifier.RemoveGrantedHostPermission(kHasPermissionUrl);
-    }
-    action_runner->ClearInjectionsForTesting(*extension);
   }
 }
 
@@ -735,8 +747,8 @@ IN_PROC_BROWSER_TEST_P(ExtensionActionViewControllerFeatureRolloutBrowserTest,
           .AddAPIPermission("activeTab")
           .AddHostPermission(kGrantedHost.spec())
           .Build();
-  extension_service()->GrantPermissions(extension.get());
-  extension_service()->AddExtension(extension.get());
+  GrantActivePermissions(extension.get());
+  extension_registrar()->AddExtension(extension.get());
 
   // Navigate the browser to a site the extension doesn't have explicit access
   // to and verify the expected appearance.
@@ -802,8 +814,8 @@ IN_PROC_BROWSER_TEST_P(ExtensionActionViewControllerFeatureRolloutBrowserTest,
           .SetLocation(ManifestLocation::kInternal)
           .AddAPIPermission("activeTab")
           .Build();
-  extension_service()->GrantPermissions(extension.get());
-  extension_service()->AddExtension(extension.get());
+  GrantActivePermissions(extension.get());
+  extension_registrar()->AddExtension(extension.get());
 
   // Navigate the browser to google.com. Since clicking the extension would
   // grant access to the page, the page interaction status should show as
@@ -839,6 +851,9 @@ IN_PROC_BROWSER_TEST_P(ExtensionActionViewControllerFeatureRolloutBrowserTest,
 // has active tab permission and file URL access.
 IN_PROC_BROWSER_TEST_P(ExtensionActionViewControllerFeatureRolloutBrowserTest,
                        GetSiteInteractionActiveTabWithFileURL) {
+  // TODO(https://crbug.com/40804030): Remove this when updated to use MV3.
+  extensions::ScopedTestMV2Enabler mv2_enabler;
+
   Init();
   // We need to use a TestExtensionDir here to allow for the reload when giving
   // an extension file URL access.
@@ -1192,17 +1207,9 @@ IN_PROC_BROWSER_TEST_F(
             HoverCardState::SiteAccess::kAllExtensionsAllowed);
 }
 
-class ExtensionActionViewControllerWithSidePanelBrowserTest
-    : public ExtensionActionViewControllerBrowserTest {
- protected:
-  extensions::SidePanelService* side_panel_service() {
-    return extensions::SidePanelService::Get(browser()->profile());
-  }
-};
-
 // Test that the extension action is enabled if opening the side panel on icon
 // click is enabled and the extension has a side panel for the current tab.
-IN_PROC_BROWSER_TEST_F(ExtensionActionViewControllerWithSidePanelBrowserTest,
+IN_PROC_BROWSER_TEST_P(ExtensionActionViewControllerFeatureRolloutBrowserTest,
                        ActionEnabledIfSidePanelPresent) {
   Init();
   scoped_refptr<const extensions::Extension> extension =
@@ -1212,8 +1219,8 @@ IN_PROC_BROWSER_TEST_F(ExtensionActionViewControllerWithSidePanelBrowserTest,
           .AddAPIPermission("sidePanel")
           .Build();
 
-  extension_service()->GrantPermissions(extension.get());
-  extension_service()->AddExtension(extension.get());
+  GrantActivePermissions(extension.get());
+  extension_registrar()->AddExtension(extension.get());
   side_panel_service()->SetOpenSidePanelOnIconClick(extension->id(), true);
 
   ExtensionActionViewController* const action_controller =

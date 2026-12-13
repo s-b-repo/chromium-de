@@ -30,6 +30,12 @@
 
 #include "third_party/blink/renderer/core/frame/frame_serializer.h"
 
+#include <optional>
+
+#include "base/metrics/histogram_functions.h"
+#include "base/timer/elapsed_timer.h"
+#include "services/network/public/cpp/resource_request.h"
+#include "third_party/blink/public/mojom/fetch/fetch_api_request.mojom-blink.h"
 #include "third_party/blink/public/web/web_frame_serializer.h"
 #include "third_party/blink/renderer/core/css/css_font_face_rule.h"
 #include "third_party/blink/renderer/core/css/css_font_face_src_value.h"
@@ -84,10 +90,15 @@
 #include "third_party/blink/renderer/core/page/page.h"
 #include "third_party/blink/renderer/core/style/style_fetched_image.h"
 #include "third_party/blink/renderer/core/style/style_image.h"
+#include "third_party/blink/renderer/core/svg/svg_image_element.h"
 #include "third_party/blink/renderer/platform/graphics/image.h"
 #include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_set.h"
+#include "third_party/blink/renderer/platform/heap/collection_support/heap_vector.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
 #include "third_party/blink/renderer/platform/instrumentation/tracing/trace_event.h"
+#include "third_party/blink/renderer/platform/loader/fetch/fetch_parameters.h"
+#include "third_party/blink/renderer/platform/loader/fetch/raw_resource.h"
+#include "third_party/blink/renderer/platform/loader/fetch/resource_fetcher.h"
 #include "third_party/blink/renderer/platform/mhtml/mhtml_parser.h"
 #include "third_party/blink/renderer/platform/mhtml/serialized_resource.h"
 #include "third_party/blink/renderer/platform/weborigin/kurl.h"
@@ -99,6 +110,33 @@
 #include "third_party/blink/renderer/platform/wtf/uuid.h"
 
 namespace blink {
+
+namespace internal {
+// TODO(crbug.com/363289333): Try to add this functionality to wtf::String.
+String ReplaceAllCaseInsensitive(
+    String source,
+    const String& from,
+    base::FunctionRef<String(const String&)> transform) {
+  size_t offset = 0;
+  size_t pos;
+  StringBuilder builder;
+  for (;;) {
+    pos = source.Find(from, offset,
+                      TextCaseSensitivity::kTextCaseASCIIInsensitive);
+    if (pos == kNotFound) {
+      break;
+    }
+    builder.Append(source.Substring(offset, pos - offset));
+    builder.Append(transform(source.Substring(pos, from.length())));
+    offset = pos + from.length();
+  }
+  if (builder.empty()) {
+    return source;
+  }
+  builder.Append(source.Substring(offset));
+  return builder.ToString();
+}
+}  // namespace internal
 
 namespace {
 
@@ -131,42 +169,56 @@ void AppendLinkElement(StringBuilder& markup, const KURL& url) {
   markup.Append("\" />");
 }
 
-}  // namespace
-
-namespace internal {
-// TODO(crbug.com/363289333): Try to add this functionality to wtf::String.
-String ReplaceAllCaseInsensitive(
-    String source,
-    const String& from,
-    base::FunctionRef<String(const String&)> transform) {
-  size_t offset = 0;
-  size_t pos;
-  StringBuilder builder;
-  for (;;) {
-    pos = source.Find(from, offset,
-                      TextCaseSensitivity::kTextCaseASCIIInsensitive);
-    if (pos == kNotFound) {
-      break;
-    }
-    builder.Append(source.Substring(offset, pos - offset));
-    builder.Append(transform(source.Substring(pos, from.length())));
-    offset = pos + from.length();
-  }
-  if (builder.empty()) {
-    return source;
-  }
-  builder.Append(source.Substring(offset));
-  return builder.ToString();
+// There are several improvements being added behind this flag. So far, it
+// covers:
+// * Serialize adopted stylesheets
+// * Serialize styleSheets on shadow roots
+// * Retain stylesheet order, previously order of stylesheets
+//   was sometimes wrong.
+// * Serialize <style> nodes as <style> nodes instead of <link> nodes.
+// * Leave <style> nodes alone if their stylesheet is unmodified.
+// * Injects a script into the serialized HTML to define custom elements to
+//   ensure the same custom element names are defined.
+// * Fonts are fetched.
+bool MHTMLImprovementsEnabled() {
+  return base::FeatureList::IsEnabled(blink::features::kMHTML_Improvements);
 }
-}  // namespace internal
+
+class MultiResourcePacker;
+
+// A `RawResourceClient` that waits for the resource to load.
+class ResourceWaiter : public GarbageCollected<ResourceWaiter>,
+                       public RawResourceClient {
+ public:
+  explicit ResourceWaiter(MultiResourcePacker* packer,
+                          mojom::blink::RequestContextType context_type)
+      : packer_(packer), context_type_(context_type) {}
+
+  void NotifyFinished(Resource* resource) override;
+
+  void Trace(Visitor* visitor) const override;
+
+  std::optional<SerializedResource> TakeResource() {
+    return std::move(serialized_resource_);
+  }
+
+  String DebugName() const override { return "FrameSerializerResourceWaiter"; }
+
+ private:
+  Member<MultiResourcePacker> packer_;
+  std::optional<SerializedResource> serialized_resource_;
+  mojom::blink::RequestContextType context_type_;
+};
 
 // Stores the list of serialized resources which constitute the frame. The
 // first resource should be the frame's content (usually HTML).
-class MultiResourcePacker {
+class MultiResourcePacker : public GarbageCollected<MultiResourcePacker> {
  public:
   explicit MultiResourcePacker(
       WebFrameSerializer::MHTMLPartsGenerationDelegate* web_delegate)
       : web_delegate_(web_delegate) {}
+
+  void Trace(Visitor* visitor) const { visitor->Trace(resource_waiters_); }
 
   bool HasResource(const KURL& url) const {
     return resource_urls_.Contains(url);
@@ -177,7 +229,8 @@ class MultiResourcePacker {
                        const KURL& url) {
     // The main resource must be first.
     // We do not call `ShouldAddURL()` for the main resource.
-    resources_.push_front(SerializedResource(url, mime_type, std::move(data)));
+    resources_.emplace_front(
+        SerializedResource(url, mime_type, std::move(data)));
   }
 
   void AddToResources(SerializedResource serialized_resource) {
@@ -193,7 +246,8 @@ class MultiResourcePacker {
     }
     CHECK(resource_urls_.Contains(url))
         << "ShouldAddURL() not called before AddToResources";
-    resources_.push_back(SerializedResource(url, mime_type, std::move(data)));
+    resources_.emplace_front(
+        SerializedResource(url, mime_type, std::move(data)));
   }
 
   void AddImageToResources(ImageResourceContent* image, const KURL& url) {
@@ -225,7 +279,7 @@ class MultiResourcePacker {
     return should_add;
   }
 
-  void AddFontToResources(FontResource& font) {
+  void OldAddFontToResources(FontResource& font) {
     if (!font.IsLoaded() || !font.ResourceBuffer()) {
       return;
     }
@@ -237,17 +291,134 @@ class MultiResourcePacker {
                    font.Url());
   }
 
-  Deque<SerializedResource> FinishAndTakeResources() && {
-    return std::move(resources_);
+  // Fetch `url` and add it to the list of resources. Only adds the resource if
+  // `ShouldAddURL()` returns true. The resource is fetched async, and won't be
+  // available until after `Finish()` completes. If the fetch fails, no resource
+  // is added.
+  void FetchAndAddResource(Document& document,
+                           const KURL& url,
+                           mojom::blink::RequestContextType context_type,
+                           mojom::blink::FetchCacheMode fetch_cache_mode) {
+    if (!ShouldAddURL(url)) {
+      return;
+    }
+    // Add a resource entry pointing to the new `ResourceWaiter`.
+    ResourceEntry entry;
+    entry.waiter_index = resource_waiters_.size();
+    resources_.push_back(std::move(entry));
+
+    // Start fetching the resource data.
+    ResourceLoaderOptions loader_options(
+        document.GetExecutionContext()->GetCurrentWorld());
+    ResourceRequest request(url);
+    request.SetCacheMode(fetch_cache_mode);
+    request.SetRequestContext(context_type);
+    FetchParameters fetch_params(std::move(request), loader_options);
+    auto* waiter = MakeGarbageCollected<ResourceWaiter>(this, context_type);
+    RawResource::Fetch(fetch_params, document.Fetcher(), waiter);
+    resource_waiters_.push_back(waiter);
+  }
+
+  void AddFontToResources(Document& document, FontResource& font) {
+    if (!MHTMLImprovementsEnabled()) {
+      OldAddFontToResources(font);
+      return;
+    }
+
+    // Check if the font is loaded. Loaded fonts may not have raw resource data,
+    // so we ignore `font.ResourceBuffer()`.
+    if (!font.GetCustomFontData()) {
+      return;
+    }
+
+    // MHTML serialization is run frequently on Android Chrome to save pages
+    // after they are loaded, so that they can be restored later without an
+    // internet connection. `kForceCache` avoids adding additional network
+    // requests that could impact performance. If a font isn't cached, the
+    // fallback font is typically usable.
+    FetchAndAddResource(document, font.Url(),
+                        mojom::blink::RequestContextType::FONT,
+                        mojom::blink::FetchCacheMode::kForceCache);
+  }
+
+  void Finish(base::OnceCallback<void(Deque<SerializedResource>)>
+                  resources_ready_callback) {
+    resources_ready_callback_ = std::move(resources_ready_callback);
+    finished_ = true;
+    CallReadyIfFinished();
+  }
+
+  void ResourceFetchComplete() {
+    ++resource_done_count_;
+    CallReadyIfFinished();
   }
 
  private:
+  struct ResourceEntry {
+    ResourceEntry() = default;
+    explicit ResourceEntry(std::optional<SerializedResource> r)
+        : resource(std::move(r)) {}
+
+    // The serialized resource. May be nullopt for resources loaded
+    // asynchronously.
+    std::optional<SerializedResource> resource;
+    // For asynchronously loaded resources, this is the index into
+    // `resource_waiters_`.
+    std::optional<wtf_size_t> waiter_index;
+  };
+
+  void CallReadyIfFinished() {
+    if (finished_ && resource_done_count_ == resource_waiters_.size()) {
+      Deque<SerializedResource> resources;
+      for (ResourceEntry& entry : resources_) {
+        if (entry.waiter_index) {
+          entry.resource =
+              resource_waiters_[*entry.waiter_index]->TakeResource();
+        }
+        if (entry.resource) {
+          resources.push_back(std::move(*entry.resource));
+        }
+      }
+      resources_.clear();
+      base::UmaHistogramTimes("PageSerialization.Mhtml.FrameSerializerTime",
+                              timer_.Elapsed());
+      std::move(resources_ready_callback_).Run(std::move(resources));
+    }
+  }
+
+  base::ElapsedTimer timer_;
   // This hashset is only used for de-duplicating resources to be serialized.
   HashSet<KURL> resource_urls_;
-
-  Deque<SerializedResource> resources_;
+  Deque<ResourceEntry> resources_;
   WebFrameSerializer::MHTMLPartsGenerationDelegate* web_delegate_;
+  // Whether `Finish()` has been called.
+  bool finished_ = false;
+  // Number of `ResourceWaiter`s that have completed.
+  wtf_size_t resource_done_count_ = 0;
+  HeapVector<Member<ResourceWaiter>> resource_waiters_;
+  base::OnceCallback<void(Deque<SerializedResource>)> resources_ready_callback_;
 };
+
+void ResourceWaiter::Trace(Visitor* visitor) const {
+  RawResourceClient::Trace(visitor);
+  visitor->Trace(packer_);
+}
+
+void ResourceWaiter::NotifyFinished(Resource* resource) {
+  bool fetched = !resource->ErrorOccurred() && resource->ResourceBuffer();
+  if (fetched) {
+    serialized_resource_ =
+        SerializedResource(resource->Url(), resource->GetResponse().MimeType(),
+                           resource->ResourceBuffer());
+  }
+  if (context_type_ == mojom::blink::RequestContextType::FONT) {
+    base::UmaHistogramBoolean("PageSerialization.Mhtml.Fetched.Font", fetched);
+  } else if (context_type_ == mojom::blink::RequestContextType::STYLE) {
+    base::UmaHistogramBoolean("PageSerialization.Mhtml.Fetched.Style", fetched);
+  }
+  packer_->ResourceFetchComplete();
+  resource->RemoveClient(this);
+}
 
 class SerializerMarkupAccumulator : public MarkupAccumulator {
   STACK_ALLOCATED();
@@ -860,6 +1031,14 @@ function main(metadata) {
       ImageResourceContent* cached_image = image->CachedImage();
       resource_serializer_->AddImageToResources(
           cached_image, document.CompleteURL(image_url_value));
+    } else if (const auto* svg_image = DynamicTo<SVGImageElement>(element)) {
+      if (MHTMLImprovementsEnabled()) {
+        ImageResourceContent* cached_image = svg_image->CachedImage();
+        if (cached_image) {
+          resource_serializer_->AddImageToResources(
+              cached_image, document.CompleteURL(svg_image->SourceURL()));
+        }
+      }
     } else if (const auto* input = DynamicTo<HTMLInputElement>(element)) {
       if (input->FormControlType() == FormControlType::kInputImage &&
           input->ImageLoader()) {
@@ -871,7 +1050,12 @@ function main(metadata) {
       if (CSSStyleSheet* sheet = link->sheet()) {
         KURL sheet_url =
             document.CompleteURL(link->FastGetAttribute(html_names::kHrefAttr));
-        SerializeCSSStyleSheet(*sheet, sheet_url);
+        if (MHTMLImprovementsEnabled()) {
+          SerializeCSSResources(*sheet);
+          SerializeCSSFile(document, sheet_url);
+        } else {
+          SerializeCSSStyleSheet(*sheet, sheet_url);
+        }
       }
     } else if (const auto* style = DynamicTo<HTMLStyleElement>(element)) {
       if (CSSStyleSheet* sheet = style->sheet()) {
@@ -917,6 +1101,19 @@ function main(metadata) {
           builder.Append(text.Substring(2));
           return builder.ReleaseString();
         });
+  }
+
+  void SerializeCSSFile(Document& document, const KURL& url) {
+    if (!url.IsValid() || !url.ProtocolIsInHTTPFamily()) {
+      return;
+    }
+
+    resource_serializer_->FetchAndAddResource(
+        document, url, mojom::blink::RequestContextType::STYLE,
+        // A missing CSS file will usually have a large impact on page
+        // appearance. Allow fetching from the cache or network to improve the
+        // chances of getting the resource.
+        mojom::blink::FetchCacheMode::kDefault);
   }
 
   // Attempts to serialize a stylesheet, if necessary. Does a couple things:
@@ -976,9 +1173,8 @@ function main(metadata) {
             text_string, WTF::kCSSEncodedEntitiesForUnencodables);
       }
 
-      resource_serializer_->AddToResources(
-          String("text/css"), SharedBuffer::Create(text.c_str(), text.length()),
-          url);
+      resource_serializer_->AddToResources(String("text/css"),
+                                           SharedBuffer::Create(text), url);
     }
 
     // Sub resources need to be serialized even if the CSS definition doesn't
@@ -1009,10 +1205,12 @@ function main(metadata) {
         DCHECK(sheet_base_url.IsValid());
         KURL import_url = KURL(sheet_base_url, import_rule->href());
         if (import_rule->styleSheet()) {
-          // TODO(crbug.com/363289333): When MHTMLImprovementsEnabled(), we
-          // should avoid serializing the imported stylesheet, and instead fetch
-          // the raw CSS resource.
-          SerializeCSSStyleSheet(*import_rule->styleSheet(), import_url);
+          if (MHTMLImprovementsEnabled()) {
+            SerializeCSSResources(*import_rule->styleSheet());
+            SerializeCSSFile(document, import_url);
+          } else {
+            SerializeCSSStyleSheet(*import_rule->styleSheet(), import_url);
+          }
         }
         break;
       }
@@ -1066,6 +1264,8 @@ function main(metadata) {
       case CSSRule::kLayerStatementRule:
       case CSSRule::kViewTransitionRule:
       case CSSRule::kPositionTryRule:
+      case CSSRule::kFunctionDeclarationsRule:
+      case CSSRule::kFunctionRule:
         break;
     }
   }
@@ -1080,10 +1280,8 @@ function main(metadata) {
     // The background-image and list-style-image (for ul or ol) are the CSS
     // properties that make use of images. We iterate to make sure we include
     // any other image properties there might be.
-    unsigned property_count = style_declaration->PropertyCount();
-    for (unsigned i = 0; i < property_count; ++i) {
-      const CSSValue& css_value = style_declaration->PropertyAt(i).Value();
-      RetrieveResourcesForCSSValue(css_value, document);
+    for (const CSSPropertyValue& property : style_declaration->Properties()) {
+      RetrieveResourcesForCSSValue(property.Value(), document);
     }
   }
 
@@ -1107,6 +1305,7 @@ function main(metadata) {
       }
 
       resource_serializer_->AddFontToResources(
+          document,
           font_face_src_value->Fetch(document.GetExecutionContext(), nullptr));
     } else if (const auto* css_value_list =
                    DynamicTo<CSSValueList>(css_value)) {
@@ -1114,20 +1313,6 @@ function main(metadata) {
         RetrieveResourcesForCSSValue(css_value_list->Item(i), document);
       }
     }
-  }
-
-  // There are several improvements being added behind this flag. So far, it
-  // covers:
-  // * Serialize adopted stylesheets
-  // * Serialize styleSheets on shadow roots
-  // * Retain stylesheet order, previously order of stylesheets
-  //   was sometimes wrong.
-  // * Serialize <style> nodes as <style> nodes instead of <link> nodes.
-  // * Leave <style> nodes alone if their stylesheet is unmodified.
-  // * Injects a script into the serialized HTML to define custom elements to
-  //   ensure the same custom element names are defined.
-  bool MHTMLImprovementsEnabled() const {
-    return base::FeatureList::IsEnabled(blink::features::kMHTML_Improvements);
   }
 
   MultiResourcePacker* resource_serializer_;
@@ -1149,6 +1334,8 @@ function main(metadata) {
       style_elements_to_replace_contents_;
 };
 
+}  // namespace
+
 // TODO(tiger): Right now there is no support for rewriting URLs inside CSS
 // documents which leads to bugs like <https://crbug.com/251898>. Not being
 // able to rewrite URLs inside CSS documents means that resources imported from
@@ -1165,31 +1352,29 @@ void FrameSerializer::SerializeFrame(
   DCHECK(frame.GetDocument());
   Document& document = *frame.GetDocument();
   KURL url = document.Url();
-  MultiResourcePacker resource_serializer(&web_delegate);
+  auto* resource_serializer =
+      MakeGarbageCollected<MultiResourcePacker>(&web_delegate);
+  auto callback = std::move(done_callback);
   // If frame is an image document, add the image and don't continue
   if (auto* image_document = DynamicTo<ImageDocument>(document)) {
-    resource_serializer.AddImageToResources(image_document->CachedImage(), url);
-    std::move(done_callback)
-        .Run(std::move(resource_serializer).FinishAndTakeResources());
+    resource_serializer->AddImageToResources(image_document->CachedImage(),
+                                             url);
+    resource_serializer->Finish(std::move(callback));
     return;
   }
 
   {
     TRACE_EVENT0("page-serialization", "FrameSerializer::serializeFrame HTML");
-    SerializerMarkupAccumulator accumulator(&resource_serializer, &web_delegate,
+    SerializerMarkupAccumulator accumulator(resource_serializer, &web_delegate,
                                             document);
     String text =
         accumulator.SerializeNodes<EditingStrategy>(document, kIncludeNode);
 
     std::string frame_html =
         document.Encoding().Encode(text, WTF::kEntitiesForUnencodables);
-    resource_serializer.AddMainResource(
-        document.SuggestedMIMEType(),
-        SharedBuffer::Create(frame_html.c_str(), frame_html.length()), url);
-
-    // TODO(crbug.com/363289333): Add async fetching of fonts.
-    std::move(done_callback)
-        .Run(std::move(resource_serializer).FinishAndTakeResources());
+    resource_serializer->AddMainResource(document.SuggestedMIMEType(),
+                                         SharedBuffer::Create(frame_html), url);
+    resource_serializer->Finish(std::move(callback));
   }
 }
 

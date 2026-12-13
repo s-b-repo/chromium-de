@@ -1,6 +1,7 @@
 *AddressBarPositionEphemeralModuleTest.*
 *AndroidHomeModuleRankerTest.*
 *AutofillPasswordsEphemeralModuleTest.*
+*AuxiliarySearchPromoTest.*
 *BackgroundRecorderTest.*
 *CachedResultProviderTest.*
 *CachedResultWriterTest.*
@@ -14,6 +15,7 @@
 *DatabaseApiClientsTest.*
 *DatabaseClientImplTest.*
 *DatabaseMaintenanceImplTest.*
+*DefaultBrowserPromoTest.*
 *DeviceSwitcherModelTest.*
 *DeviceSwitcherResultDispatcherTest.*
 *DeviceTierSegmentTest.*
@@ -26,11 +28,13 @@
 *FeatureAggregatorImplTest.*
 *FeatureListQueryProcessorNoDbCacheTest.*
 *FeatureListQueryProcessorTest.*
+*FedCmUserModelTest.*
 *FeedUserModelTest.*
 *FieldTrialRecorderTest.*
 *FrequentFeatureUserModelTest.*
 *HistogramSignalHandlerTest.*
 *HistoryDelegateImplTest.*
+*HistorySyncPromoTest.*
 *HomeModulesCardRegistryTest.*
 *InputContextAndroidTest.*
 *IntentionalUserModelTest.*
@@ -51,6 +55,8 @@
 *PowerUserModelTest.*
 *PrefsMigratorTest.*
 *PriceTrackingNotificationPromoTest.*
+*QuickDeletePromoTest.*
+*RankFetcherHelperTest.*
 *RequestDispatcherTest.*
 *RequestHandlerTest.*
 *ResultMigrationUtilsTest.*
@@ -83,6 +89,8 @@
 *SqlFeatureProcessorTest.*
 *StatsTest.*
 *SyncDeviceInfoObserverTest.*
+*TabGroupPromoTest.*
+*TabGroupSyncPromoTest.*
 *TabRankDispatcherTest.*
 *TabResumptionRankerTest.*
 *TabSessionSourceTest.*

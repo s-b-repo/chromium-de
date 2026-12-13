@@ -8,6 +8,7 @@
 #include <memory>
 
 #include "base/functional/callback_forward.h"
+#include "student_heartbeat_request.h"
 
 namespace google_apis {
 class RequestSender;
@@ -21,6 +22,9 @@ class UpdateSessionRequest;
 class UpdateStudentActivitiesRequest;
 class UploadTokenRequest;
 class JoinSessionRequest;
+class StudentHeartbeatRequest;
+class AddStudentsRequest;
+class UpdateSessionConfigRequest;
 
 class SessionClientImpl {
  public:
@@ -36,10 +40,15 @@ class SessionClientImpl {
   virtual void GetSession(std::unique_ptr<GetSessionRequest> request);
   virtual void UploadToken(std::unique_ptr<UploadTokenRequest> request);
   virtual void UpdateSession(std::unique_ptr<UpdateSessionRequest> request);
+  virtual void UpdateSessionConfig(
+      std::unique_ptr<UpdateSessionConfigRequest> request);
   virtual void UpdateStudentActivity(
       std::unique_ptr<UpdateStudentActivitiesRequest> request);
   virtual void RemoveStudent(std::unique_ptr<RemoveStudentRequest> request);
+  virtual void AddStudents(std::unique_ptr<AddStudentsRequest> request);
   virtual void JoinSession(std::unique_ptr<JoinSessionRequest> request);
+  virtual void StudentHeartbeat(
+      std::unique_ptr<StudentHeartbeatRequest> request);
   google_apis::RequestSender* sender() { return sender_.get(); }
 
  private:

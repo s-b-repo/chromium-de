@@ -25,9 +25,25 @@ ConnectorsService::ConnectorsService(
 
 ConnectorsService::~ConnectorsService() = default;
 
+std::string ConnectorsService::GetManagementDomain() {
+  // TODO(crbug.com/411092942): Determine managment domain (profile or CBCM)
+  // that enables the connectors policies.
+  return std::string();
+}
+
 bool ConnectorsService::IsConnectorEnabled(AnalysisConnector connector) const {
   // None of the analysis connector policies are supported on iOS.
   return false;
+}
+
+std::optional<std::string> ConnectorsService::GetBrowserDmToken() const {
+  auto browser_dm_token =
+      policy::BrowserDMTokenStorage::Get()->RetrieveDMToken();
+  if (!browser_dm_token.is_valid()) {
+    return std::nullopt;
+  }
+
+  return browser_dm_token.value();
 }
 
 std::optional<ConnectorsServiceBase::DmToken> ConnectorsService::GetDmToken(
@@ -44,13 +60,11 @@ std::optional<ConnectorsServiceBase::DmToken> ConnectorsService::GetDmToken(
   }
 
   DCHECK_EQ(scope, policy::PolicyScope::POLICY_SCOPE_MACHINE);
-  auto browser_dm_token =
-      policy::BrowserDMTokenStorage::Get()->RetrieveDMToken();
-  if (!browser_dm_token.is_valid()) {
+  auto browser_dm_token = GetBrowserDmToken();
+  if (!browser_dm_token) {
     return std::nullopt;
   }
-
-  return DmToken(browser_dm_token.value(),
+  return DmToken(std::move(*browser_dm_token),
                  policy::PolicyScope::POLICY_SCOPE_MACHINE);
 }
 
@@ -78,6 +92,12 @@ const ConnectorsManagerBase* ConnectorsService::GetConnectorsManagerBase()
 policy::CloudPolicyManager*
 ConnectorsService::GetManagedUserCloudPolicyManager() const {
   return user_cloud_policy_manager_.get();
+}
+
+std::unique_ptr<ClientMetadata> ConnectorsService::BuildClientMetadata(
+    bool is_cloud) {
+  // TODO(crbug.com/406048604): Build ClientMetadata for iOS.
+  return nullptr;
 }
 
 }  // namespace enterprise_connectors

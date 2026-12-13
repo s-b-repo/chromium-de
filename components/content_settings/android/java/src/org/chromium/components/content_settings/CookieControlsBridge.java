@@ -4,47 +4,65 @@
 
 package org.chromium.components.content_settings;
 
-import androidx.annotation.Nullable;
-
 import org.jni_zero.CalledByNative;
 import org.jni_zero.JNINamespace;
 import org.jni_zero.NativeMethods;
 
+import org.chromium.build.annotations.NullMarked;
+import org.chromium.build.annotations.Nullable;
 import org.chromium.content_public.browser.BrowserContextHandle;
 import org.chromium.content_public.browser.WebContents;
 
-import java.util.ArrayList;
-import java.util.List;
-
 /** Communicates between CookieControlsController (C++ backend) and PageInfoView (Java UI). */
 @JNINamespace("content_settings")
+@NullMarked
 public class CookieControlsBridge {
     private long mNativeCookieControlsBridge;
     private CookieControlsObserver mObserver;
 
     /**
      * Initializes a CookieControlsBridge instance.
+     *
      * @param observer An observer to call with updates from the cookie controller.
      * @param webContents The WebContents instance to observe.
      * @param originalBrowserContext The "original" browser context. In Chrome, this corresponds to
-     *         the regular profile when webContents is incognito.
+     *     the regular profile when the current profile is off the record.
+     * @param isIncognitoBranded boolean that determines whether the profile is incognito.
      */
     public CookieControlsBridge(
             CookieControlsObserver observer,
             WebContents webContents,
-            @Nullable BrowserContextHandle originalBrowserContext) {
+            @Nullable BrowserContextHandle originalBrowserContext,
+            boolean isIncognitoBranded) {
         mObserver = observer;
         mNativeCookieControlsBridge =
                 CookieControlsBridgeJni.get()
-                        .init(CookieControlsBridge.this, webContents, originalBrowserContext);
+                        .init(
+                                CookieControlsBridge.this,
+                                webContents,
+                                originalBrowserContext,
+                                isIncognitoBranded);
     }
 
+    /**
+     * Called when web contents have changed.
+     *
+     * @param webContents The WebContents instance to update to.
+     * @param originalBrowserContext The "original" browser context. In Chrome, this corresponds to
+     *     the regular profile when the current profile is off the record.
+     * @param isIncognitoBranded boolean that determines whether the profile is incognito.
+     */
     public void updateWebContents(
-            WebContents webContents, @Nullable BrowserContextHandle originalBrowserContext) {
+            WebContents webContents,
+            @Nullable BrowserContextHandle originalBrowserContext,
+            boolean isIncognitoBranded) {
         if (mNativeCookieControlsBridge != 0) {
             CookieControlsBridgeJni.get()
                     .updateWebContents(
-                            mNativeCookieControlsBridge, webContents, originalBrowserContext);
+                            mNativeCookieControlsBridge,
+                            webContents,
+                            originalBrowserContext,
+                            isIncognitoBranded);
         }
     }
 
@@ -81,6 +99,7 @@ public class CookieControlsBridge {
         return CookieControlsBridgeJni.get().isCookieControlsEnabled(handle);
     }
 
+    /* TODO(crbug.com/410047514: Delete this as part of 3PCD cleanup) */
     /** Container for the struct defined in tracking_protection_feature.h on the C++ side. */
     public static class TrackingProtectionFeature {
         // The feature that this struct applies to.
@@ -101,36 +120,15 @@ public class CookieControlsBridge {
     }
 
     @CalledByNative
-    private static List<TrackingProtectionFeature> createTpFeatureList() {
-        return new ArrayList<TrackingProtectionFeature>();
-    }
-
-    @CalledByNative
-    private static void createTpFeatureAndAddToList(
-            List<TrackingProtectionFeature> list,
-            @TrackingProtectionFeatureType int featureType,
-            @CookieControlsEnforcement int enforcement,
-            @TrackingProtectionBlockingStatus int status) {
-        TrackingProtectionFeature feature =
-                new TrackingProtectionFeature(featureType, enforcement, status);
-
-        if (list != null) list.add(feature);
-    }
-
-    @CalledByNative
     private void onStatusChanged(
             boolean controlsVisible,
             boolean protectionsOn,
             @CookieControlsEnforcement int enforcement,
             @CookieBlocking3pcdStatus int blockingStatus,
-            long expiration,
-            List<TrackingProtectionFeature> features) {
+            long expiration) {
         // Old cookies API.
         mObserver.onStatusChanged(
                 controlsVisible, protectionsOn, enforcement, blockingStatus, expiration);
-        // New Tracking Protection API.
-        mObserver.onTrackingProtectionStatusChanged(
-                controlsVisible, protectionsOn, expiration, features);
     }
 
     @CalledByNative
@@ -148,12 +146,14 @@ public class CookieControlsBridge {
         long init(
                 CookieControlsBridge caller,
                 WebContents webContents,
-                BrowserContextHandle originalContextHandle);
+                @Nullable BrowserContextHandle originalContextHandle,
+                boolean isIncognitoBranded);
 
         void updateWebContents(
                 long nativeCookieControlsBridge,
                 WebContents webContents,
-                @Nullable BrowserContextHandle originalBrowserContext);
+                @Nullable BrowserContextHandle originalBrowserContext,
+                boolean isIncognitoBranded);
 
         void destroy(long nativeCookieControlsBridge, CookieControlsBridge caller);
 

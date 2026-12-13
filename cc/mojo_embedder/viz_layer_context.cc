@@ -5,6 +5,7 @@
 #include "cc/mojo_embedder/viz_layer_context.h"
 
 #include <cstdint>
+#include <memory>
 #include <type_traits>
 #include <unordered_set>
 #include <utility>
@@ -21,8 +22,13 @@
 #include "cc/animation/keyframe_effect.h"
 #include "cc/animation/keyframe_model.h"
 #include "cc/layers/layer_impl.h"
+#include "cc/layers/mirror_layer_impl.h"
+#include "cc/layers/picture_layer_impl.h"
+#include "cc/layers/surface_layer_impl.h"
+#include "cc/tiles/picture_layer_tiling.h"
 #include "cc/trees/layer_tree_impl.h"
 #include "cc/trees/property_tree.h"
+#include "components/viz/client/client_resource_provider.h"
 #include "services/viz/public/mojom/compositing/layer.mojom.h"
 #include "services/viz/public/mojom/compositing/layer_context.mojom.h"
 #include "ui/gfx/animation/keyframe/animation_curve.h"
@@ -47,12 +53,14 @@ void ComputePropertyTreeNodeUpdate(
       old_node->element_id == new_node.element_id &&
       old_node->local == new_node.local &&
       old_node->origin == new_node.origin &&
+      old_node->post_translation == new_node.post_translation &&
+      old_node->to_parent == new_node.to_parent &&
       old_node->sticky_position_constraint_id ==
           new_node.sticky_position_constraint_id &&
       old_node->anchor_position_scroll_data_id ==
           new_node.anchor_position_scroll_data_id &&
       old_node->sorting_context_id == new_node.sorting_context_id &&
-      old_node->scroll_offset == new_node.scroll_offset &&
+      old_node->scroll_offset() == new_node.scroll_offset() &&
       old_node->snap_amount == new_node.snap_amount &&
       old_node->has_potential_animation == new_node.has_potential_animation &&
       old_node->is_currently_animating == new_node.is_currently_animating &&
@@ -79,6 +87,8 @@ void ComputePropertyTreeNodeUpdate(
   wire->element_id = new_node.element_id;
   wire->local = new_node.local;
   wire->origin = new_node.origin;
+  wire->post_translation = new_node.post_translation;
+  wire->to_parent = new_node.to_parent;
   if (new_node.sticky_position_constraint_id >= 0) {
     wire->sticky_position_constraint_id =
         base::checked_cast<uint32_t>(new_node.sticky_position_constraint_id);
@@ -88,7 +98,7 @@ void ComputePropertyTreeNodeUpdate(
         base::checked_cast<uint32_t>(new_node.anchor_position_scroll_data_id);
   }
   wire->sorting_context_id = new_node.sorting_context_id;
-  wire->scroll_offset = new_node.scroll_offset;
+  wire->scroll_offset = new_node.scroll_offset();
   wire->snap_amount = new_node.snap_amount;
   wire->has_potential_animation = new_node.has_potential_animation;
   wire->is_currently_animating = new_node.is_currently_animating;
@@ -104,6 +114,7 @@ void ComputePropertyTreeNodeUpdate(
       new_node.delegates_to_parent_for_backface;
   wire->will_change_transform = new_node.will_change_transform;
   wire->visible_frame_element_id = new_node.visible_frame_element_id;
+  wire->damage_reasons_bit_mask = new_node.damage_reasons().ToEnumBitmask();
   container.push_back(std::move(wire));
 }
 
@@ -131,7 +142,8 @@ void ComputePropertyTreeNodeUpdate(
 void ComputePropertyTreeNodeUpdate(
     const EffectNode* old_node,
     const EffectNode& new_node,
-    std::vector<viz::mojom::EffectNodePtr>& container) {
+    std::vector<viz::mojom::EffectNodePtr>& container,
+    std::vector<std::unique_ptr<viz::CopyOutputRequest>> copy_requests) {
   if (old_node && old_node->id == new_node.id &&
       old_node->parent_id == new_node.parent_id &&
       old_node->transform_id == new_node.transform_id &&
@@ -140,8 +152,46 @@ void ComputePropertyTreeNodeUpdate(
       old_node->opacity == new_node.opacity &&
       old_node->render_surface_reason == new_node.render_surface_reason &&
       old_node->surface_contents_scale == new_node.surface_contents_scale &&
+      old_node->subtree_capture_id == new_node.subtree_capture_id &&
+      old_node->subtree_size == new_node.subtree_size &&
       old_node->blend_mode == new_node.blend_mode &&
-      old_node->target_id == new_node.target_id) {
+      old_node->target_id == new_node.target_id &&
+      old_node->view_transition_element_resource_id ==
+          new_node.view_transition_element_resource_id &&
+      old_node->has_copy_request == new_node.has_copy_request &&
+      old_node->filters == new_node.filters &&
+      old_node->backdrop_filters == new_node.backdrop_filters &&
+      old_node->backdrop_filter_bounds == new_node.backdrop_filter_bounds &&
+      old_node->backdrop_filter_quality == new_node.backdrop_filter_quality &&
+      old_node->backdrop_mask_element_id == new_node.backdrop_mask_element_id &&
+      old_node->mask_filter_info == new_node.mask_filter_info &&
+      old_node->cache_render_surface == new_node.cache_render_surface &&
+      old_node->hidden_by_backface_visibility ==
+          new_node.hidden_by_backface_visibility &&
+      old_node->double_sided == new_node.double_sided &&
+      old_node->trilinear_filtering == new_node.trilinear_filtering &&
+      old_node->is_drawn == new_node.is_drawn &&
+      old_node->only_draws_visible_content ==
+          new_node.only_draws_visible_content &&
+      old_node->subtree_hidden == new_node.subtree_hidden &&
+      old_node->has_potential_filter_animation ==
+          new_node.has_potential_filter_animation &&
+      old_node->has_potential_backdrop_filter_animation ==
+          new_node.has_potential_backdrop_filter_animation &&
+      old_node->has_potential_opacity_animation ==
+          new_node.has_potential_opacity_animation &&
+      old_node->has_masking_child == new_node.has_masking_child &&
+      old_node->subtree_has_copy_request == new_node.subtree_has_copy_request &&
+      old_node->is_fast_rounded_corner == new_node.is_fast_rounded_corner &&
+      old_node->node_or_ancestor_has_fast_rounded_corner ==
+          new_node.node_or_ancestor_has_fast_rounded_corner &&
+      old_node->lcd_text_disallowed_by_filter ==
+          new_node.lcd_text_disallowed_by_filter &&
+      old_node->lcd_text_disallowed_by_backdrop_filter ==
+          new_node.lcd_text_disallowed_by_backdrop_filter &&
+      old_node->may_have_backdrop_effect == new_node.may_have_backdrop_effect &&
+      old_node->has_2d_scale_transform == new_node.has_2d_scale_transform &&
+      copy_requests.empty()) {
     return;
   }
 
@@ -155,8 +205,35 @@ void ComputePropertyTreeNodeUpdate(
   wire->has_render_surface =
       new_node.render_surface_reason != RenderSurfaceReason::kNone;
   wire->surface_contents_scale = new_node.surface_contents_scale;
+  wire->subtree_capture_id = new_node.subtree_capture_id;
+  wire->subtree_size = new_node.subtree_size;
   wire->blend_mode = base::checked_cast<uint32_t>(new_node.blend_mode);
   wire->target_id = new_node.target_id;
+  wire->view_transition_element_resource_id =
+      new_node.view_transition_element_resource_id;
+  wire->copy_output_requests = std::move(copy_requests);
+  wire->filters = new_node.filters;
+  wire->backdrop_filters = new_node.backdrop_filters;
+  wire->backdrop_filter_bounds = new_node.backdrop_filter_bounds;
+  wire->backdrop_filter_quality = new_node.backdrop_filter_quality;
+  wire->backdrop_mask_element_id = new_node.backdrop_mask_element_id;
+  wire->mask_filter_info = new_node.mask_filter_info;
+
+  wire->cache_render_surface = new_node.cache_render_surface;
+  wire->double_sided = new_node.double_sided;
+  wire->trilinear_filtering = new_node.trilinear_filtering;
+  wire->subtree_hidden = new_node.subtree_hidden;
+  wire->has_potential_filter_animation =
+      new_node.has_potential_filter_animation;
+  wire->has_potential_backdrop_filter_animation =
+      new_node.has_potential_backdrop_filter_animation;
+  wire->has_potential_opacity_animation =
+      new_node.has_potential_opacity_animation;
+  wire->subtree_has_copy_request = new_node.subtree_has_copy_request;
+  wire->is_fast_rounded_corner = new_node.is_fast_rounded_corner;
+  wire->may_have_backdrop_effect = new_node.may_have_backdrop_effect;
+  wire->has_2d_scale_transform = new_node.has_2d_scale_transform;
+
   container.push_back(std::move(wire));
 }
 
@@ -212,6 +289,29 @@ void ComputePropertyTreeUpdate(const TreeType& old_tree,
   for (size_t i = 0; i < new_tree.size(); ++i) {
     const NodeType* old_node = old_tree.size() > i ? old_tree.Node(i) : nullptr;
     ComputePropertyTreeNodeUpdate(old_node, *new_tree.Node(i), updates);
+  }
+}
+
+void ComputeEffectTreeUpdate(const EffectTree& old_tree,
+                             EffectTree& new_tree,
+                             std::vector<::viz::mojom::EffectNodePtr>& updates,
+                             uint32_t& new_num_nodes) {
+  // Take any copy output requests from `new_tree` to push over the wire.
+  auto copy_requests = new_tree.TakeCopyRequests();
+
+  new_num_nodes = base::checked_cast<uint32_t>(new_tree.size());
+  for (size_t i = 0; i < new_tree.size(); ++i) {
+    const auto* old_node = old_tree.size() > i ? old_tree.Node(i) : nullptr;
+
+    // Push any copy output requests for this node.
+    auto range = copy_requests.equal_range(i);
+    std::vector<std::unique_ptr<viz::CopyOutputRequest>> copy_requests_for_node;
+    for (auto it = range.first; it != range.second; ++it) {
+      copy_requests_for_node.push_back(std::move(it->second));
+    }
+
+    ComputePropertyTreeNodeUpdate(old_node, *new_tree.Node(i), updates,
+                                  std::move(copy_requests_for_node));
   }
 }
 
@@ -302,7 +402,7 @@ viz::mojom::TileResourcePtr SerializeTileResource(
 
   auto wire = viz::mojom::TileResource::New();
   wire->resource = resources[0];
-  wire->is_premultiplied = draw_info.is_premultiplied();
+
   wire->is_checkered = draw_info.is_checker_imaged();
   return wire;
 }
@@ -392,17 +492,39 @@ void SerializePictureLayerTileUpdates(
   }
 }
 
+void SerializeMirrorLayerExtra(MirrorLayerImpl& layer,
+                               viz::mojom::MirrorLayerExtraPtr& extra) {
+  extra->mirrored_layer_id = layer.mirrored_layer_id();
+}
+
+void SerializeSurfaceLayerExtra(SurfaceLayerImpl& layer,
+                                viz::mojom::SurfaceLayerExtraPtr& extra) {
+  extra->surface_range = layer.range();
+  if (layer.deadline_in_frames().has_value()) {
+    extra->deadline_in_frames = layer.deadline_in_frames().value();
+  }
+  extra->stretch_content_to_fill_bounds =
+      layer.stretch_content_to_fill_bounds();
+  extra->surface_hit_testable = layer.surface_hit_testable();
+  extra->has_pointer_events_none = layer.has_pointer_events_none();
+  extra->is_reflection = layer.is_reflection();
+  extra->will_draw_needs_reset = layer.will_draw_needs_reset();
+  extra->override_child_paint_flags = layer.override_child_paint_flags();
+}
+
 void SerializeLayer(LayerImpl& layer,
                     viz::ClientResourceProvider& resource_provider,
                     viz::RasterContextProvider& context_provider,
                     viz::mojom::LayerTreeUpdate& update) {
   auto& wire = *update.layers.emplace_back(viz::mojom::Layer::New());
   wire.id = layer.id();
+  wire.element_id = layer.element_id();
   wire.type = layer.GetLayerType();
   wire.bounds = layer.bounds();
   wire.is_drawable = layer.draws_content();
   wire.contents_opaque = layer.contents_opaque();
   wire.contents_opaque_for_text = layer.contents_opaque_for_text();
+  wire.hit_test_opaqueness = layer.hit_test_opaqueness();
   wire.background_color = layer.background_color();
   wire.safe_opaque_background_color = layer.safe_opaque_background_color();
   wire.update_rect = layer.update_rect();
@@ -411,10 +533,39 @@ void SerializeLayer(LayerImpl& layer,
   wire.clip_tree_index = layer.clip_tree_index();
   wire.effect_tree_index = layer.effect_tree_index();
   wire.scroll_tree_index = layer.scroll_tree_index();
-  if (layer.GetLayerType() == mojom::LayerType::kPicture) {
-    SerializePictureLayerTileUpdates(static_cast<PictureLayerImpl&>(layer),
-                                     resource_provider, context_provider,
-                                     update.tilings);
+  wire.should_check_backface_visibility =
+      layer.should_check_backface_visibility();
+  switch (layer.GetLayerType()) {
+    case mojom::LayerType::kMirror: {
+      auto mirror_layer_extra = viz::mojom::MirrorLayerExtra::New();
+      SerializeMirrorLayerExtra(static_cast<MirrorLayerImpl&>(layer),
+                                mirror_layer_extra);
+      wire.layer_extra = viz::mojom::LayerExtra::NewMirrorLayerExtra(
+          std::move(mirror_layer_extra));
+      break;
+    }
+    case mojom::LayerType::kSurface: {
+      auto surface_layer_extra = viz::mojom::SurfaceLayerExtra::New();
+      SerializeSurfaceLayerExtra(static_cast<SurfaceLayerImpl&>(layer),
+                                 surface_layer_extra);
+      wire.layer_extra = viz::mojom::LayerExtra::NewSurfaceLayerExtra(
+          std::move(surface_layer_extra));
+      break;
+    }
+    case mojom::LayerType::kPicture: {
+      PictureLayerImpl& picture_layer = static_cast<PictureLayerImpl&>(layer);
+      wire.is_backdrop_filter_mask = picture_layer.is_backdrop_filter_mask();
+
+      if (picture_layer.GetRasterSource()->IsSolidColor()) {
+        wire.solid_color = picture_layer.GetRasterSource()->GetSolidColor();
+      }
+      SerializePictureLayerTileUpdates(picture_layer, resource_provider,
+                                       context_provider, update.tilings);
+      break;
+    }
+    default:
+      // TODO(zmo): handle other types of LayerImpl.
+      break;
   }
 }
 
@@ -472,7 +623,7 @@ viz::mojom::TimingFunctionPtr SerializeTimingFunction(
       break;
     }
     default:
-      NOTREACHED_NORETURN();
+      NOTREACHED();
   }
   return wire;
 }
@@ -517,7 +668,7 @@ std::vector<viz::mojom::TransformOperationPtr> SerializeTransformOperations(
         wire_ops.push_back(viz::mojom::TransformOperation::NewIdentity(true));
         break;
       default:
-        NOTREACHED_NORETURN();
+        NOTREACHED();
     }
   }
   return wire_ops;
@@ -632,7 +783,7 @@ viz::mojom::AnimationKeyframeModelPtr SerializeAnimationKeyframeModel(
       // TODO(rockot): Support these curve types too.
       return nullptr;
     default:
-      NOTREACHED_NORETURN();
+      NOTREACHED();
   }
   return wire;
 }
@@ -647,6 +798,36 @@ viz::mojom::AnimationPtr SerializeAnimation(cc::Animation& animation) {
     if (wire_model) {
       wire->keyframe_models.push_back(std::move(wire_model));
     }
+  }
+  return wire;
+}
+
+viz::mojom::ViewTransitionRequestPtr SerializeViewTransitionRequest(
+    const cc::ViewTransitionRequest& request) {
+  auto wire = viz::mojom::ViewTransitionRequest::New();
+  switch (request.type()) {
+    case cc::ViewTransitionRequest::Type::kSave:
+      wire->type = viz::mojom::CompositorFrameTransitionDirectiveType::kSave;
+      break;
+    case cc::ViewTransitionRequest::Type::kAnimateRenderer:
+      wire->type =
+          viz::mojom::CompositorFrameTransitionDirectiveType::kAnimateRenderer;
+      break;
+    case cc::ViewTransitionRequest::Type::kRelease:
+      wire->type = viz::mojom::CompositorFrameTransitionDirectiveType::kRelease;
+      break;
+  }
+  wire->transition_token = request.token();
+  wire->maybe_cross_frame_sink = request.maybe_cross_frame_sink();
+  wire->sequence_id = request.sequence_id();
+  if (request.type() == cc::ViewTransitionRequest::Type::kSave &&
+      !request.capture_resource_ids().empty()) {
+    wire->capture_resource_ids.reserve(request.capture_resource_ids().size());
+    for (const auto& id : request.capture_resource_ids()) {
+      wire->capture_resource_ids.push_back(id);
+    }
+  } else {
+    DCHECK(request.capture_resource_ids().empty());
   }
   return wire;
 }
@@ -671,14 +852,21 @@ void VizLayerContext::SetVisible(bool visible) {
 void VizLayerContext::UpdateDisplayTreeFrom(
     LayerTreeImpl& tree,
     viz::ClientResourceProvider& resource_provider,
-    viz::RasterContextProvider& context_provider) {
+    viz::RasterContextProvider& context_provider,
+    const gfx::Rect& viewport_damage_rect) {
   auto& property_trees = *tree.property_trees();
   auto update = viz::mojom::LayerTreeUpdate::New();
+  update->begin_frame_args = tree.CurrentBeginFrameArgs();
   update->source_frame_number = tree.source_frame_number();
   update->trace_id = tree.trace_id().value();
+  update->page_scale_factor = tree.page_scale_factor()->Current(true);
+  update->min_page_scale_factor = tree.min_page_scale_factor();
+  update->max_page_scale_factor = tree.max_page_scale_factor();
+  update->external_page_scale_factor = tree.external_page_scale_factor();
   update->device_viewport = tree.GetDeviceViewport();
   update->device_scale_factor = tree.device_scale_factor();
   update->painted_device_scale_factor = tree.painted_device_scale_factor();
+  update->display_color_spaces = tree.display_color_spaces();
   if (tree.local_surface_id_from_parent().is_valid()) {
     update->local_surface_id_from_parent = tree.local_surface_id_from_parent();
   }
@@ -691,6 +879,8 @@ void VizLayerContext::UpdateDisplayTreeFrom(
   update->inner_scroll = property_ids.inner_scroll;
   update->outer_clip = property_ids.outer_clip;
   update->outer_scroll = property_ids.outer_scroll;
+
+  update->viewport_damage_rect = viewport_damage_rect;
 
   // This flag will be set if and only if a new layer list was pushed to the
   // active tree during activation, implying that at least one layer addition or
@@ -716,9 +906,9 @@ void VizLayerContext::UpdateDisplayTreeFrom(
       update->transform_nodes, update->num_transform_nodes);
   ComputePropertyTreeUpdate(old_trees.clip_tree(), property_trees.clip_tree(),
                             update->clip_nodes, update->num_clip_nodes);
-  ComputePropertyTreeUpdate(old_trees.effect_tree(),
-                            property_trees.effect_tree(), update->effect_nodes,
-                            update->num_effect_nodes);
+  ComputeEffectTreeUpdate(old_trees.effect_tree(),
+                          property_trees.effect_tree_mutable(),
+                          update->effect_nodes, update->num_effect_nodes);
   ComputePropertyTreeUpdate(old_trees.scroll_tree(),
                             property_trees.scroll_tree(), update->scroll_nodes,
                             update->num_scroll_nodes);
@@ -727,7 +917,28 @@ void VizLayerContext::UpdateDisplayTreeFrom(
 
   last_committed_property_trees_ = property_trees;
 
-  SerializeAnimationUpdates(tree, *update);
+  if (tree.needs_surface_ranges_sync()) {
+    update->surface_ranges.emplace();
+    update->surface_ranges->reserve(tree.SurfaceRanges().size());
+    for (const auto& surface_range : tree.SurfaceRanges()) {
+      update->surface_ranges->push_back(surface_range);
+    }
+    tree.set_needs_surface_ranges_sync(false);
+  }
+  if (tree.HasViewTransitionRequests()) {
+    auto requests = tree.TakeViewTransitionRequests(
+        /*should_set_needs_update_draw_properties=*/false);
+    update->view_transition_requests.emplace();
+    update->view_transition_requests->reserve(requests.size());
+    for (const auto& request : requests) {
+      auto data = SerializeViewTransitionRequest(*request);
+      update->view_transition_requests->push_back(std::move(data));
+    }
+  }
+
+  if (base::FeatureList::IsEnabled(features::kTreeAnimationsInViz)) {
+    SerializeAnimationUpdates(tree, *update);
+  }
   service_->UpdateDisplayTree(std::move(update));
 }
 

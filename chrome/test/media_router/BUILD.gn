@@ -30,7 +30,6 @@ source_set("browser_tests") {
   ]
   deps = [
     ":test_support",
-    "//build:chromeos_buildflags",
     "//chrome/app:generated_resources",
     "//chrome/browser",
     "//chrome/browser/media/router",
@@ -110,6 +109,12 @@ copy("e2e_test_resources") {
   outputs = [
     "$root_out_dir/media_router/browser_test_resources/{{source_file_part}}",
   ]
+}
+
+# Lab performance tests
+group("performance_tests") {
+  testonly = true
+  deps = [ "//chrome/test/media_router/performance:performance_test" ]
 }
 
 # Run separately.  TODO: Documentation on how to run

@@ -16,6 +16,7 @@
 #include "base/time/default_tick_clock.h"
 #include "build/build_config.h"
 #include "net/base/connection_endpoint_metadata.h"
+#include "net/base/connection_migration_information.h"
 #include "net/base/features.h"
 #include "net/base/network_anonymization_key.h"
 #include "net/base/privacy_mode.h"
@@ -52,6 +53,7 @@
 #include "net/quic/test_quic_crypto_client_config_handle.h"
 #include "net/socket/datagram_client_socket.h"
 #include "net/socket/socket_test_util.h"
+#include "net/spdy/multiplexed_session_creation_initiator.h"
 #include "net/spdy/spdy_test_util_common.h"
 #include "net/ssl/ssl_config_service_defaults.h"
 #include "net/test/cert_test_util.h"
@@ -104,6 +106,8 @@ class TestingQuicChromiumClientSession : public QuicChromiumClientSession {
   using QuicChromiumClientSession::QuicChromiumClientSession;
 
   MOCK_METHOD(void, OnPathDegrading, (), (override));
+  MOCK_METHOD(void, RegisterQuicConnectionClosePayload, (), (override));
+  MOCK_METHOD(void, UnregisterQuicConnectionClosePayload, (), (override));
 
   void ReallyOnPathDegrading() { QuicChromiumClientSession::OnPathDegrading(); }
 };
@@ -120,7 +124,7 @@ class QuicChromiumClientSessionTest
         default_read_(
             std::make_unique<MockRead>(SYNCHRONOUS, ERR_IO_PENDING, 0)),
         socket_data_(std::make_unique<SequencedSocketData>(
-            base::make_span(default_read_.get(), 1u),
+            base::span_from_ref(*default_read_),
             base::span<MockWrite>())),
         helper_(&clock_, &random_),
         transport_security_state_(std::make_unique<TransportSecurityState>()),
@@ -199,8 +203,8 @@ class QuicChromiumClientSessionTest
         base::DefaultTickClock::GetInstance(),
         base::SingleThreadTaskRunner::GetCurrentDefault().get(),
         /*socket_performance_watcher=*/nullptr, ConnectionEndpointMetadata(),
-        /*report_ecn=*/true, /*enable_origin_frame=*/true,
-        /*allow_server_preferred_address=*/true,
+        /*enable_origin_frame=*/true, /*allow_server_preferred_address=*/true,
+        MultiplexedSessionCreationInitiator::kUnknown,
         NetLogWithSource::Make(NetLogSourceType::NONE));
     if (connectivity_monitor_) {
       connectivity_monitor_->SetInitialDefaultNetwork(default_network_);
@@ -223,6 +227,9 @@ class QuicChromiumClientSessionTest
     if (session_) {
       if (connectivity_monitor_) {
         session_->RemoveConnectivityObserver(connectivity_monitor_.get());
+      }
+      if (session_->connection()->connected()) {
+        EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload());
       }
       session_->CloseSessionOnError(
           ERR_ABORTED, quic::QUIC_INTERNAL_ERROR,
@@ -432,6 +439,14 @@ TEST_P(QuicChromiumClientSessionTest, Handle) {
   EXPECT_EQ(NetLogSourceType::QUIC_SESSION, session_net_log.source().type);
   EXPECT_EQ(NetLog::Get(), session_net_log.net_log());
 
+  // Set Migration information to the session so that it will be propagated to
+  // the handler on init.
+  auto migration_info = ConnectionMigrationInformation(
+      ConnectionMigrationInformation::NetworkEventCount(
+          /*default_network_change=*/1, /*network_disconnected=*/1,
+          /*network_connected=*/1, /*path_degrading=*/1));
+  session_->SetConnectionMigrationInformationForTesting(migration_info);
+
   std::unique_ptr<QuicChromiumClientSession::Handle> handle =
       session_->CreateHandle(destination_);
   EXPECT_TRUE(handle->IsConnected());
@@ -446,6 +461,15 @@ TEST_P(QuicChromiumClientSessionTest, Handle) {
   EXPECT_EQ(kIpEndPoint, address);
   EXPECT_TRUE(handle->CreatePacketBundler().get() != nullptr);
 
+  auto base_migration_info = migration_info;
+  EXPECT_EQ(handle->GetConnectionMigrationInfoSinceInit(),
+            migration_info - base_migration_info);
+
+  migration_info.event_count.network_connected_num++;
+  session_->OnNetworkConnected(kDefaultNetworkForTests);
+  EXPECT_EQ(handle->GetConnectionMigrationInfoSinceInit(),
+            migration_info - base_migration_info);
+
   CompleteCryptoHandshake();
 
   EXPECT_TRUE(handle->OneRttKeysAvailable());
@@ -457,6 +481,7 @@ TEST_P(QuicChromiumClientSessionTest, Handle) {
                                       TRAFFIC_ANNOTATION_FOR_TESTS));
   EXPECT_TRUE(handle->ReleaseStream() != nullptr);
 
+  EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload());
   quic_data.Resume();
   EXPECT_TRUE(quic_data.AllReadDataConsumed());
   EXPECT_TRUE(quic_data.AllWriteDataConsumed());
@@ -471,6 +496,8 @@ TEST_P(QuicChromiumClientSessionTest, Handle) {
   EXPECT_EQ(session_net_log.net_log(), handle->net_log().net_log());
   EXPECT_EQ(ERR_CONNECTION_CLOSED, handle->GetPeerAddress(&address));
   EXPECT_TRUE(handle->CreatePacketBundler().get() == nullptr);
+  EXPECT_EQ(handle->GetConnectionMigrationInfoSinceInit(),
+            migration_info - base_migration_info);
   {
     // Verify that CreateHandle() works even after the session is closed.
     std::unique_ptr<QuicChromiumClientSession::Handle> handle2 =
@@ -499,6 +526,8 @@ TEST_P(QuicChromiumClientSessionTest, Handle) {
       ERR_CONNECTION_CLOSED,
       handle->RequestStream(/*requires_confirmation=*/false,
                             callback.callback(), TRAFFIC_ANNOTATION_FOR_TESTS));
+  EXPECT_EQ(handle->GetConnectionMigrationInfoSinceInit(),
+            migration_info - base_migration_info);
 }
 
 TEST_P(QuicChromiumClientSessionTest, StreamRequest) {
@@ -520,6 +549,7 @@ TEST_P(QuicChromiumClientSessionTest, StreamRequest) {
                                       TRAFFIC_ANNOTATION_FOR_TESTS));
   EXPECT_TRUE(handle->ReleaseStream() != nullptr);
 
+  EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload());
   quic_data.Resume();
   EXPECT_TRUE(quic_data.AllReadDataConsumed());
   EXPECT_TRUE(quic_data.AllWriteDataConsumed());
@@ -544,6 +574,7 @@ TEST_P(QuicChromiumClientSessionTest, ConfirmationRequiredStreamRequest) {
                                       TRAFFIC_ANNOTATION_FOR_TESTS));
   EXPECT_TRUE(handle->ReleaseStream() != nullptr);
 
+  EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload());
   quic_data.Resume();
   EXPECT_TRUE(quic_data.AllReadDataConsumed());
   EXPECT_TRUE(quic_data.AllWriteDataConsumed());
@@ -573,6 +604,7 @@ TEST_P(QuicChromiumClientSessionTest, StreamRequestBeforeConfirmation) {
 
   EXPECT_TRUE(handle->ReleaseStream() != nullptr);
 
+  EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload());
   quic_data.Resume();
   EXPECT_TRUE(quic_data.AllReadDataConsumed());
   EXPECT_TRUE(quic_data.AllWriteDataConsumed());
@@ -607,6 +639,7 @@ TEST_P(QuicChromiumClientSessionTest, CancelStreamRequestBeforeRelease) {
                                       TRAFFIC_ANNOTATION_FOR_TESTS));
   handle.reset();
 
+  EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload());
   quic_data.Resume();
   EXPECT_TRUE(quic_data.AllReadDataConsumed());
   EXPECT_TRUE(quic_data.AllWriteDataConsumed());
@@ -720,6 +753,7 @@ TEST_P(QuicChromiumClientSessionTest, AsyncStreamRequest) {
   EXPECT_THAT(callback2.WaitForResult(), IsOk());
   EXPECT_TRUE(handle2->ReleaseStream() != nullptr);
 
+  EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload());
   quic_data.Resume();
   EXPECT_TRUE(quic_data.AllReadDataConsumed());
   EXPECT_TRUE(quic_data.AllWriteDataConsumed());
@@ -788,6 +822,7 @@ TEST_P(QuicChromiumClientSessionTest, ReadAfterConnectionClose) {
                                    callback2.callback(),
                                    TRAFFIC_ANNOTATION_FOR_TESTS));
 
+  EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload());
   session_->connection()->CloseConnection(
       quic::QUIC_NETWORK_IDLE_TIMEOUT, "Timed out",
       quic::ConnectionCloseBehavior::SILENT_CLOSE);
@@ -855,6 +890,7 @@ TEST_P(QuicChromiumClientSessionTest, ClosedWithAsyncStreamRequest) {
                                    callback2.callback(),
                                    TRAFFIC_ANNOTATION_FOR_TESTS));
 
+  EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload);
   session_->connection()->CloseConnection(
       quic::QUIC_NETWORK_IDLE_TIMEOUT, "Timed out",
       quic::ConnectionCloseBehavior::SILENT_CLOSE);
@@ -928,6 +964,7 @@ TEST_P(QuicChromiumClientSessionTest, CancelPendingStreamRequest) {
   session_->OnStopSendingFrame(stop_sending);
   EXPECT_EQ(kMaxOpenStreams - 1, session_->GetNumActiveStreams());
 
+  EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload);
   quic_data.Resume();
   EXPECT_TRUE(quic_data.AllReadDataConsumed());
   EXPECT_TRUE(quic_data.AllWriteDataConsumed());
@@ -955,6 +992,7 @@ TEST_P(QuicChromiumClientSessionTest, ConnectionCloseBeforeStreamRequest) {
   session_->connection()->SendPing();
 
   // Pump the message loop to read the connection close packet.
+  EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload);
   base::RunLoop().RunUntilIdle();
 
   // Request a stream and verify that it failed.
@@ -1057,6 +1095,7 @@ TEST_P(QuicChromiumClientSessionTest, ConnectionCloseWithPendingStreamRequest) {
 
   // Close the connection and verify that the StreamRequest completes with
   // an error.
+  EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload());
   quic_data.Resume();
   base::RunLoop().RunUntilIdle();
 
@@ -1621,7 +1660,7 @@ TEST_P(QuicChromiumClientSessionTest, MigrateToSocket) {
       kQuicYieldAfterPacketsRead,
       quic::QuicTime::Delta::FromMilliseconds(
           kQuicYieldAfterDurationMilliseconds),
-      /*report_ecn=*/true, net_log_with_source_);
+      net_log_with_source_);
   new_reader->StartReading();
   std::unique_ptr<QuicChromiumPacketWriter> new_writer(
       CreateQuicChromiumPacketWriter(new_reader->socket(), session_.get()));
@@ -1631,6 +1670,8 @@ TEST_P(QuicChromiumClientSessionTest, MigrateToSocket) {
   IPEndPoint peer_address;
   new_reader->socket()->GetPeerAddress(&peer_address);
   // Migrate session.
+  EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload());
+  EXPECT_CALL(*session_, RegisterQuicConnectionClosePayload());
   EXPECT_TRUE(session_->MigrateToSocket(
       ToQuicSocketAddress(local_address), ToQuicSocketAddress(peer_address),
       std::move(new_reader), std::move(new_writer)));
@@ -1717,7 +1758,7 @@ TEST_P(QuicChromiumClientSessionTest, MigrateToSocketMaxReaders) {
         kQuicYieldAfterPacketsRead,
         quic::QuicTime::Delta::FromMilliseconds(
             kQuicYieldAfterDurationMilliseconds),
-        /*report_ecn=*/true, net_log_with_source_);
+        net_log_with_source_);
     new_reader->StartReading();
     std::unique_ptr<QuicChromiumPacketWriter> new_writer(
         CreateQuicChromiumPacketWriter(new_reader->socket(), session_.get()));
@@ -1727,11 +1768,14 @@ TEST_P(QuicChromiumClientSessionTest, MigrateToSocketMaxReaders) {
     IPEndPoint peer_address;
     new_reader->socket()->GetPeerAddress(&peer_address);
     // Migrate session.
+    EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload());
+    EXPECT_CALL(*session_, RegisterQuicConnectionClosePayload());
     EXPECT_TRUE(session_->MigrateToSocket(
         ToQuicSocketAddress(local_address), ToQuicSocketAddress(peer_address),
         std::move(new_reader), std::move(new_writer)));
     // Spin message loop to complete migration.
     base::RunLoop().RunUntilIdle();
+    EXPECT_CALL(*session_, RegisterQuicConnectionClosePayload());
     alarm_factory_.FireAlarm(
         quic::test::QuicConnectionPeer::GetRetirePeerIssuedConnectionIdAlarm(
             session_->connection()));
@@ -1758,7 +1802,7 @@ TEST_P(QuicChromiumClientSessionTest, MigrateToSocketMaxReaders) {
       kQuicYieldAfterPacketsRead,
       quic::QuicTime::Delta::FromMilliseconds(
           kQuicYieldAfterDurationMilliseconds),
-      /*report_ecn=*/true, net_log_with_source_);
+      net_log_with_source_);
   new_reader->StartReading();
   std::unique_ptr<QuicChromiumPacketWriter> new_writer(
       CreateQuicChromiumPacketWriter(new_reader->socket(), session_.get()));
@@ -1828,7 +1872,7 @@ TEST_P(QuicChromiumClientSessionTest, MigrateToSocketReadError) {
       kQuicYieldAfterPacketsRead,
       quic::QuicTime::Delta::FromMilliseconds(
           kQuicYieldAfterDurationMilliseconds),
-      /*report_ecn=*/true, net_log_with_source_);
+      net_log_with_source_);
   new_reader->StartReading();
   std::unique_ptr<QuicChromiumPacketWriter> new_writer(
       CreateQuicChromiumPacketWriter(new_reader->socket(), session_.get()));
@@ -1838,6 +1882,8 @@ TEST_P(QuicChromiumClientSessionTest, MigrateToSocketReadError) {
   IPEndPoint peer_address;
   new_reader->socket()->GetPeerAddress(&peer_address);
   // Store old socket and migrate session.
+  EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload());
+  EXPECT_CALL(*session_, RegisterQuicConnectionClosePayload());
   EXPECT_TRUE(session_->MigrateToSocket(
       ToQuicSocketAddress(local_address), ToQuicSocketAddress(peer_address),
       std::move(new_reader), std::move(new_writer)));
@@ -1854,6 +1900,7 @@ TEST_P(QuicChromiumClientSessionTest, MigrateToSocketReadError) {
   quic_data2.Resume();
 
   // Read error on new socket causes session close.
+  EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload());
   EXPECT_TRUE(session_->connection()->connected());
   quic_data2.Resume();
   EXPECT_FALSE(session_->connection()->connected());
@@ -1891,8 +1938,8 @@ TEST_P(QuicChromiumClientSessionTest, RetransmittableOnWireTimeout) {
   EXPECT_TRUE(
       QuicChromiumClientSessionPeer::CreateOutgoingStream(session_.get()));
 
-  quic::QuicAlarm& alarm =
-      quic::test::QuicConnectionPeer::GetPingAlarm(session_->connection());
+  quic::test::QuicTestAlarmProxy alarm(
+      quic::test::QuicConnectionPeer::GetPingAlarm(session_->connection()));
   EXPECT_FALSE(alarm.IsSet());
 
   // Send PING, which will be ACKed by the server. After the ACK, there will be
@@ -1907,9 +1954,10 @@ TEST_P(QuicChromiumClientSessionTest, RetransmittableOnWireTimeout) {
   // Advance clock and simulate the alarm firing. This should cause a PING to be
   // sent.
   clock_.AdvanceTime(quic::QuicTime::Delta::FromMilliseconds(200));
-  alarm_factory_.FireAlarm(&alarm);
+  alarm.Fire();
   base::RunLoop().RunUntilIdle();
 
+  EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload());
   quic_data.Resume();
   EXPECT_TRUE(quic_data.AllReadDataConsumed());
   EXPECT_TRUE(quic_data.AllWriteDataConsumed());
@@ -1966,6 +2014,7 @@ TEST_P(QuicChromiumClientSessionTest, ResetOnEmptyResponseHeaders) {
                                              CompletionOnceCallback());
   EXPECT_THAT(rv, IsError(net::ERR_QUIC_PROTOCOL_ERROR));
 
+  EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload());
   base::RunLoop().RunUntilIdle();
   quic_data.Resume();
   EXPECT_TRUE(quic_data.AllReadDataConsumed());
@@ -1997,6 +2046,7 @@ TEST_P(QuicChromiumClientSessionTest,
 
   // Close the session but keep the session around, the connectivity monitor
   // will not remove the tracking immediately.
+  EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload());
   session_->CloseSessionOnError(ERR_ABORTED, quic::QUIC_INTERNAL_ERROR,
                                 quic::ConnectionCloseBehavior::SILENT_CLOSE);
   EXPECT_EQ(1u, connectivity_monitor_->GetNumDegradingSessions());
@@ -2068,6 +2118,7 @@ TEST_P(QuicChromiumClientSessionTest, DegradingWithIPAddressChange) {
   session_->ReallyOnPathDegrading();
   EXPECT_EQ(0u, connectivity_monitor_->GetNumDegradingSessions());
 
+  EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload());
   session_->CloseSessionOnError(ERR_ABORTED, quic::QUIC_INTERNAL_ERROR,
                                 quic::ConnectionCloseBehavior::SILENT_CLOSE);
   EXPECT_EQ(0u, connectivity_monitor_->GetNumDegradingSessions());
@@ -2098,8 +2149,10 @@ TEST_P(QuicChromiumClientSessionTest,
 
   session_->ReallyOnPathDegrading();
   EXPECT_EQ(1u, connectivity_monitor_->GetNumDegradingSessions());
+
   // Close the session but keep the session around, the connectivity monitor
   // should not remove the count immediately.
+  EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload());
   session_->CloseSessionOnError(ERR_ABORTED, quic::QUIC_INTERNAL_ERROR,
                                 quic::ConnectionCloseBehavior::SILENT_CLOSE);
   EXPECT_EQ(1u, connectivity_monitor_->GetNumDegradingSessions());
@@ -2156,6 +2209,7 @@ TEST_P(QuicChromiumClientSessionTest,
   session_->ReallyOnPathDegrading();
   EXPECT_EQ(1u, connectivity_monitor_->GetNumDegradingSessions());
 
+  EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload());
   session_->CloseSessionOnError(ERR_ABORTED, quic::QUIC_INTERNAL_ERROR,
                                 quic::ConnectionCloseBehavior::SILENT_CLOSE);
   EXPECT_EQ(1u, connectivity_monitor_->GetNumDegradingSessions());
@@ -2182,6 +2236,7 @@ TEST_P(QuicChromiumClientSessionTest, WriteErrorDuringCryptoConnect) {
   quic_data.AddSocketDataToFactory(&socket_factory_);
 
   Initialize();
+  EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload());
   ASSERT_THAT(session_->CryptoConnect(callback_.callback()),
               IsError(ERR_QUIC_HANDSHAKE_FAILED));
   // Verify error count is properly recorded.
@@ -2216,6 +2271,7 @@ TEST_P(QuicChromiumClientSessionTest, WriteErrorAfterHandshakeConfirmed) {
   CompleteCryptoHandshake();
 
   // Send a ping so that client has outgoing traffic before receiving packets.
+  EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload());
   session_->connection()->SendPing();
 
   // Verify error count is properly recorded.
@@ -2237,9 +2293,6 @@ TEST_P(QuicChromiumClientSessionTest, WriteErrorAfterHandshakeConfirmed) {
 
 // Much like above, but checking that ECN marks are reported.
 TEST_P(QuicChromiumClientSessionTest, ReportsReceivedEcn) {
-  base::test::ScopedFeatureList scoped_feature_list_;
-  scoped_feature_list_.InitAndEnableFeature(net::features::kReportEcn);
-
   MockQuicData mock_quic_data(version_);
   int write_packet_num = 1, read_packet_num = 0;
   quic::QuicEcnCounts ecn(1, 0, 0);  // 1 ECT(0) packet received
@@ -2321,6 +2374,94 @@ TEST_P(QuicChromiumClientSessionTest, OnOriginFrame) {
   EXPECT_TRUE(session_->received_origins().count(origin2));
   EXPECT_TRUE(session_->received_origins().count(origin3));
   EXPECT_TRUE(session_->received_origins().count(origin4));
+}
+
+TEST_P(QuicChromiumClientSessionTest, SettingEcn) {
+  quic::QuicTagVector copt;
+  copt.push_back(quic::kPRGC);  // Prague Cubic congestion control, uses ECT(1).
+  config_.SetClientConnectionOptions(copt);
+  MockQuicData quic_data(version_);
+  char packet[] = {
+      0x40, 0x72, 0x72, 0x72, 0x72, 0x72, 0x72, 0x72, 0x72, 0x01,
+      0x00, 0x00, 0x01, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a,
+      0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a,
+  };
+  quic_data.AddReadPause();
+  quic_data.AddWrite(ASYNC, std::make_unique<quic::QuicEncryptedPacket>(
+                                packet, sizeof(packet)));
+  quic_data.AddSocketDataToFactory(&socket_factory_);
+  Initialize();
+  auto* mock_socket = reinterpret_cast<const MockUDPClientSocket*>(
+      session_->GetDefaultSocket());
+
+  // The first packet write changes the socket ECN setting.
+  EXPECT_EQ(mock_socket->outgoing_ecn(), ECN_NOT_ECT);
+  session_->connection()->SetEncrypter(
+      quic::ENCRYPTION_FORWARD_SECURE,
+      std::make_unique<quic::test::TaggingEncrypter>(0x0a));
+  session_->connection()->SendPing();
+  EXPECT_EQ(mock_socket->outgoing_ecn(), ECN_ECT1);
+}
+
+TEST_P(QuicChromiumClientSessionTest,
+       RegisterQuicConnectionClosePayloadOnTlsHandshakeConfirmed) {
+  Initialize();
+
+  // Call OnTlsHandshakeConfirmed and verify RegisterQuicConnectionClosePayload
+  // is called.
+  // Since it's not easy to trigger OnTlsHandshakeConfirmed by injecting read
+  // data, this test directly calls OnTlsHandshakeConfirmed().
+  EXPECT_CALL(*session_, RegisterQuicConnectionClosePayload());
+  session_->OnTlsHandshakeConfirmed();
+}
+
+TEST_P(QuicChromiumClientSessionTest,
+       RegisterQuicConnectionClosePayloadOnServerConnectionIdRetired) {
+  MockQuicData quic_data(version_);
+  int packet_num = 1;
+  quic_data.AddRead(ASYNC, ERR_IO_PENDING);
+  quic_data.AddWrite(ASYNC,
+                     client_maker_.MakeInitialSettingsPacket(packet_num++));
+  // Set retire_prior_to=1 to retire the currently active connection ID.
+  quic::QuicConnectionId new_cid = quic::test::TestConnectionId(123456);
+  quic_data.AddRead(ASYNC, server_maker_.Packet(1)
+                               .AddNewConnectionIdFrame(new_cid,
+                                                        /*sequence_number=*/1u,
+                                                        /*retire_prior_to=*/1u)
+                               .Build());
+
+  client_maker_.set_connection_id(new_cid);
+  quic_data.AddWrite(SYNCHRONOUS, client_maker_.Packet(packet_num++)
+                                      .AddAckFrame(/*first_received=*/1,
+                                                   /*largest_received=*/1,
+                                                   /*smallest_received=*/1)
+                                      .AddRetireConnectionIdFrame(
+                                          /*sequence_number=*/0)
+                                      .Build());
+
+  quic_data.AddRead(ASYNC, ERR_IO_PENDING);
+  quic_data.AddRead(ASYNC, ERR_CONNECTION_CLOSED);
+  quic_data.AddSocketDataToFactory(&socket_factory_);
+  Initialize();
+  CompleteCryptoHandshake();
+
+  // Make new connection ID available
+  quic_data.Resume();
+  base::RunLoop().RunUntilIdle();
+
+  // Retire server connection ID and verify that
+  // RegisterQuicConnectionClosePayload is called.
+  EXPECT_CALL(*session_, RegisterQuicConnectionClosePayload());
+  alarm_factory_.FireAlarm(
+      quic::test::QuicConnectionPeer::GetRetirePeerIssuedConnectionIdAlarm(
+          session_->connection()));
+
+  // Close the connection and verify that UnregisterQuicConnectionClosePayload
+  // is called.
+  EXPECT_CALL(*session_, UnregisterQuicConnectionClosePayload());
+  quic_data.Resume();
+  EXPECT_TRUE(quic_data.AllReadDataConsumed());
+  EXPECT_TRUE(quic_data.AllWriteDataConsumed());
 }
 
 }  // namespace

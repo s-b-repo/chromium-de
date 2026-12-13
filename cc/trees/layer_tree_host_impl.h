@@ -32,7 +32,7 @@
 #include "cc/cc_export.h"
 #include "cc/input/actively_scrolling_type.h"
 #include "cc/input/browser_controls_offset_manager_client.h"
-#include "cc/input/browser_controls_offset_tags_info.h"
+#include "cc/input/browser_controls_offset_tag_modifications.h"
 #include "cc/input/input_handler.h"
 #include "cc/input/scrollbar_animation_controller.h"
 #include "cc/layers/layer_collections.h"
@@ -41,17 +41,21 @@
 #include "cc/metrics/event_latency_tracker.h"
 #include "cc/metrics/event_metrics.h"
 #include "cc/metrics/events_metrics_manager.h"
+#include "cc/metrics/frame_sequence_metrics.h"
+#include "cc/metrics/frame_sequence_tracker.h"
 #include "cc/metrics/frame_sequence_tracker_collection.h"
+#include "cc/metrics/submit_info.h"
 #include "cc/metrics/total_frame_counter.h"
 #include "cc/paint/paint_worklet_job.h"
 #include "cc/scheduler/begin_frame_tracker.h"
 #include "cc/scheduler/commit_earlyout_reason.h"
 #include "cc/scheduler/draw_result.h"
-#include "cc/scheduler/scheduler.h"
 #include "cc/scheduler/video_frame_controller.h"
 #include "cc/tiles/tile_manager.h"
+#include "cc/tiles/tile_manager_client.h"
 #include "cc/trees/animated_paint_worklet_tracker.h"
 #include "cc/trees/frame_rate_estimator.h"
+#include "cc/trees/image_animation_controller.h"
 #include "cc/trees/layer_tree_frame_sink_client.h"
 #include "cc/trees/layer_tree_host.h"
 #include "cc/trees/layer_tree_mutator.h"
@@ -63,7 +67,6 @@
 #include "cc/trees/render_frame_metadata.h"
 #include "cc/trees/task_runner_provider.h"
 #include "cc/trees/throttle_decider.h"
-#include "components/viz/client/client_resource_provider.h"
 #include "components/viz/common/frame_sinks/begin_frame_args.h"
 #include "components/viz/common/gpu/context_cache_controller.h"
 #include "components/viz/common/quads/compositor_render_pass.h"
@@ -74,6 +77,7 @@
 #include "components/viz/common/surfaces/surface_range.h"
 #include "components/viz/common/view_transition_element_resource_id.h"
 #include "ui/gfx/geometry/rect.h"
+#include "ui/gfx/geometry/vector2d_f.h"
 
 namespace gfx {
 class PointF;
@@ -81,6 +85,10 @@ class PointF;
 
 namespace ukm {
 class UkmRecorder;
+}
+
+namespace viz {
+class ClientResourceProvider;
 }
 
 namespace cc {
@@ -97,6 +105,7 @@ class LatencyInfoSwapPromiseMonitor;
 class LayerContext;
 class LayerImpl;
 class LayerTreeFrameSink;
+class LayerTreeHostImplClient;
 class LayerTreeImpl;
 class PaintWorkletLayerPainter;
 class MemoryHistory;
@@ -114,89 +123,6 @@ class SynchronousTaskGraphRunner;
 class TaskGraphRunner;
 class UIResourceBitmap;
 class Viewport;
-
-// LayerTreeHost->Proxy callback interface.
-class LayerTreeHostImplClient {
- public:
-  virtual void DidLoseLayerTreeFrameSinkOnImplThread() = 0;
-  virtual void SetBeginFrameSource(viz::BeginFrameSource* source) = 0;
-  virtual void DidReceiveCompositorFrameAckOnImplThread() = 0;
-  virtual void OnCanDrawStateChanged(bool can_draw) = 0;
-  virtual void NotifyReadyToActivate() = 0;
-  virtual bool IsReadyToActivate() = 0;
-  virtual void NotifyReadyToDraw() = 0;
-  // Please call these 2 functions through
-  // LayerTreeHostImpl's SetNeedsRedraw() and SetNeedsOneBeginImplFrame().
-  virtual void SetNeedsRedrawOnImplThread() = 0;
-  virtual void SetNeedsOneBeginImplFrameOnImplThread() = 0;
-  virtual void SetNeedsUpdateDisplayTreeOnImplThread() = 0;
-  virtual void SetNeedsCommitOnImplThread() = 0;
-  virtual void SetNeedsPrepareTilesOnImplThread() = 0;
-  virtual void SetVideoNeedsBeginFrames(bool needs_begin_frames) = 0;
-  virtual void SetDeferBeginMainFrameFromImpl(bool defer_begin_main_frame) = 0;
-  virtual bool IsInsideDraw() = 0;
-  virtual void RenewTreePriority() = 0;
-  virtual void PostDelayedAnimationTaskOnImplThread(base::OnceClosure task,
-                                                    base::TimeDelta delay) = 0;
-  virtual void DidActivateSyncTree() = 0;
-  virtual void DidPrepareTiles() = 0;
-
-  // Called when page scale animation has completed on the impl thread.
-  virtual void DidCompletePageScaleAnimationOnImplThread() = 0;
-
-  // Called when output surface asks for a draw.
-  virtual void OnDrawForLayerTreeFrameSink(bool resourceless_software_draw,
-                                           bool skip_draw) = 0;
-
-  virtual void SetNeedsImplSideInvalidation(
-      bool needs_first_draw_on_activation) = 0;
-
-  virtual void NotifyImageDecodeRequestFinished(int request_id,
-                                                bool decode_succeeded) = 0;
-  virtual void NotifyTransitionRequestFinished(
-      uint32_t sequence_id,
-      const viz::ViewTransitionElementResourceRects&) = 0;
-
-  // Called when a presentation time is requested. |frame_token| identifies
-  // the frame that was presented. |callbacks| holds both impl side and main
-  // side callbacks to be called.
-  virtual void DidPresentCompositorFrameOnImplThread(
-      uint32_t frame_token,
-      PresentationTimeCallbackBuffer::PendingCallbacks callbacks,
-      const viz::FrameTimingDetails& details) = 0;
-
-  virtual void NotifyAnimationWorkletStateChange(
-      AnimationWorkletMutationState state,
-      ElementListType tree_type) = 0;
-
-  virtual void NotifyPaintWorkletStateChange(
-      Scheduler::PaintWorkletState state) = 0;
-
-  virtual void NotifyThroughputTrackerResults(CustomTrackerResults results) = 0;
-
-  virtual void DidObserveFirstScrollDelay(
-      int source_frame_number,
-      base::TimeDelta first_scroll_delay,
-      base::TimeTicks first_scroll_timestamp) = 0;
-
-  // Returns true if the client is currently compositing synchronously. This is
-  // only true in tests, but some behavior needs to be synchronized in non-test
-  // code as a result.
-  virtual bool IsInSynchronousComposite() const = 0;
-
-  virtual void FrameSinksToThrottleUpdated(
-      const base::flat_set<viz::FrameSinkId>& ids) = 0;
-
-  virtual void ClearHistory() = 0;
-
-  virtual void SetHasActiveThreadedScroll(bool is_scrolling) = 0;
-  virtual void SetWaitingForScrollEvent(bool waiting_for_scroll_event) = 0;
-
-  virtual size_t CommitDurationSampleCountForTesting() const = 0;
-
- protected:
-  virtual ~LayerTreeHostImplClient() = default;
-};
 
 // LayerTreeHostImpl owns the LayerImpl trees as well as associated rendering
 // state.
@@ -266,8 +192,6 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
 
     bool opaque;
 
-    // Backing for software compositing.
-    viz::SharedBitmapId shared_bitmap_id;
     base::WritableSharedMemoryMapping shared_mapping;
     // Backing for gpu compositing.
     scoped_refptr<gpu::ClientSharedImage> shared_image;
@@ -293,9 +217,9 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
 
   LayerTreeHostImpl& operator=(const LayerTreeHostImpl&) = delete;
 
-  // TODO(bokan): This getter is an escape-hatch for code that hasn't yet been
-  // cleaned up to decouple input from graphics. Callers should be cleaned up
-  // to avoid calling it and it should be removed.
+  // TODO(crbug.com/404586886): This getter is an escape-hatch for code that
+  // hasn't yet been cleaned up to decouple input from graphics. Callers should
+  // be cleaned up to avoid calling it and it should be removed.
   InputHandler& GetInputHandler();
   const InputHandler& GetInputHandler() const;
 
@@ -303,13 +227,6 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
                                bool anchor_point,
                                float page_scale,
                                base::TimeDelta duration);
-  void SetNeedsAnimateInput();
-  std::unique_ptr<LatencyInfoSwapPromiseMonitor>
-  CreateLatencyInfoSwapPromiseMonitor(ui::LatencyInfo* latency);
-  std::unique_ptr<EventsMetricsManager::ScopedMonitor>
-  GetScopedEventMetricsMonitor(
-      EventsMetricsManager::ScopedMonitor::DoneCallback done_callback);
-  void NotifyInputEvent();
 
   // BrowserControlsOffsetManagerClient implementation.
   float TopControlsHeight() const override;
@@ -354,7 +271,7 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
       const viz::BeginFrameArgs& commit_args,
       bool scroll_and_viewport_changes_synced,
       const BeginMainFrameMetrics* begin_main_frame_metrics,
-      bool commit_timeout = false);
+      bool commit_timeout);
   virtual void BeginCommit(int source_frame_number,
                            BeginMainFrameTraceId trace_id);
   virtual void FinishCommit(CommitState& commit_state,
@@ -375,13 +292,45 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
   void BindToInputHandler(
       std::unique_ptr<InputDelegateForCompositor> delegate) override;
   ScrollTree& GetScrollTree() const override;
+  void ScrollAnimationAbort(ElementId element_id) const override;
+  float GetBrowserControlsTopOffset() const override;
+  void ScrollBegin() const override;
+  void ScrollEnd() const override;
+  void StartScrollSequence(
+      FrameSequenceTrackerType type,
+      FrameInfo::SmoothEffectDrivingThread scrolling_thread) override;
+  void StopSequence(FrameSequenceTrackerType type) override;
+  void PinchBegin() const override;
+  void PinchEnd() const override;
+  void TickScrollAnimations() const override;
+  void ScrollbarAnimationMouseLeave(ElementId element_id) const override;
+  void ScrollbarAnimationMouseMove(
+      ElementId element_id,
+      gfx::PointF device_viewport_point) const override;
+  bool ScrollbarAnimationMouseDown(ElementId element_id) const override;
+  bool ScrollbarAnimationMouseUp(ElementId element_id) const override;
+  double PredictViewportBoundsDelta(
+      double current_bounds_delta,
+      gfx::Vector2dF scroll_distance) const override;
+  bool ElementHasImplOnlyScrollAnimation(ElementId) const override;
+  std::optional<gfx::PointF> UpdateImplAnimationScrollTargetWithDelta(
+      gfx::Vector2dF adjusted_delta,
+      int scroll_node_id,
+      base::TimeDelta delayed_by,
+      ElementId element_id) const override;
+  void SetNeedsAnimateInput() override;
+  std::unique_ptr<LatencyInfoSwapPromiseMonitor>
+  CreateLatencyInfoSwapPromiseMonitor(ui::LatencyInfo* latency) override;
+  std::unique_ptr<EventsMetricsManager::ScopedMonitor>
+  GetScopedEventMetricsMonitor(
+      EventsMetricsManager::ScopedMonitor::DoneCallback done_callback) override;
+  void NotifyInputEvent(bool is_fling) override;
   bool HasAnimatedScrollbars() const override;
   // Already overridden for BrowserControlsOffsetManagerClient which declares a
   // method of the same name.
   // void SetNeedsCommit();
   void SetNeedsFullViewportRedraw() override;
   void DidUpdateScrollAnimationCurve() override;
-  void AccumulateScrollDeltaForTracing(const gfx::Vector2dF& delta) override;
   void DidStartPinchZoom() override;
   void DidUpdatePinchZoom() override;
   void DidEndPinchZoom() override;
@@ -390,7 +339,9 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
   void DidMouseLeave() override;
   bool IsInHighLatencyMode() const override;
   void WillScrollContent(ElementId element_id) override;
-  void DidScrollContent(ElementId element_id, bool animated) override;
+  void DidScrollContent(ElementId element_id,
+                        bool animated,
+                        const gfx::Vector2dF& scroll_delta) override;
   float DeviceScaleFactor() const override;
   float PageScaleFactor() const override;
   gfx::Size VisualDeviceViewportSize() const override;
@@ -402,8 +353,8 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
       BrowserControlsState constraints,
       BrowserControlsState current,
       bool animate,
-      base::optional_ref<const BrowserControlsOffsetTagsInfo> offset_tags_info)
-      override;
+      base::optional_ref<const BrowserControlsOffsetTagModifications>
+          offset_tag_modifications) override;
   bool HasScrollLinkedAnimation(ElementId for_scroller) const override;
 
   void DetachInputDelegateAndRenderFrameObserver();
@@ -557,6 +508,7 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
   void SetIsLikelyToRequireADraw(bool is_likely_to_require_a_draw) override;
   std::unique_ptr<TilesWithResourceIterator> CreateTilesWithResourceIterator()
       override;
+  viz::SharedImageFormat GetTileFormat() const override;
   TargetColorParams GetTargetColorParams(
       gfx::ContentColorUsage content_color_usage) const override;
   void RequestImplSideInvalidationForCheckerImagedTiles() override;
@@ -720,8 +672,7 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
   bool visible() const { return visible_; }
 
   void SetNeedsOneBeginImplFrame();
-  void SetNeedsRedraw();
-  void SetNeedsUpdateDisplayTree();
+  void SetNeedsRedraw(bool animation_only = false);
 
   ManagedMemoryPolicy ActualManagedMemoryPolicy() const;
 
@@ -838,7 +789,7 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
   // by the desired amount without an animation.
   bool ScrollAnimationCreate(const ScrollNode& scroll_node,
                              const gfx::Vector2dF& scroll_amount,
-                             base::TimeDelta delayed_by);
+                             base::TimeDelta delayed_by) override;
   void AutoScrollAnimationCreate(const ScrollNode& scroll_node,
                                  const gfx::PointF& target_offset,
                                  float autoscroll_velocity);
@@ -851,7 +802,7 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
     return paint_worklet_painter_.get();
   }
 
-  void QueueImageDecode(int request_id, const PaintImage& image);
+  void QueueImageDecode(int request_id, const DrawImage& image);
   std::vector<std::pair<int, bool>> TakeCompletedImageDecodeRequests();
   // Returns mutator events to be handled by BeginMainFrame.
   std::unique_ptr<MutatorEvents> TakeMutatorEvents();
@@ -870,7 +821,7 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
     return frame_trackers_.FrameSequenceTrackerActiveTypes();
   }
 
-  void RenewTreePriorityForTesting() { client_->RenewTreePriority(); }
+  void RenewTreePriorityForTesting();
 
   void SetRenderFrameObserver(
       std::unique_ptr<RenderFrameMetadataObserver> observer);
@@ -879,6 +830,8 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
 
   void SetUkmSmoothnessDestination(
       base::WritableSharedMemoryMapping ukm_smoothness_data);
+  void SetUkmDroppedFramesDestination(
+      base::WritableSharedMemoryMapping ukm_dropped_frames_data);
 
   // Notifies FrameTrackers, impl side callbacks that the compsitor frame
   // was presented.
@@ -911,9 +864,7 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
   }
 
   // Returns true if the client is currently compositing synchronously.
-  bool IsInSynchronousComposite() const {
-    return client_->IsInSynchronousComposite();
-  }
+  bool IsInSynchronousComposite() const;
 
   RasterQueryQueue* GetRasterQueryQueueForTesting() const {
     return pending_raster_queries_.get();
@@ -938,6 +889,8 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
       uint32_t sequence_id,
       const viz::ViewTransitionElementResourceId& id,
       const gfx::RectF& rect);
+
+  void UpdateChildLocalSurfaceId();
 
  protected:
   LayerTreeHostImpl(
@@ -975,12 +928,6 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
   // Holds image decode cache instance. It can either be a shared cache or
   // a cache create by this instance. Which is used depends on the settings.
   class ImageDecodeCacheHolder;
-
-  // TODO(https://crbug.com/365813260): Remove once the bug is analyzed and
-  // solved.
-  void CrashWhenMaxTextureSizeIsUninitialized() const;
-
-  void UpdateChildLocalSurfaceId();
 
   void CollectScrollbarUpdatesForCommit(
       CompositorCommitData* commit_data) const;
@@ -1073,7 +1020,8 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
                            const viz::FrameTimingDetails& details);
 
   // Notifies client about the custom tracker results.
-  void NotifyThroughputTrackerResults(const CustomTrackerResults& results);
+  void NotifyCompositorMetricsTrackerResults(
+      const CustomTrackerResults& results);
 
   // Wrapper for checking and updating |contains_srgb_cache_|.
   bool CheckColorSpaceContainsSrgb(const gfx::ColorSpace& color_space) const;
@@ -1088,10 +1036,6 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
   // Returns whether the LayerTreeHostImpl is running on a renderer process.
   bool RunningOnRendererProcess() const;
 
-  // Flags the tree as needing either a redraw or a display tree updating,
-  // depending on whether or not it has a display tree.
-  void SetNeedsRedrawOrUpdateDisplayTree();
-
   // Returns the most up to date display color spaces.
   gfx::DisplayColorSpaces GetDisplayColorSpaces() const;
 
@@ -1101,6 +1045,7 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
 
   const LayerTreeSettings settings_;
   const bool use_layer_context_for_display_;
+  const bool use_layer_context_for_animations_;
 
   // This is set to true only if:
   //  . The compositor is running single-threaded (i.e. there is no separate
@@ -1135,7 +1080,7 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
 
   // The following scoped variables must not outlive the
   // |layer_tree_frame_sink_|.
-  // These should be transfered to viz::ContextCacheController's
+  // These should be transferred to viz::ContextCacheController's
   // ClientBecameNotVisible() before the output surface is destroyed.
   std::unique_ptr<viz::ContextCacheController::ScopedVisibility>
       compositor_context_visibility_;
@@ -1184,6 +1129,7 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
   std::unique_ptr<PageScaleAnimation> page_scale_animation_;
 
   base::WritableSharedMemoryMapping ukm_smoothness_mapping_;
+  base::WritableSharedMemoryMapping ukm_dropped_frames_mapping_;
 
   TotalFrameCounter total_frame_counter_;
   // `dropped_frame_counter_` holds a pointer `to ukm_smoothness_mapping_` so
@@ -1209,6 +1155,7 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
   bool resourceless_software_draw_ = false;
 
   gfx::Rect viewport_damage_rect_;
+  std::optional<base::CheckedNumeric<uint32_t>> total_invalidated_area_ = 0;
 
   std::unique_ptr<MutatorHost> mutator_host_;
   std::unique_ptr<MutatorEvents> mutator_events_;
@@ -1255,6 +1202,7 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
   std::unique_ptr<Viewport> viewport_;
 
   gfx::Size visual_device_viewport_size_;
+
   // Set to true if viewport is mobile optimized by using meta tag
   // <meta name="viewport" content="width=device-width">
   // or
@@ -1265,7 +1213,7 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
 
   bool may_throttle_if_undrawn_frames_ = true;
 
-  // These completion states to be transfered to the main thread when we
+  // These completion states to be transferred to the main thread when we
   // begin main frame. The pair represents a request id and the completion (ie
   // success) state.
   std::vector<std::pair<int, bool>> completed_image_decode_requests_;
@@ -1342,6 +1290,7 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
   std::unique_ptr<LCDTextMetricsReporter> lcd_text_metrics_reporter_;
 
   FrameRateEstimator frame_rate_estimator_;
+  bool has_non_fling_input_since_last_frame_ = false;
   bool has_observed_first_scroll_delay_ = false;
 
   // True if we are measuring smoothness in TotalFrameCounter and
@@ -1366,14 +1315,26 @@ class CC_EXPORT LayerTreeHostImpl : public TileManagerClient,
 
   float top_controls_visible_height_ = 0.f;
 
+  // Maximum scroll delta update in x or y direction since last begin impl
+  // frame.
+  float frame_max_scroll_delta_ = 0.f;
+
+  // Time delta between last and current begin impl frame.
+  base::TimeDelta begin_frame_time_delta_;
+
   base::flat_set<ElementId> pending_invalidation_raster_inducing_scrolls_;
 
   std::unordered_map<uint32_t, viz::ViewTransitionElementResourceRects>
       view_transition_content_rects_;
 
   // Last drawn frame's BeginFrameArgs, used to check whether the active tree
-  // was re-used.
+  // was reused.
   viz::BeginFrameArgs last_draw_active_tree_begin_frame_args_;
+
+  // When true we will save all `EventMetrics` associated with a scroll, even
+  // if they cause no damage. This way their termination time can be properly
+  // attributed to the end of frame production for the given VSync.
+  const bool zero_scroll_metrics_update_enabled_;
 
   // Must be the last member to ensure this is destroyed first in the
   // destruction order and invalidates all weak pointers.

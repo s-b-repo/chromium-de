@@ -11,7 +11,6 @@
 #include "third_party/blink/renderer/core/css/style_rule.h"
 #include "third_party/blink/renderer/core/display_lock/display_lock_utilities.h"
 #include "third_party/blink/renderer/core/dom/element.h"
-#include "third_party/blink/renderer/core/dom/node_computed_style.h"
 #include "third_party/blink/renderer/core/execution_context/execution_context.h"
 #include "third_party/blink/renderer/core/frame/web_feature.h"
 #include "third_party/blink/renderer/core/html/html_anchor_element.h"
@@ -36,7 +35,7 @@ class Conjunction : public DocumentRulePredicate {
   ~Conjunction() override = default;
 
   bool Matches(const HTMLAnchorElementBase& el) const override {
-    return base::ranges::all_of(clauses_, [&](DocumentRulePredicate* clause) {
+    return std::ranges::all_of(clauses_, [&](DocumentRulePredicate* clause) {
       return clause->Matches(el);
     });
   }
@@ -86,7 +85,7 @@ class Disjunction : public DocumentRulePredicate {
   ~Disjunction() override = default;
 
   bool Matches(const HTMLAnchorElementBase& el) const override {
-    return base::ranges::any_of(clauses_, [&](DocumentRulePredicate* clause) {
+    return std::ranges::any_of(clauses_, [&](DocumentRulePredicate* clause) {
       return clause->Matches(el);
     });
   }
@@ -237,8 +236,8 @@ class CSSSelectorPredicate : public DocumentRulePredicate {
     const ComputedStyle* computed_style = link.GetComputedStyle();
     DCHECK(computed_style);
     DCHECK(!DisplayLockUtilities::LockedAncestorPreventingStyle(link));
-    const Persistent<HeapHashSet<WeakMember<StyleRule>>>& matched_selectors =
-        computed_style->DocumentRulesSelectors();
+    const Persistent<GCedHeapHashSet<WeakMember<StyleRule>>>&
+        matched_selectors = computed_style->DocumentRulesSelectors();
     if (!matched_selectors) {
       return false;
     }
@@ -544,11 +543,11 @@ DocumentRulePredicate* DocumentRulePredicate::Parse(
     }
     // Let patterns be an empty list.
     HeapVector<Member<URLPattern>> patterns;
+    v8::Isolate* isolate = execution_context->GetIsolate();
     // For each rawPattern of rawPatterns:
     for (JSONValue* raw_pattern : raw_patterns) {
-      URLPattern* pattern =
-          ParseRawPattern(execution_context->GetIsolate(), raw_pattern,
-                          base_url, IGNORE_EXCEPTION, out_error);
+      URLPattern* pattern = ParseRawPattern(
+          isolate, raw_pattern, base_url, IgnoreException(isolate), out_error);
       // If those steps throw, `pattern` will be null. Ignore the exception and
       // return null.
       if (!pattern) {
@@ -601,10 +600,10 @@ DocumentRulePredicate* DocumentRulePredicate::Parse(
 
       // Parse a selector from rawSelector. If the result is failure, then
       // return null. Otherwise, let selector be the result.
-      base::span<CSSSelector> selector_vector = CSSParser::ParseSelector(
-          css_parser_context, CSSNestingType::kNone,
-          /*parent_rule_for_nesting=*/nullptr, /*is_within_scope=*/false,
-          nullptr, raw_selector_string, arena);
+      base::span<CSSSelector> selector_vector =
+          CSSParser::ParseSelector(css_parser_context, CSSNestingType::kNone,
+                                   /*parent_rule_for_nesting=*/nullptr, nullptr,
+                                   raw_selector_string, arena);
       if (selector_vector.empty()) {
         SetParseErrorMessage(
             out_error, String::Format("\"%s\" is not a valid selector.",
@@ -632,20 +631,17 @@ DocumentRulePredicate* DocumentRulePredicate::MakeDefaultPredicate() {
 
 HeapVector<Member<DocumentRulePredicate>>
 DocumentRulePredicate::GetSubPredicatesForTesting() const {
-  NOTREACHED_IN_MIGRATION();
-  return {};
+  NOTREACHED();
 }
 
 HeapVector<Member<URLPattern>> DocumentRulePredicate::GetURLPatternsForTesting()
     const {
-  NOTREACHED_IN_MIGRATION();
-  return {};
+  NOTREACHED();
 }
 
 HeapVector<Member<StyleRule>> DocumentRulePredicate::GetStyleRulesForTesting()
     const {
-  NOTREACHED_IN_MIGRATION();
-  return {};
+  NOTREACHED();
 }
 
 void DocumentRulePredicate::Trace(Visitor*) const {}

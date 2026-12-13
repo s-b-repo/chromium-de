@@ -6,11 +6,13 @@
 
 #include <optional>
 
+#include "base/auto_reset.h"
 #include "base/check_op.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_forward.h"
 #include "base/functional/callback_helpers.h"
+#include "base/memory/raw_ref.h"
 #include "base/memory/weak_ptr.h"
 #include "base/notreached.h"
 #include "base/scoped_observation.h"
@@ -19,9 +21,9 @@
 #include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
-#include "build/chromeos_buildflags.h"
 #include "chrome/app/vector_icons/vector_icons.h"
 #include "chrome/browser/browser_process.h"
+#include "chrome/browser/enterprise/browser_management/management_service_factory.h"
 #include "chrome/browser/enterprise/util/managed_browser_utils.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_attributes_entry.h"
@@ -32,6 +34,7 @@
 #include "chrome/browser/signin/account_consistency_mode_manager.h"
 #include "chrome/browser/signin/identity_manager_factory.h"
 #include "chrome/browser/signin/signin_ui_util.h"
+#include "chrome/browser/signin/signin_util.h"
 #include "chrome/browser/sync/sync_service_factory.h"
 #include "chrome/browser/sync/sync_ui_util.h"
 #include "chrome/browser/themes/theme_service_factory.h"
@@ -40,8 +43,8 @@
 #include "chrome/browser/ui/color/chrome_color_id.h"
 #include "chrome/browser/ui/profiles/profile_colors_util.h"
 #include "chrome/browser/ui/ui_features.h"
-#include "chrome/browser/ui/views/dotted_icon.h"
 #include "chrome/browser/ui/views/profiles/avatar_toolbar_button.h"
+#include "chrome/browser/ui/views/profiles/profile_menu_coordinator.h"
 #include "chrome/browser/ui/web_applications/app_browser_controller.h"
 #include "chrome/common/pref_names.h"
 #include "chrome/grit/branded_strings.h"
@@ -58,6 +61,7 @@
 #include "components/signin/public/identity_manager/primary_account_change_event.h"
 #include "components/sync/base/features.h"
 #include "components/sync/service/sync_service.h"
+#include "google_apis/gaia/gaia_id.h"
 #include "google_apis/gaia/google_service_auth_error.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/base/resource/resource_bundle.h"
@@ -71,8 +75,6 @@ namespace {
 // test the behaviors while a delay is ongoing.
 constexpr base::TimeDelta kInfiniteTimeForTesting = base::TimeDelta::Max();
 
-constexpr float kAvatarIconSigninPendingShrinkRatio = 0.75;
-
 constexpr base::TimeDelta kShowNameDuration = base::Seconds(3);
 static std::optional<base::TimeDelta> g_show_name_duration_for_testing;
 
@@ -80,9 +82,10 @@ constexpr base::TimeDelta kShowSigninPendingTextDelay = base::Minutes(50);
 static std::optional<base::TimeDelta>
     g_show_signin_pending_text_delay_for_testing;
 
-// Enterprise custom labels have a limmit of 16 characters, so they will be cut
-// at the 17th characters.
-constexpr int kMaximumEnterpriseCustomLabelLengthCutOff = 17;
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+constexpr base::TimeDelta kHistorySyncOptinDuration = base::Seconds(60);
+static std::optional<base::TimeDelta> g_history_sync_optin_duration_for_testing;
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
 
 ProfileAttributesStorage& GetProfileAttributesStorage() {
   return g_browser_process->profile_manager()->GetProfileAttributesStorage();
@@ -107,23 +110,6 @@ gfx::Image GetGaiaAccountImage(Profile* profile) {
   return gfx::Image();
 }
 
-// Expected to be called when Management is set and enterprise badging is
-// enabled. Returns:
-// - true for Work.
-// - false for School.
-bool IsManagementWork(Profile* profile) {
-  CHECK(enterprise_util::CanShowEnterpriseBadgingForAvatar(profile));
-  auto* identity_manager = IdentityManagerFactory::GetForProfile(profile);
-  auto management_environment = enterprise_util::GetManagementEnvironment(
-      profile, identity_manager->FindExtendedAccountInfoByAccountId(
-                   identity_manager->GetPrimaryAccountId(
-                       signin::ConsentLevel::kSignin)));
-  CHECK_NE(management_environment,
-           enterprise_util::ManagementEnvironment::kNone);
-  return management_environment ==
-         enterprise_util::ManagementEnvironment::kWork;
-}
-
 }  // namespace
 
 namespace internal {
@@ -143,6 +129,9 @@ enum class ButtonState {
   kPassphraseError,
   // Catch-all for remaining errors in sync-the-feature or sync-the-transport.
   kSyncError,
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+  kHistorySyncOptin,
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
   // Includes Work and School.
   kManagement,
   kNormal
@@ -156,6 +145,7 @@ class SyncErrorStateProvider;
 class SigninPendingStateProvider;
 class ShowIdentityNameStateProvider;
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
+class HistorySyncOptinStateProvider;
 class ManagementStateProvider;
 #endif
 
@@ -168,6 +158,7 @@ class StateVisitor {
   virtual void visit(const SigninPendingStateProvider* state_provider) = 0;
   virtual void visit(const ShowIdentityNameStateProvider* state_provider) = 0;
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
+  virtual void visit(const HistorySyncOptinStateProvider* state_provider) = 0;
   virtual void visit(const ManagementStateProvider* state_provider) = 0;
 #endif
 };
@@ -177,6 +168,22 @@ class StateObserver {
   virtual void OnStateProviderUpdateRequest(StateProvider* state_provider) = 0;
 
   virtual ~StateObserver() = default;
+};
+
+// StateManagerObserver is used to observe changes in the active button state.
+//
+// NOTE: This should only be used by `StateProvider`(s) if they really need to
+// know when the active state changes. `StateProvider`(s) should be as
+// independent as possible and in most cases this is not needed.
+class StateManagerObserver {
+ public:
+  // Called by `StateManager` when the active button state changes.
+  // `old_state` will be `std::nullopt` if there was no active state before
+  // (i.e. initialization).
+  virtual void OnButtonStateChanged(std::optional<ButtonState> old_state,
+                                    ButtonState new_state) = 0;
+
+  virtual ~StateManagerObserver() = default;
 };
 
 // Each implementation of StateProvider should be able to manage itself with the
@@ -214,7 +221,7 @@ class StateProvider {
   // it should call this method to attempt to propagate the changes.
   void RequestUpdate() { state_observer_->OnStateProviderUpdateRequest(this); }
 
-  virtual void accept(StateVisitor& visitor) const {}
+  virtual void Accept(StateVisitor& visitor) const {}
 
   virtual ~StateProvider() = default;
 
@@ -276,7 +283,7 @@ class ExplicitStateProvider : public StateProvider {
 
  private:
   // StateProvider:
-  void accept(StateVisitor& visitor) const override { visitor.visit(this); }
+  void Accept(StateVisitor& visitor) const override { visitor.visit(this); }
 
   bool active_ = true;
 
@@ -391,7 +398,7 @@ class ShowIdentityNameStateProvider : public StateProvider,
 
  private:
   // StateProvider:
-  void accept(StateVisitor& visitor) const override { visitor.visit(this); }
+  void Accept(StateVisitor& visitor) const override { visitor.visit(this); }
 
   // Initiates showing the identity.
   void OnUserIdentityChanged() {
@@ -423,6 +430,12 @@ class ShowIdentityNameStateProvider : public StateProvider,
   // Shows the name in the identity pill. If the name is already showing, this
   // extends the duration.
   void ShowIdentityName() {
+    // Do not show the identity name if the enterprise badging is enabled for
+    // the avatar.
+    if (enterprise_util::CanShowEnterpriseBadgingForAvatar(&profile_.get())) {
+      return;
+    }
+
     ++show_identity_request_count_;
     waiting_for_image_ = false;
 
@@ -490,6 +503,168 @@ class ShowIdentityNameStateProvider : public StateProvider,
   base::WeakPtrFactory<ShowIdentityNameStateProvider> weak_ptr_factory_{this};
 };
 
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+class HistorySyncOptinStateProvider : public StateProvider,
+                                      public StateManagerObserver {
+ public:
+  explicit HistorySyncOptinStateProvider(StateObserver& state_observer,
+                                         Browser& browser)
+      : StateProvider(state_observer),
+        profile_(*browser.profile()),
+        identity_manager_(
+            *IdentityManagerFactory::GetForProfile(browser.profile())),
+        browser_(browser) {}
+  ~HistorySyncOptinStateProvider() override = default;
+
+  // StateProvider:
+  bool IsActive() const override {
+    if (!triggered_) {
+      return false;
+    }
+    // Make sure the user is allowed to sync before showing the pill (although
+    // triggering the pill should already check that, in practice there might be
+    // a change in state between the pill is triggered and it is shown, e.g. the
+    // delay due to button states hierarchy).
+    return IsAllowedToSync();
+  }
+
+  std::optional<base::RepeatingClosure> GetButtonAction() {
+    return base::BindRepeating(&HistorySyncOptinStateProvider::OnButtonClick,
+                               // This is safe because `AvatarToolbarButton`
+                               // owning all the providers owns the callback.
+                               base::Unretained(this));
+  }
+
+  // StateManagerObserver:
+  void OnButtonStateChanged(std::optional<ButtonState> old_state,
+                            ButtonState new_state) override {
+    switch (new_state) {
+      case ButtonState::kHistorySyncOptin:
+        // If the new button state is `HistorySyncOptin`, make sure it collapses
+        // after a given delay.
+        clear_timer_.Start(FROM_HERE,
+                           g_history_sync_optin_duration_for_testing.value_or(
+                               kHistorySyncOptinDuration),
+                           base::BindOnce(&HistorySyncOptinStateProvider::Clear,
+                                          // This is safe because
+                                          // `HistorySyncOptinStateProvider`
+                                          // owns `clear_timer_`.
+                                          base::Unretained(this)));
+        return;
+      case ButtonState::kUpgradeClientError:
+      case ButtonState::kPassphraseError:
+      case ButtonState::kSyncError:
+      case ButtonState::kSigninPending:
+      case ButtonState::kSyncPaused:
+      case ButtonState::kExplicitTextShowing:
+        Clear();
+        return;
+      case ButtonState::kShowIdentityName:
+      case ButtonState::kIncognitoProfile:
+      case ButtonState::kGuestSession:
+        break;
+      case ButtonState::kNormal:
+      case ButtonState::kManagement:
+        CHECK(!clear_timer_.IsRunning());
+        break;
+    }
+    if (!old_state.has_value()) {
+      return;
+    }
+    switch (*old_state) {
+      case ButtonState::kShowIdentityName:
+        // `ShowIdentityName` state should be followed by `HistorySyncOptin`
+        // state.
+        Trigger();
+        break;
+      case ButtonState::kIncognitoProfile:
+      case ButtonState::kGuestSession:
+      case ButtonState::kNormal:
+      case ButtonState::kExplicitTextShowing:
+      case ButtonState::kHistorySyncOptin:
+      case ButtonState::kSyncError:
+      case ButtonState::kManagement:
+      case ButtonState::kSigninPending:
+      case ButtonState::kSyncPaused:
+      case ButtonState::kUpgradeClientError:
+      case ButtonState::kPassphraseError:
+        break;
+    }
+  }
+
+  void ForceDelayTimeoutForTesting() { Clear(); }
+
+ private:
+  // StateProvider:
+  void Accept(StateVisitor& visitor) const override { visitor.visit(this); }
+
+  void OnButtonClick() {
+    switch (switches::kHistorySyncOptinExpansionPillOption.Get()) {
+      case switches::HistorySyncOptinExpansionPillOption::kBrowseAcrossDevices:
+      case switches::HistorySyncOptinExpansionPillOption::kSyncHistory:
+      case switches::HistorySyncOptinExpansionPillOption::
+          kSeeTabsFromOtherDevices:
+        signin_ui_util::EnableSyncFromSingleAccountPromo(
+            &profile_.get(),
+            identity_manager_->GetPrimaryAccountInfo(
+                signin::ConsentLevel::kSignin),
+            signin_metrics::AccessPoint::
+                kHistorySyncOptinExpansionPillOnStartup);
+        break;
+      case switches::HistorySyncOptinExpansionPillOption::
+          kSyncHistoryProfileMenu:
+        ProfileMenuCoordinator::GetOrCreateForBrowser(&browser_.get())
+            ->Show(/*is_source_accelerator=*/false,
+                   signin_metrics::AccessPoint::
+                       kHistorySyncOptinExpansionPillOnStartup);
+        break;
+    }
+    Clear();
+  }
+
+  bool IsAllowedToSync() const {
+    return SyncServiceFactory::IsSyncAllowed(&profile_.get()) &&
+           signin_util::GetSignedInState(&identity_manager_.get()) ==
+               signin_util::SignedInState::kSignedIn;
+  }
+
+  void Trigger() {
+    if (triggered_) {
+      return;
+    }
+    // Do not trigger the pill if the user is not allowed to sync.
+    if (!IsAllowedToSync()) {
+      return;
+    }
+    triggered_ = true;
+    RequestUpdate();
+  }
+
+  void Clear() {
+    if (!triggered_) {
+      return;
+    }
+    if (clear_timer_.IsRunning()) {
+      // If `Clear` wasn't triggered by the timer, stop the timer.
+      clear_timer_.Stop();
+    }
+    triggered_ = false;
+    RequestUpdate();
+  }
+
+  // TODO(crbug.com/407708165): Add triggering the pill on inactivity.
+  bool triggered_ = false;
+
+  raw_ref<Profile> profile_;
+  raw_ref<signin::IdentityManager> identity_manager_;
+
+  // This is needed to delay the creation of `ProfileMenuCoordinator`.
+  raw_ref<Browser> browser_;
+
+  base::OneShotTimer clear_timer_;
+};
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
+
 // This provider observes sync errors (including transport mode). It can be
 // configured to listen to a specific error with `sync_error_type`, or to all
 // errors by passing nullopt. That way specific `SyncErrorStateProvider`s can
@@ -498,6 +673,13 @@ class ShowIdentityNameStateProvider : public StateProvider,
 class SyncErrorStateProvider : public StateProvider,
                                public syncer::SyncServiceObserver {
  public:
+  struct AvatarError {
+    AvatarSyncErrorType avatar_error = AvatarSyncErrorType::kUpgradeClientError;
+    std::string email;
+
+    friend bool operator==(const AvatarError&, const AvatarError&) = default;
+  };
+
   explicit SyncErrorStateProvider(
       StateObserver& state_observer,
       Profile& profile,
@@ -505,7 +687,7 @@ class SyncErrorStateProvider : public StateProvider,
       : StateProvider(state_observer),
         profile_(profile),
         sync_error_type_(sync_error_type),
-        last_avatar_error_(::GetAvatarSyncErrorType(&profile)) {
+        last_avatar_error_(GetAvatarError(&profile)) {
     if (auto* sync_service = SyncServiceFactory::GetForProfile(&profile)) {
       sync_service_observation_.Observe(sync_service);
     }
@@ -521,17 +703,37 @@ class SyncErrorStateProvider : public StateProvider,
   // std::nullopt if there is no error or if the error does not match
   // `sync_error_type_`.
   std::optional<AvatarSyncErrorType> GetLastAvatarSyncErrorType() const {
+    return HasError(last_avatar_error_) ? std::optional<AvatarSyncErrorType>(
+                                              last_avatar_error_->avatar_error)
+                                        : std::nullopt;
+  }
+
+  std::optional<AvatarError> GetLastAvatarSyncError() const {
     return HasError(last_avatar_error_) ? last_avatar_error_ : std::nullopt;
   }
 
  private:
+  // Computes the current avatar error.
+  static std::optional<AvatarError> GetAvatarError(Profile* profile) {
+    std::optional<AvatarSyncErrorType> error_type =
+        ::GetAvatarSyncErrorType(profile);
+    if (!error_type) {
+      return std::nullopt;
+    }
+
+    const syncer::SyncService* service =
+        SyncServiceFactory::GetForProfile(profile);
+    CHECK(service);
+
+    return AvatarError{error_type.value(), service->GetAccountInfo().email};
+  }
+
   // StateProvider:
-  void accept(StateVisitor& visitor) const override { visitor.visit(this); }
+  void Accept(StateVisitor& visitor) const override { visitor.visit(this); }
 
   // syncer::SyncServiceObserver:
   void OnStateChanged(syncer::SyncService*) override {
-    const std::optional<AvatarSyncErrorType> error =
-        ::GetAvatarSyncErrorType(&profile_.get());
+    const std::optional<AvatarError> error = GetAvatarError(&profile_.get());
     if (last_avatar_error_ == error) {
       return;
     }
@@ -554,13 +756,13 @@ class SyncErrorStateProvider : public StateProvider,
   // Returns true if `avatar_sync_error` has a value and the value matches
   // `sync_error_type_`. If `sync_error_type_` is std::nullopt then any
   // non-nullopt `avatar_sync_error` is a match.
-  bool HasError(
-      const std::optional<AvatarSyncErrorType>& avatar_sync_error) const {
+  bool HasError(const std::optional<AvatarError>& avatar_sync_error) const {
     if (!avatar_sync_error) {
       return false;  // No sync error.
     }
 
-    if (sync_error_type_.has_value() && avatar_sync_error != sync_error_type_) {
+    if (sync_error_type_.has_value() &&
+        avatar_sync_error->avatar_error != sync_error_type_) {
       return false;  // Error has the wrong type.
     }
 
@@ -574,7 +776,7 @@ class SyncErrorStateProvider : public StateProvider,
 
   // Caches the value of the last error so the class can detect when it
   // changes and notify changes.
-  std::optional<AvatarSyncErrorType> last_avatar_error_;
+  std::optional<AvatarError> last_avatar_error_;
 
   base::ScopedObservation<syncer::SyncService, syncer::SyncServiceObserver>
       sync_service_observation_{this};
@@ -654,7 +856,7 @@ class SigninPendingStateProvider : public StateProvider,
 
  private:
   // StateProvider:
-  void accept(StateVisitor& visitor) const override { visitor.visit(this); }
+  void Accept(StateVisitor& visitor) const override { visitor.visit(this); }
 
   // signin::IdentityManager::Observer:
   void OnErrorStateOfRefreshTokenUpdatedForAccount(
@@ -726,6 +928,7 @@ class SigninPendingStateProvider : public StateProvider,
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
 class ManagementStateProvider : public StateProvider,
                                 public ProfileAttributesStorage::Observer,
+                                public policy::ManagementService::Observer,
                                 public BrowserListObserver {
  public:
   explicit ManagementStateProvider(
@@ -737,16 +940,8 @@ class ManagementStateProvider : public StateProvider,
         avatar_toolbar_button_(avatar_toolbar_button) {
     BrowserList::AddObserver(this);
     profile_observation_.Observe(&GetProfileAttributesStorage());
-
-    profile_pref_change_registrar_.Init(profile_->GetPrefs());
-    profile_pref_change_registrar_.Add(
-        prefs::kEnterpriseCustomLabelForProfile,
-        base::BindRepeating(&ManagementStateProvider::RequestUpdate,
-                            weak_ptr_factory_.GetWeakPtr()));
-    profile_pref_change_registrar_.Add(
-        prefs::kEnterpriseProfileBadgeToolbarSettings,
-        base::BindRepeating(&ManagementStateProvider::RequestUpdate,
-                            weak_ptr_factory_.GetWeakPtr()));
+    management_observation_.Observe(
+        policy::ManagementServiceFactory::GetForProfile(&profile));
   }
 
   ~ManagementStateProvider() override { BrowserList::RemoveObserver(this); }
@@ -758,7 +953,7 @@ class ManagementStateProvider : public StateProvider,
 
  private:
   // StateProvider:
-  void accept(StateVisitor& visitor) const override { visitor.visit(this); }
+  void Accept(StateVisitor& visitor) const override { visitor.visit(this); }
 
   void OnBrowserAdded(Browser*) override {
     // This is required so that the enterprise text is shown when a profile is
@@ -772,14 +967,19 @@ class ManagementStateProvider : public StateProvider,
     RequestUpdate();
   }
 
+  // ManagementService::Observer
+  void OnEnterpriseLabelUpdated() override { RequestUpdate(); }
+
   raw_ref<Profile> profile_;
   const raw_ref<const AvatarToolbarButton> avatar_toolbar_button_;
-
-  PrefChangeRegistrar profile_pref_change_registrar_;
 
   base::ScopedObservation<ProfileAttributesStorage,
                           ProfileAttributesStorage::Observer>
       profile_observation_{this};
+
+  base::ScopedObservation<policy::ManagementService,
+                          policy::ManagementService::Observer>
+      management_observation_{this};
 
   base::WeakPtrFactory<ManagementStateProvider> weak_ptr_factory_{this};
 };
@@ -800,7 +1000,7 @@ class NormalStateProvider : public StateProvider {
 class StateProviderGetter : public StateVisitor {
  public:
   explicit StateProviderGetter(const StateProvider& state_provider) {
-    state_provider.accept(*this);
+    state_provider.Accept(*this);
   }
 
   const ExplicitStateProvider* AsExplicit() { return explicit_state_; }
@@ -812,8 +1012,11 @@ class StateProviderGetter : public StateVisitor {
     return show_identity_state_;
   }
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
+  const HistorySyncOptinStateProvider* AsHistorySyncOptin() {
+    return history_sync_optin_state_;
+  }
   const ManagementStateProvider* AsManagement() { return management_state_; }
-#endif
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
 
  private:
   void visit(const ExplicitStateProvider* state_provider) override {
@@ -831,18 +1034,23 @@ class StateProviderGetter : public StateVisitor {
     show_identity_state_ = state_provider;
   }
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
+  void visit(const HistorySyncOptinStateProvider* state_provider) override {
+    history_sync_optin_state_ = state_provider;
+  }
   void visit(const ManagementStateProvider* state_provider) override {
     management_state_ = state_provider;
   }
-#endif
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
 
   raw_ptr<const ExplicitStateProvider> explicit_state_ = nullptr;
   raw_ptr<const SyncErrorStateProvider> sync_error_state_ = nullptr;
   raw_ptr<const SigninPendingStateProvider> signin_pending_state_ = nullptr;
   raw_ptr<const ShowIdentityNameStateProvider> show_identity_state_ = nullptr;
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
+  raw_ptr<const HistorySyncOptinStateProvider> history_sync_optin_state_ =
+      nullptr;
   raw_ptr<const ManagementStateProvider> management_state_ = nullptr;
-#endif
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
 };
 
 }  // namespace
@@ -962,6 +1170,17 @@ class StateManager : public StateObserver,
 
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
       if (base::FeatureList::IsEnabled(
+              switches::kEnableHistorySyncOptinExpansionPill)) {
+        auto history_sync_optin_state_provider =
+            std::make_unique<HistorySyncOptinStateProvider>(
+                /*state_observer=*/*this, *browser);
+        state_manager_observers_.emplace_back(
+            *history_sync_optin_state_provider);
+        states_[ButtonState::kHistorySyncOptin] =
+            std::move(history_sync_optin_state_provider);
+      }
+
+      if (base::FeatureList::IsEnabled(
               features::kEnterpriseProfileBadgingForAvatar) ||
           base::FeatureList::IsEnabled(
               features::kEnterpriseProfileBadgingPolicies)) {
@@ -972,12 +1191,10 @@ class StateManager : public StateObserver,
                 avatar_toolbar_button_.get());
       }
 
-      if (switches::IsExplicitBrowserSigninUIOnDesktopEnabled()) {
-        states_[ButtonState::kSigninPending] =
-            std::make_unique<SigninPendingStateProvider>(
-                /*state_observer=*/*this, *profile, *avatar_toolbar_button_);
-      }
-#endif
+      states_[ButtonState::kSigninPending] =
+          std::make_unique<SigninPendingStateProvider>(
+              /*state_observer=*/*this, *profile, *avatar_toolbar_button_);
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
 
       signin::IdentityManager* identity_manager =
           IdentityManagerFactory::GetForProfile(profile);
@@ -1042,13 +1259,23 @@ class StateManager : public StateObserver,
     for (auto& state_pair : states_) {
       // Sets first state that is active.
       if (state_pair.second->IsActive()) {
+        std::optional<ButtonState> old_state;
+        if (current_active_state_pair_) {
+          if (current_active_state_pair_->first == state_pair.first) {
+            return;
+          }
+          old_state = current_active_state_pair_->first;
+        }
         current_active_state_pair_ = &state_pair;
+        for (auto observer : state_manager_observers_) {
+          observer->OnButtonStateChanged(old_state,
+                                         current_active_state_pair_->first);
+        }
         return;
       }
     }
 
-    NOTREACHED_IN_MIGRATION()
-        << "There should at least be one active state in the map.";
+    NOTREACHED() << "There should at least be one active state in the map.";
   }
 
   // `AvatarToolbarButton::UpdateIcon()` will notify observers, the
@@ -1057,12 +1284,15 @@ class StateManager : public StateObserver,
 
   void UpdateButtonText() { avatar_toolbar_button_->UpdateText(); }
 
-  // This is mainly used `OnStateProviderUpdateRequest()` where currently only
-  // one state transition needs the icon update. Consider adding a filter if
-  // this impacting performance.
+  void UpdateButtonAction() { avatar_toolbar_button_->UpdateButtonAction(); }
+
+  // This is mainly used `OnStateProviderUpdateRequest()` where not all of the
+  // state transitions update all of the button properties. Consider adding a
+  // filter if this is impacting performance.
   void UpdateAvatarButton() {
     UpdateButtonText();
     UpdateButtonIcon();
+    UpdateButtonAction();
   }
 
   // signin::IdentityManager::Observer:
@@ -1113,6 +1343,8 @@ class StateManager : public StateObserver,
   base::ScopedObservation<ProfileAttributesStorage,
                           ProfileAttributesStorage::Observer>
       profile_observation_{this};
+
+  std::vector<raw_ref<StateManagerObserver>> state_manager_observers_;
 };
 
 }  // namespace internal
@@ -1131,14 +1363,14 @@ AvatarToolbarButtonDelegate::AvatarToolbarButtonDelegate(
   if (identity_manager_) {
     identity_manager_observation_.Observe(identity_manager_);
   }
-#if BUILDFLAG(IS_CHROMEOS_ASH)
+#if BUILDFLAG(IS_CHROMEOS)
   // On CrOS this button should only show as badging for Incognito, Guest and
   // captivie portal signin. It's only enabled for non captive portal Incognito
   // where a menu is available for closing all Incognito windows.
   avatar_toolbar_button_->SetEnabled(
       profile_->IsOffTheRecord() && !profile_->IsGuestSession() &&
       !profile_->GetOTRProfileID().IsCaptivePortal());
-#endif  // !BUILDFLAG(IS_CHROMEOS)
+#endif  // BUILDFLAG(IS_CHROMEOS)
 }
 
 AvatarToolbarButtonDelegate::~AvatarToolbarButtonDelegate() = default;
@@ -1274,7 +1506,7 @@ base::ScopedClosureRunner AvatarToolbarButtonDelegate::ShowExplicitText(
 
 std::pair<std::u16string, std::optional<SkColor>>
 AvatarToolbarButtonDelegate::GetTextAndColor(
-    const ui::ColorProvider* const color_provider) const {
+    const ui::ColorProvider* color_provider) const {
   std::optional<SkColor> color =
       color_provider->GetColor(kColorAvatarButtonHighlightDefault);
   std::u16string text;
@@ -1290,10 +1522,8 @@ AvatarToolbarButtonDelegate::GetTextAndColor(
       break;
     }
     case ButtonState::kShowIdentityName:
-      text = switches::IsExplicitBrowserSigninUIOnDesktopEnabled()
-                 ? l10n_util::GetStringFUTF16(IDS_AVATAR_BUTTON_GREETING,
-                                              GetShortProfileName())
-                 : GetShortProfileName();
+      text = l10n_util::GetStringFUTF16(IDS_AVATAR_BUTTON_GREETING,
+                                        GetShortProfileName());
       break;
     case ButtonState::kExplicitTextShowing: {
       const internal::ExplicitStateProvider* explicit_state =
@@ -1343,7 +1573,7 @@ AvatarToolbarButtonDelegate::GetTextAndColor(
       }
     } break;
     case ButtonState::kGuestSession: {
-#if BUILDFLAG(IS_CHROMEOS_ASH)
+#if BUILDFLAG(IS_CHROMEOS)
       // On ChromeOS all windows are either Guest or not Guest and the Guest
       // avatar button is not actionable. Showing the number of open windows is
       // not as helpful as on other desktop platforms. Please see
@@ -1360,24 +1590,33 @@ AvatarToolbarButtonDelegate::GetTextAndColor(
       break;
     }
     case ButtonState::kManagement: {
-      const std::string enterprise_custom_label =
-          profile_->GetPrefs()->GetString(
-              prefs::kEnterpriseCustomLabelForProfile);
-      if (!enterprise_custom_label.empty()) {
-        text = gfx::TruncateString(base::UTF8ToUTF16(enterprise_custom_label),
-                                   kMaximumEnterpriseCustomLabelLengthCutOff,
-                                   gfx::CHARACTER_BREAK);
-      } else if (IsManagementWork(profile_)) {
-        text = l10n_util::GetStringUTF16(IDS_AVATAR_BUTTON_WORK);
-      } else {
-        // School.
-        text = l10n_util::GetStringUTF16(IDS_AVATAR_BUTTON_SCHOOL);
-      }
+      text = enterprise_util::GetEnterpriseLabel(profile_, /*truncated=*/true);
       color = color_provider->GetColor(kColorAvatarButtonHighlightNormal);
       break;
     }
     case ButtonState::kNormal:
       break;
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+    case ButtonState::kHistorySyncOptin: {
+      switch (switches::kHistorySyncOptinExpansionPillOption.Get()) {
+        case switches::HistorySyncOptinExpansionPillOption::
+            kBrowseAcrossDevices:
+          text = l10n_util::GetStringUTF16(
+              IDS_AVATAR_BUTTON_BROWSE_ACROSS_DEVICES);
+          break;
+        case switches::HistorySyncOptinExpansionPillOption::kSyncHistory:
+        case switches::HistorySyncOptinExpansionPillOption::
+            kSyncHistoryProfileMenu:
+          text = l10n_util::GetStringUTF16(IDS_AVATAR_BUTTON_SYNC_HISTORY);
+          break;
+        case switches::HistorySyncOptinExpansionPillOption::
+            kSeeTabsFromOtherDevices:
+          text = l10n_util::GetStringUTF16(
+              IDS_AVATAR_BUTTON_SEE_TABS_FROM_OTHER_DEVICES);
+          break;
+      }
+    }
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
   }
 
   return {text, color};
@@ -1397,6 +1636,9 @@ AvatarToolbarButtonDelegate::GetAccessibilityLabel() const {
     case ButtonState::kSyncError:
     case ButtonState::kSyncPaused:
     case ButtonState::kNormal:
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+    case ButtonState::kHistorySyncOptin:
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
       break;
     case ButtonState::kSigninPending: {
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
@@ -1424,7 +1666,7 @@ AvatarToolbarButtonDelegate::GetAccessibilityLabel() const {
 }
 
 SkColor AvatarToolbarButtonDelegate::GetHighlightTextColor(
-    const ui::ColorProvider* const color_provider) const {
+    const ui::ColorProvider* color_provider) const {
   switch (state_manager_->GetButtonActiveState()) {
     case ButtonState::kIncognitoProfile:
       return color_provider->GetColor(
@@ -1448,6 +1690,9 @@ SkColor AvatarToolbarButtonDelegate::GetHighlightTextColor(
     case ButtonState::kGuestSession:
     case ButtonState::kShowIdentityName:
     case ButtonState::kNormal:
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+    case ButtonState::kHistorySyncOptin:
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
       return color_provider->GetColor(
           kColorAvatarButtonHighlightDefaultForeground);
   }
@@ -1470,20 +1715,24 @@ std::u16string AvatarToolbarButtonDelegate::GetAvatarTooltipText() const {
               *state_manager_->GetActiveStateProvider())
               .AsSyncError();
       CHECK(sync_error_state);
-      std::optional<AvatarSyncErrorType> sync_error =
-          sync_error_state->GetLastAvatarSyncErrorType();
+      std::optional<internal::SyncErrorStateProvider::AvatarError> sync_error =
+          sync_error_state->GetLastAvatarSyncError();
       CHECK(sync_error.has_value());
       return l10n_util::GetStringFUTF16(
           IDS_AVATAR_BUTTON_SYNC_ERROR_TOOLTIP, GetShortProfileName(),
           GetAvatarSyncErrorDescription(
-              *sync_error,
+              sync_error->avatar_error,
               IdentityManagerFactory::GetForProfile(profile_)
-                  ->HasPrimaryAccount(signin::ConsentLevel::kSync)));
+                  ->HasPrimaryAccount(signin::ConsentLevel::kSync),
+              sync_error->email));
     }
     case ButtonState::kSigninPending:
     case ButtonState::kExplicitTextShowing:
     case ButtonState::kManagement:
     case ButtonState::kNormal:
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+    case ButtonState::kHistorySyncOptin:
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
       return GetProfileName();
   }
 }
@@ -1502,6 +1751,9 @@ AvatarToolbarButtonDelegate::GetInkdropColors() const {
       case ButtonState::kNormal:
       case ButtonState::kExplicitTextShowing:
       case ButtonState::kShowIdentityName:
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+      case ButtonState::kHistorySyncOptin:
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
         break;
       case ButtonState::kSyncError:
         if (IdentityManagerFactory::GetForProfile(profile_)->HasPrimaryAccount(
@@ -1525,7 +1777,8 @@ AvatarToolbarButtonDelegate::GetInkdropColors() const {
 
 ui::ImageModel AvatarToolbarButtonDelegate::GetAvatarIcon(
     int icon_size,
-    SkColor icon_color) const {
+    SkColor icon_color,
+    const ui::ColorProvider* color_provider) const {
   switch (state_manager_->GetButtonActiveState()) {
     case ButtonState::kIncognitoProfile:
       return ui::ImageModel::FromVectorIcon(kIncognitoRefreshMenuIcon,
@@ -1539,6 +1792,9 @@ ui::ImageModel AvatarToolbarButtonDelegate::GetAvatarIcon(
     case ButtonState::kSyncPaused:
     case ButtonState::kManagement:
     case ButtonState::kNormal:
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+    case ButtonState::kHistorySyncOptin:
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
       return ui::ImageModel::FromImage(profiles::GetSizedAvatarIcon(
           GetProfileAvatarImage(icon_size), icon_size, icon_size,
           profiles::SHAPE_CIRCLE));
@@ -1554,20 +1810,16 @@ ui::ImageModel AvatarToolbarButtonDelegate::GetAvatarIcon(
     case ButtonState::kPassphraseError:
     case ButtonState::kUpgradeClientError:
     case ButtonState::kSigninPending:
-      // First shrink the icon from it's regular size in order to accommodate
-      // for the dotted circle that is drawn around it in `PaintIcon()`.
-      int shrunk_icon_size = icon_size * kAvatarIconSigninPendingShrinkRatio;
-      gfx::Image shrunk_image = profiles::GetSizedAvatarIcon(
-          GetProfileAvatarImage(icon_size), shrunk_icon_size, shrunk_icon_size,
-          profiles::SHAPE_CIRCLE);
-      // Then add a transparent background to the image, with the original size.
-      // This way the whole image is the same as the regular one (so that it
-      // does not affect it's position or other elements such as the text next
-      // to it). The transparent background will have the dotted paint on top of
-      // it in `PaintIcon()`.
-      return ui::ImageModel::FromImageSkia(
-          gfx::ImageSkiaOperations::CreateImageWithCircleBackground(
-              icon_size / 2, SK_ColorTRANSPARENT, shrunk_image.AsImageSkia()));
+      // Square image with a dotted ring.
+      gfx::ImageSkia image_with_ring = profiles::GetAvatarWithDottedRing(
+          ui::ImageModel::FromImage(GetProfileAvatarImage(icon_size)),
+          icon_size, /*has_padding=*/false, /*has_background=*/false,
+          avatar_toolbar_button_->GetColorProvider());
+      // Crop to a circle.
+      return ui::ImageModel::FromImage(profiles::GetSizedAvatarIcon(
+          gfx::Image(image_with_ring), image_with_ring.size().width(),
+          image_with_ring.size().height(),
+          profiles::AvatarShape::SHAPE_CIRCLE));
   }
 }
 
@@ -1576,6 +1828,9 @@ bool AvatarToolbarButtonDelegate::ShouldPaintBorder() const {
     case ButtonState::kGuestSession:
     case ButtonState::kShowIdentityName:
     case ButtonState::kNormal:
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+    case ButtonState::kHistorySyncOptin:
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
       return true;
     case ButtonState::kIncognitoProfile:
     case ButtonState::kExplicitTextShowing:
@@ -1595,11 +1850,11 @@ void AvatarToolbarButtonDelegate::OnPrimaryAccountChanged(
   if (event_details.GetEventTypeFor(signin::ConsentLevel::kSignin) !=
           signin::PrimaryAccountChangeEvent::Type::kSet ||
       event_details.GetSetPrimaryAccountAccessPoint() !=
-          signin_metrics::AccessPoint::ACCESS_POINT_SIGNIN_CHOICE_REMEMBERED) {
+          signin_metrics::AccessPoint::kSigninChoiceRemembered) {
     return;
   }
 
-  std::string gaia_id = event_details.GetCurrentState().primary_account.gaia;
+  GaiaId gaia_id = event_details.GetCurrentState().primary_account.gaia;
   const SigninPrefs signin_prefs(*profile_->GetPrefs());
   std::optional<base::Time> last_signout_time =
       signin_prefs.GetChromeLastSignoutTime(gaia_id);
@@ -1619,11 +1874,39 @@ void AvatarToolbarButtonDelegate::OnPrimaryAccountChanged(
   }
 }
 
+std::optional<base::RepeatingClosure>
+AvatarToolbarButtonDelegate::GetButtonAction() {
+  switch (state_manager_->GetButtonActiveState()) {
+    case ButtonState::kIncognitoProfile:
+    case ButtonState::kSyncError:
+    case ButtonState::kManagement:
+    case ButtonState::kSigninPending:
+    case ButtonState::kUpgradeClientError:
+    case ButtonState::kPassphraseError:
+    case ButtonState::kSyncPaused:
+    case ButtonState::kExplicitTextShowing:
+    case ButtonState::kGuestSession:
+    case ButtonState::kShowIdentityName:
+    case ButtonState::kNormal:
+      return std::nullopt;
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+    case ButtonState::kHistorySyncOptin:
+      internal::HistorySyncOptinStateProvider* history_sync_optin_state =
+          const_cast<internal::HistorySyncOptinStateProvider*>(
+              internal::StateProviderGetter(
+                  *state_manager_->GetActiveStateProvider())
+                  .AsHistorySyncOptin());
+      CHECK(history_sync_optin_state);
+      return history_sync_optin_state->GetButtonAction();
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
+  }
+}
+
 void AvatarToolbarButtonDelegate::OnExtendedAccountInfoUpdated(
     const AccountInfo& info) {
   if (info.gaia == gaia_id_for_signin_choice_remembered_ &&
       !info.given_name.empty()) {
-    gaia_id_for_signin_choice_remembered_.clear();
+    gaia_id_for_signin_choice_remembered_ = GaiaId();
     avatar_toolbar_button_
         ->MaybeShowExplicitBrowserSigninPreferenceRememberedIPH(info);
   }
@@ -1647,37 +1930,6 @@ void AvatarToolbarButtonDelegate::OnErrorStateOfRefreshTokenUpdatedForAccount(
   }
 }
 
-void AvatarToolbarButtonDelegate::PaintIcon(
-    gfx::Canvas* canvas,
-    const gfx::Rect& icon_bounds) const {
-  switch (state_manager_->GetButtonActiveState()) {
-    case ButtonState::kGuestSession:
-    case ButtonState::kShowIdentityName:
-    case ButtonState::kNormal:
-    case ButtonState::kIncognitoProfile:
-    case ButtonState::kExplicitTextShowing:
-    case ButtonState::kManagement:
-    case ButtonState::kSyncPaused:
-      return;
-    case ButtonState::kSyncError:
-      if (IdentityManagerFactory::GetForProfile(profile_)->HasPrimaryAccount(
-              signin::ConsentLevel::kSync) ||
-          !switches::IsImprovedSigninUIOnDesktopEnabled()) {
-        return;
-      }
-      [[fallthrough]];
-    case ButtonState::kSigninPending:
-    case ButtonState::kUpgradeClientError:
-    case ButtonState::kPassphraseError:
-      // Paints the dotted circle around the shrunk icon (from
-      // `GetAvatarIcon()`).
-      PaintRingDottedPath(canvas, icon_bounds,
-                          avatar_toolbar_button_->GetColorProvider()->GetColor(
-                              kColorTabDiscardRingFrameActive));
-      return;
-  }
-}
-
 // static
 base::AutoReset<std::optional<base::TimeDelta>>
 AvatarToolbarButtonDelegate::CreateScopedInfiniteDelayOverrideForTesting(
@@ -1690,6 +1942,11 @@ AvatarToolbarButtonDelegate::CreateScopedInfiniteDelayOverrideForTesting(
       return base::AutoReset<std::optional<base::TimeDelta>>(
           &g_show_signin_pending_text_delay_for_testing,
           kInfiniteTimeForTesting);
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+    case AvatarDelayType::kHistorySyncOptin:
+      return base::AutoReset<std::optional<base::TimeDelta>>(
+          &g_history_sync_optin_duration_for_testing, kInfiniteTimeForTesting);
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
   }
 }
 
@@ -1718,6 +1975,19 @@ void AvatarToolbarButtonDelegate::TriggerTimeoutForTesting(
         signin_pending_state->ForceTimerTimeoutForTesting();  // IN-TEST
       }
       break;
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+    case AvatarDelayType::kHistorySyncOptin:
+      if (state_manager_->GetButtonActiveState() ==
+          ButtonState::kHistorySyncOptin) {
+        internal::HistorySyncOptinStateProvider* history_sync_optin_state =
+            const_cast<internal::HistorySyncOptinStateProvider*>(
+                internal::StateProviderGetter(
+                    *state_manager_->GetActiveStateProvider())
+                    .AsHistorySyncOptin());
+        history_sync_optin_state->ForceDelayTimeoutForTesting();  // IN-TEST
+      }
+      break;
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
   }
 }
 

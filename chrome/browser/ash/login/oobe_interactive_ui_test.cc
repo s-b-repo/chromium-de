@@ -6,10 +6,6 @@
 #include <optional>
 #include <string_view>
 
-#include "ash/components/arc/session/arc_service_manager.h"
-#include "ash/components/arc/session/arc_session_runner.h"
-#include "ash/components/arc/test/arc_util_test_support.h"
-#include "ash/components/arc/test/fake_arc_session.h"
 #include "ash/constants/ash_features.h"
 #include "ash/constants/ash_pref_names.h"
 #include "ash/constants/ash_switches.h"
@@ -19,6 +15,7 @@
 #include "base/functional/bind.h"
 #include "base/memory/raw_ptr.h"
 #include "base/strings/stringprintf.h"
+#include "base/strings/to_string.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
@@ -84,6 +81,10 @@
 #include "chromeos/ash/components/dbus/constants/attestation_constants.h"
 #include "chromeos/ash/components/dbus/update_engine/update_engine_client.h"
 #include "chromeos/ash/components/system/fake_statistics_provider.h"
+#include "chromeos/ash/experiences/arc/session/arc_service_manager.h"
+#include "chromeos/ash/experiences/arc/session/arc_session_runner.h"
+#include "chromeos/ash/experiences/arc/test/arc_util_test_support.h"
+#include "chromeos/ash/experiences/arc/test/fake_arc_session.h"
 #include "chromeos/constants/chromeos_features.h"
 #include "chromeos/dbus/power/fake_power_manager_client.h"
 #include "components/policy/core/common/policy_switches.h"
@@ -493,7 +494,7 @@ class FakeRecommendAppsFetcher : public apps::RecommendAppsFetcher {
     delegate_->OnLoadSuccess(base::Value(std::move(response_dict)));
   }
 
-  void Retry() override { NOTREACHED_IN_MIGRATION(); }
+  void Retry() override { NOTREACHED(); }
 
  private:
   const raw_ptr<apps::RecommendAppsFetcherDelegate> delegate_;
@@ -583,11 +584,11 @@ class OobeEndToEndTestSetupMixin : public InProcessBrowserTestMixin {
     ArcState arc_state;
 
     std::string ToString() const {
-      return std::string("{is_tablet: ") + (is_tablet ? "true" : "false") +
+      return std::string("{is_tablet: ") + base::ToString(is_tablet) +
              ", is_quick_unlock_enabled: " +
-             (is_quick_unlock_enabled ? "true" : "false") +
+             base::ToString(is_quick_unlock_enabled) +
              ", hide_shelf_controls_in_tablet_mode: " +
-             (hide_shelf_controls_in_tablet_mode ? "true" : "false") +
+             base::ToString(hide_shelf_controls_in_tablet_mode) +
              ", arc_state: " + ArcStateToString(arc_state) + "}";
     }
   };
@@ -643,14 +644,6 @@ class OobeEndToEndTestSetupMixin : public InProcessBrowserTestMixin {
     command_line->AppendSwitchASCII(
         policy::switches::kPolicyVerificationKey,
         policy::PolicyBuilder::GetEncodedPolicyVerificationKey());
-
-    // Most tests actually do not need state determination.
-    // Exceptions should remove and re-append this switch.
-    // TODO(crbug.com/375564225) Remove `kUnifiedStateDeterminationNever` to
-    // make tests more realistic.
-    command_line->AppendSwitchASCII(
-        switches::kEnterpriseEnableUnifiedStateDetermination,
-        policy::AutoEnrollmentTypeChecker::kUnifiedStateDeterminationNever);
   }
 
   void SetUpInProcessBrowserTestFixture() override {
@@ -846,9 +839,7 @@ void OobeInteractiveUITest::PerformSessionSignInSteps() {
     HandleAiIntroScreen();
   }
 
-  if (ash::features::IsOobeGeminiIntroEnabled()) {
-    HandleGeminiIntroScreen();
-  }
+  HandleGeminiIntroScreen();
 
   if (!features::IsOobeSkipAssistantEnabled()) {
     HandleAssistantOptInScreen();
@@ -936,15 +927,8 @@ class OobeZeroTouchInteractiveUITest : public OobeInteractiveUITest {
     OobeInteractiveUITest::SetUpCommandLine(command_line);
 
     command_line->AppendSwitchASCII(
-        switches::kEnterpriseEnableInitialEnrollment,
-        policy::AutoEnrollmentTypeChecker::kInitialEnrollmentAlways);
-    // TODO(crbug.com/353731379): Turn on Unified State Determination when
-    // removing legacy state determination code.
-    command_line->RemoveSwitch(
-        switches::kEnterpriseEnableUnifiedStateDetermination);
-    command_line->AppendSwitchASCII(
         switches::kEnterpriseEnableUnifiedStateDetermination,
-        policy::AutoEnrollmentTypeChecker::kUnifiedStateDeterminationNever);
+        policy::AutoEnrollmentTypeChecker::kUnifiedStateDeterminationAlways);
   }
 
   void ZeroTouchEndToEnd();
@@ -957,6 +941,7 @@ class OobeZeroTouchInteractiveUITest : public OobeInteractiveUITest {
 };
 
 void OobeZeroTouchInteractiveUITest::ZeroTouchEndToEnd() {
+  base::ScopedAllowBlockingForTesting allow_io;
   test::SetFakeTouchpadDevice();
   policy_test_server_mixin_.SetupZeroTouchForcedEnrollment();
 
@@ -1201,9 +1186,7 @@ IN_PROC_BROWSER_TEST_P(EphemeralUserOobeTest, RegularEphemeralUser) {
     HandleAiIntroScreen();
   }
 
-  if (ash::features::IsOobeGeminiIntroEnabled()) {
-    HandleGeminiIntroScreen();
-  }
+  HandleGeminiIntroScreen();
 
   HandleThemeSelectionScreen();
   WaitForActiveSession();
@@ -1252,13 +1235,6 @@ class OobeFlexInteractiveUITest
     command_line->AppendSwitchASCII(
         policy::switches::kPolicyVerificationKey,
         policy::PolicyBuilder::GetEncodedPolicyVerificationKey());
-
-    // We want enrollment state determination to return "No enrollment".
-    // TODO(crbug.com/375564225) Remove `kUnifiedStateDeterminationNever` to
-    // make tests more realistic.
-    command_line->AppendSwitchASCII(
-        switches::kEnterpriseEnableUnifiedStateDetermination,
-        policy::AutoEnrollmentTypeChecker::kUnifiedStateDeterminationNever);
   }
 
   test::EnrollmentUIMixin enrollment_ui_{&mixin_host_};

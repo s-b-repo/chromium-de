@@ -19,19 +19,11 @@ rust_bindgen("cpp_lib_bindgen") {
 }
 
 rust_static_library("rust_lib") {
-  deps = [
-    ":cpp_lib",
-    ":cpp_lib_bindgen",
-  ]
+  deps = [ ":cpp_lib_bindgen" ]
   sources = [ "lib.rs" ]
   crate_root = "lib.rs"
 
   allow_unsafe = true  # Needed for FFI.
-
-  bindgen_output = get_target_outputs(":cpp_lib_bindgen")
-  inputs = bindgen_output
-  rustenv = [ "BINDGEN_RS_FILE=" +
-              rebase_path(bindgen_output[0], get_path_info(crate_root, "dir")) ]
 }
 
 executable("bindgen_cpp_test_with_cpp_linkage") {

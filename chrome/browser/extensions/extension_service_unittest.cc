@@ -2,16 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/40285824): Remove this and convert code to safer constructs.
-#pragma allow_unsafe_buffers
-#endif
-
 #include "chrome/browser/extensions/extension_service.h"
 
 #include <stddef.h>
 #include <stdint.h>
 
+#include <algorithm>
+#include <array>
 #include <map>
 #include <memory>
 #include <optional>
@@ -27,17 +24,16 @@
 #include "base/functional/bind.h"
 #include "base/json/json_file_value_serializer.h"
 #include "base/json/json_reader.h"
-#include "base/json/json_string_value_serializer.h"
 #include "base/location.h"
 #include "base/memory/ptr_util.h"
 #include "base/one_shot_event.h"
 #include "base/path_service.h"
-#include "base/ranges/algorithm.h"
 #include "base/run_loop.h"
 #include "base/strings/pattern.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/strings/stringprintf.h"
+#include "base/strings/to_string.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/test/bind.h"
@@ -70,13 +66,13 @@
 #include "chrome/browser/extensions/external_policy_loader.h"
 #include "chrome/browser/extensions/external_pref_loader.h"
 #include "chrome/browser/extensions/external_provider_impl.h"
+#include "chrome/browser/extensions/external_provider_manager.h"
 #include "chrome/browser/extensions/external_testing_loader.h"
 #include "chrome/browser/extensions/fake_safe_browsing_database_manager.h"
 #include "chrome/browser/extensions/installed_loader.h"
 #include "chrome/browser/extensions/load_error_reporter.h"
+#include "chrome/browser/extensions/managed_installation_mode.h"
 #include "chrome/browser/extensions/pack_extension_job.h"
-#include "chrome/browser/extensions/pending_extension_info.h"
-#include "chrome/browser/extensions/pending_extension_manager.h"
 #include "chrome/browser/extensions/permissions/permissions_test_util.h"
 #include "chrome/browser/extensions/permissions/permissions_updater.h"
 #include "chrome/browser/extensions/plugin_manager.h"
@@ -104,7 +100,6 @@
 #include "chrome/grit/browser_resources.h"
 #include "chrome/grit/generated_resources.h"
 #include "chrome/test/base/scoped_browser_locale.h"
-#include "chrome/test/base/testing_profile.h"
 #include "components/crx_file/id_util.h"
 #include "components/policy/core/common/management/scoped_management_service_override_for_testing.h"
 #include "components/policy/core/common/policy_pref_names.h"
@@ -131,6 +126,7 @@
 #include "extensions/browser/extension_creator.h"
 #include "extensions/browser/extension_file_task_runner.h"
 #include "extensions/browser/extension_prefs.h"
+#include "extensions/browser/extension_registrar.h"
 #include "extensions/browser/extension_registry.h"
 #include "extensions/browser/extension_system.h"
 #include "extensions/browser/extension_util.h"
@@ -139,6 +135,8 @@
 #include "extensions/browser/install_flag.h"
 #include "extensions/browser/management_policy.h"
 #include "extensions/browser/mock_external_provider.h"
+#include "extensions/browser/pending_extension_info.h"
+#include "extensions/browser/pending_extension_manager.h"
 #include "extensions/browser/pref_names.h"
 #include "extensions/browser/test_extension_registry_observer.h"
 #include "extensions/browser/test_management_policy.h"
@@ -259,20 +257,20 @@ base::FilePath GetTemporaryFile() {
   return temp_file;
 }
 
-bool HasExternalInstallErrors(ExtensionService* service) {
-  return !service->external_install_manager()->GetErrorsForTesting().empty();
+bool HasExternalInstallErrors(Profile* profile) {
+  return !ExternalInstallManager::Get(profile)->GetErrorsForTesting().empty();
 }
 
-bool HasExternalInstallBubble(ExtensionService* service) {
+bool HasExternalInstallBubble(Profile* profile) {
   return base::Contains(
-      service->external_install_manager()->GetErrorsForTesting(),
+      ExternalInstallManager::Get(profile)->GetErrorsForTesting(),
       ExternalInstallError::BUBBLE_ALERT, &ExternalInstallError::alert_type);
 }
 
-size_t GetExternalInstallBubbleCount(ExtensionService* service) {
+size_t GetExternalInstallBubbleCount(Profile* profile) {
   size_t bubble_count = 0u;
   std::vector<ExternalInstallError*> errors =
-      service->external_install_manager()->GetErrorsForTesting();
+      ExternalInstallManager::Get(profile)->GetErrorsForTesting();
   for (auto* error : errors)
     bubble_count += error->alert_type() == ExternalInstallError::BUBBLE_ALERT;
   return bubble_count;
@@ -505,14 +503,13 @@ class MockProviderVisitor : public ExternalProviderInterface::VisitorInterface {
       const std::string& json_data) {
     // We also parse the file into a dictionary to compare what we get back
     // from the provider.
-    JSONStringValueDeserializer deserializer(json_data);
-    auto json_value = deserializer.Deserialize(nullptr, nullptr);
-
-    if (!json_value || !json_value->is_dict()) {
+    std::optional<base::Value::Dict> json_value =
+        base::JSONReader::ReadDict(json_data);
+    if (!json_value) {
       ADD_FAILURE() << "Unable to deserialize json data";
       return std::nullopt;
     }
-    return std::move(*json_value).TakeDict();
+    return json_value;
   }
 
  private:
@@ -680,9 +677,10 @@ class ExtensionServiceTest : public ExtensionServiceTestWithInstall {
   ExtensionServiceTest() = default;
 
   MockExternalProvider* AddMockExternalProvider(ManifestLocation location) {
-    auto provider = std::make_unique<MockExternalProvider>(service(), location);
+    auto provider = std::make_unique<MockExternalProvider>(
+        external_provider_manager(), location);
     MockExternalProvider* provider_ptr = provider.get();
-    service()->AddProviderForTesting(std::move(provider));
+    external_provider_manager()->AddProviderForTesting(std::move(provider));
     return provider_ptr;
   }
 
@@ -690,15 +688,16 @@ class ExtensionServiceTest : public ExtensionServiceTestWithInstall {
   // successfully complete installing.
   void WaitForExternalExtensionInstalled(const std::string& id) {
     ExtensionLoadedObserver observer(registry(), id);
-    service()->CheckForExternalUpdates();
+    external_provider_manager()->CheckForExternalUpdates();
     observer.Wait();
   }
 
   // Waits for an installation attempt of the extension with the given id
   // to complete (successfully or not).
   void WaitForInstallationAttemptToComplete(const std::string& id) {
-    service()->CheckForExternalUpdates();
-    PendingRemovalObserver observer(service()->pending_extension_manager(), id);
+    external_provider_manager()->CheckForExternalUpdates();
+    PendingRemovalObserver observer(PendingExtensionManager::Get(profile()),
+                                    id);
     observer.WaitForRemoval();
   }
 
@@ -737,7 +736,7 @@ class ExtensionServiceTest : public ExtensionServiceTestWithInstall {
     EXPECT_FALSE(IsBlocked(extension_id));
 
     // Block the extensions.
-    service()->BlockAllExtensions();
+    registrar()->BlockAllExtensions();
     task_environment()->RunUntilIdle();
 
     if (should_block)
@@ -745,7 +744,7 @@ class ExtensionServiceTest : public ExtensionServiceTestWithInstall {
     else
       ASSERT_FALSE(IsBlocked(extension_id));
 
-    service()->UnblockAllExtensions();
+    registrar()->UnblockAllExtensions();
     task_environment()->RunUntilIdle();
 
     ASSERT_FALSE(IsBlocked(extension_id));
@@ -764,7 +763,7 @@ class ExtensionServiceTest : public ExtensionServiceTestWithInstall {
            "manifest_version": 2
          })");
 
-    ChromeTestExtensionLoader loader(testing_profile());
+    ChromeTestExtensionLoader loader(profile());
     loader.set_pack_extension(false);
     loader.LoadExtension(good_extension_dir.UnpackedPath());
 
@@ -774,9 +773,9 @@ class ExtensionServiceTest : public ExtensionServiceTestWithInstall {
                                 nonuser_expected_total_count);
     histograms.ExpectTotalCount("Extensions.InstallType.User",
                                 user_expected_total_count);
-    histograms.ExpectTotalCount("Extensions.InstallSource.NonUser",
+    histograms.ExpectTotalCount("Extensions.InstallSource.NonUser2",
                                 nonuser_expected_total_count);
-    histograms.ExpectTotalCount("Extensions.InstallSource.User",
+    histograms.ExpectTotalCount("Extensions.InstallSource.User2",
                                 user_expected_total_count);
   }
 
@@ -847,7 +846,7 @@ class ExtensionServiceTest : public ExtensionServiceTestWithInstall {
     std::string msg = " while setting: ";
     msg += extension_id + " " + pref_path;
     msg += " = ";
-    msg += (value ? "true" : "false");
+    msg += base::ToString(value);
 
     SetPref(extension_id, pref_path, std::make_unique<base::Value>(value), msg);
   }
@@ -892,11 +891,13 @@ class ExtensionServiceTest : public ExtensionServiceTestWithInstall {
     return ExtensionSystem::Get(browser_context())->management_policy();
   }
 
+  ExtensionPrefs* prefs() { return ExtensionPrefs::Get(browser_context()); }
+
   ExternalInstallError* GetError(const std::string& extension_id) {
     std::vector<ExternalInstallError*> errors =
-        service_->external_install_manager()->GetErrorsForTesting();
-    auto found = base::ranges::find(errors, extension_id,
-                                    &ExternalInstallError::extension_id);
+        external_install_manager()->GetErrorsForTesting();
+    auto found = std::ranges::find(errors, extension_id,
+                                   &ExternalInstallError::extension_id);
     return found == errors.end() ? nullptr : *found;
   }
 
@@ -912,6 +913,18 @@ class ExtensionServiceTest : public ExtensionServiceTestWithInstall {
             base::SingleThreadTaskRunner::GetCurrentDefault(),
             future.GetCallback());
     return future.Take().transform(&storage::BucketInfo::ToBucketLocator);
+  }
+
+  PendingExtensionManager* pending_extension_manager() {
+    return PendingExtensionManager::Get(profile());
+  }
+
+  ExternalProviderManager* external_provider_manager() {
+    return ExternalProviderManager::Get(profile());
+  }
+
+  ExternalInstallManager* external_install_manager() {
+    return ExternalInstallManager::Get(profile());
   }
 
   typedef ExtensionManagementPrefUpdater<
@@ -993,13 +1006,13 @@ TEST_F(ExtensionServiceTest, LoadAllExtensionsFromDirectorySuccess) {
   EXPECT_EQ(expected_num_extensions, registry()->enabled_extensions().size());
 
   ValidatePrefKeyCount(4);
-  ValidateIntegerPref(good0, "state", Extension::ENABLED);
+  EXPECT_FALSE(prefs()->IsExtensionDisabled(good0));
   ValidateIntegerPref(good0, "location",
                       static_cast<int>(ManifestLocation::kInternal));
-  ValidateIntegerPref(good1, "state", Extension::ENABLED);
+  EXPECT_FALSE(prefs()->IsExtensionDisabled(good1));
   ValidateIntegerPref(good1, "location",
                       static_cast<int>(ManifestLocation::kInternal));
-  ValidateIntegerPref(good2, "state", Extension::ENABLED);
+  EXPECT_FALSE(prefs()->IsExtensionDisabled(good2));
   ValidateIntegerPref(good2, "location",
                       static_cast<int>(ManifestLocation::kInternal));
 
@@ -1116,7 +1129,7 @@ TEST_F(ExtensionServiceTest, PendingImports) {
   InitializeExtensionService(std::move(params));
 
   // Verify there are no pending extensions initially.
-  EXPECT_FALSE(service()->pending_extension_manager()->HasPendingExtensions());
+  EXPECT_FALSE(pending_extension_manager()->HasPendingExtensions());
 
   service()->Init();
   // Wait for GarbageCollectExtensions task to complete.
@@ -1131,35 +1144,35 @@ TEST_F(ExtensionServiceTest, PendingImports) {
 
   // Each of these extensions should have been rejected because of dependencies
   // that cannot be satisfied.
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
   EXPECT_FALSE(
-      prefs->GetDelayedInstallInfo("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+      prefs()->GetDelayedInstallInfo("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
   EXPECT_FALSE(
-      prefs->GetInstalledExtensionInfo("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+      prefs()->GetInstalledExtensionInfo("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
   EXPECT_FALSE(
-      prefs->GetDelayedInstallInfo("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+      prefs()->GetDelayedInstallInfo("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
   EXPECT_FALSE(
-      prefs->GetInstalledExtensionInfo("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+      prefs()->GetInstalledExtensionInfo("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
   EXPECT_FALSE(
-      prefs->GetDelayedInstallInfo("cccccccccccccccccccccccccccccccc"));
+      prefs()->GetDelayedInstallInfo("cccccccccccccccccccccccccccccccc"));
   EXPECT_FALSE(
-      prefs->GetInstalledExtensionInfo("cccccccccccccccccccccccccccccccc"));
+      prefs()->GetInstalledExtensionInfo("cccccccccccccccccccccccccccccccc"));
 
   // Make sure the import started for the extension with a dependency.
   EXPECT_TRUE(
-      prefs->GetDelayedInstallInfo("behllobkkfkfnphdnhnkndlbkcpglgmj"));
-  EXPECT_EQ(ExtensionPrefs::DelayReason::kWaitForImports,
-            prefs->GetDelayedInstallReason("behllobkkfkfnphdnhnkndlbkcpglgmj"));
+      prefs()->GetDelayedInstallInfo("behllobkkfkfnphdnhnkndlbkcpglgmj"));
+  EXPECT_EQ(
+      ExtensionPrefs::DelayReason::kWaitForImports,
+      prefs()->GetDelayedInstallReason("behllobkkfkfnphdnhnkndlbkcpglgmj"));
 
   EXPECT_FALSE(base::PathExists(extensions_install_dir().AppendASCII(
       "behllobkkfkfnphdnhnkndlbkcpglgmj/1.0.0.0")));
 
-  EXPECT_TRUE(service()->pending_extension_manager()->HasPendingExtensions());
+  EXPECT_TRUE(pending_extension_manager()->HasPendingExtensions());
   std::string pending_id("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
-  EXPECT_TRUE(service()->pending_extension_manager()->IsIdPending(pending_id));
+  EXPECT_TRUE(pending_extension_manager()->IsIdPending(pending_id));
   // Remove it because we are not testing the pending extension manager's
   // ability to download and install extensions.
-  EXPECT_TRUE(service()->pending_extension_manager()->Remove(pending_id));
+  EXPECT_TRUE(pending_extension_manager()->Remove(pending_id));
 }
 
 // Tests that reloading extension with a install delayed due to pending imports
@@ -1189,8 +1202,6 @@ TEST_F(ExtensionServiceTest, ReloadExtensionWithPendingImports) {
   ASSERT_TRUE(base::PathExists(installed_path));
   ASSERT_TRUE(base::PathExists(updated_path));
 
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-
   // Install version 1.
   const Extension* extension = PackAndInstallCRX(
       installed_path, pem_path, INSTALL_NEW, Extension::FROM_WEBSTORE,
@@ -1203,7 +1214,7 @@ TEST_F(ExtensionServiceTest, ReloadExtensionWithPendingImports) {
   EXPECT_EQ("1.0.0", extension->VersionString());
 
   // No pending extensions at this point.
-  EXPECT_FALSE(service()->pending_extension_manager()->HasPendingExtensions());
+  EXPECT_FALSE(pending_extension_manager()->HasPendingExtensions());
 
   // Update to version 2 that adds an unsatisfied import.
   PackCRXAndUpdateExtension(id, updated_path, pem_path, ENABLED);
@@ -1218,12 +1229,12 @@ TEST_F(ExtensionServiceTest, ReloadExtensionWithPendingImports) {
   EXPECT_EQ("1.0.0", extension->VersionString());
 
   // Make sure the import started for the extension with a dependency.
-  EXPECT_TRUE(prefs->GetDelayedInstallInfo(id));
+  EXPECT_TRUE(prefs()->GetDelayedInstallInfo(id));
   EXPECT_EQ(ExtensionPrefs::DelayReason::kWaitForImports,
-            prefs->GetDelayedInstallReason(id));
+            prefs()->GetDelayedInstallReason(id));
 
   const std::string pending_id(32, 'e');
-  EXPECT_TRUE(service()->pending_extension_manager()->IsIdPending(pending_id));
+  EXPECT_TRUE(pending_extension_manager()->IsIdPending(pending_id));
 
   MockExtensionRegistryObserver reload_observer;
   registry()->AddObserver(&reload_observer);
@@ -1241,9 +1252,9 @@ TEST_F(ExtensionServiceTest, ReloadExtensionWithPendingImports) {
   EXPECT_EQ("1.0.0", extension->VersionString());
 
   // The update should remain delayed, with the import pending.
-  EXPECT_TRUE(prefs->GetDelayedInstallInfo(id));
+  EXPECT_TRUE(prefs()->GetDelayedInstallInfo(id));
   EXPECT_EQ(ExtensionPrefs::DelayReason::kWaitForImports,
-            prefs->GetDelayedInstallReason(id));
+            prefs()->GetDelayedInstallReason(id));
 
   // Attempt delayed installed - similar to reloading the extension, the update
   // should remain delayed.
@@ -1253,12 +1264,12 @@ TEST_F(ExtensionServiceTest, ReloadExtensionWithPendingImports) {
   ASSERT_TRUE(extension);
   EXPECT_EQ("1.0.0", extension->VersionString());
   EXPECT_EQ(ExtensionPrefs::DelayReason::kWaitForImports,
-            prefs->GetDelayedInstallReason(id));
-  EXPECT_TRUE(service()->pending_extension_manager()->IsIdPending(pending_id));
+            prefs()->GetDelayedInstallReason(id));
+  EXPECT_TRUE(pending_extension_manager()->IsIdPending(pending_id));
 
   // Remove the pending install because the pending extension manager's
   // ability to download and install extensions is not important for this test.
-  EXPECT_TRUE(service()->pending_extension_manager()->Remove(pending_id));
+  EXPECT_TRUE(pending_extension_manager()->Remove(pending_id));
 }
 
 // Tests that installation fails with extensions disabled.
@@ -1282,7 +1293,7 @@ TEST_F(ExtensionServiceTest, InstallExtension) {
 
   int pref_count = 0;
   ValidatePrefKeyCount(++pref_count);
-  ValidateIntegerPref(good_crx, "state", Extension::ENABLED);
+  EXPECT_FALSE(prefs()->IsExtensionDisabled(good_crx));
   ValidateIntegerPref(good_crx, "location",
                       static_cast<int>(ManifestLocation::kInternal));
 
@@ -1290,7 +1301,7 @@ TEST_F(ExtensionServiceTest, InstallExtension) {
   path = data_dir().AppendASCII("page_action.crx");
   InstallCRX(path, INSTALL_NEW);
   ValidatePrefKeyCount(++pref_count);
-  ValidateIntegerPref(page_action, "state", Extension::ENABLED);
+  EXPECT_FALSE(prefs()->IsExtensionDisabled(page_action));
   ValidateIntegerPref(page_action, "location",
                       static_cast<int>(ManifestLocation::kInternal));
 
@@ -1319,7 +1330,7 @@ TEST_F(ExtensionServiceTest, InstallExtension) {
   path = data_dir().AppendASCII("good2048.crx");
   InstallCRX(path, INSTALL_NEW);
   ValidatePrefKeyCount(++pref_count);
-  ValidateIntegerPref(good2048, "state", Extension::ENABLED);
+  EXPECT_FALSE(prefs()->IsExtensionDisabled(good2048));
   ValidateIntegerPref(good2048, "location",
                       static_cast<int>(ManifestLocation::kInternal));
 
@@ -1391,8 +1402,7 @@ TEST_F(ExtensionServiceTest, UninstallingExternalExtensions) {
 
   // Uninstall it and check that its killbit gets set.
   UninstallExtension(good_crx);
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-  EXPECT_TRUE(prefs->IsExternalExtensionUninstalled(good_crx));
+  EXPECT_TRUE(prefs()->IsExternalExtensionUninstalled(good_crx));
 
   // Try to re-install it externally. This should fail because of the killbit.
   info = CreateExternalExtension(good_crx, version_str, path,
@@ -1401,7 +1411,7 @@ TEST_F(ExtensionServiceTest, UninstallingExternalExtensions) {
   provider->UpdateOrAddExtension(std::move(info));
   task_environment()->RunUntilIdle();
   ASSERT_FALSE(registry()->enabled_extensions().GetByID(good_crx));
-  EXPECT_TRUE(prefs->IsExternalExtensionUninstalled(good_crx));
+  EXPECT_TRUE(prefs()->IsExternalExtensionUninstalled(good_crx));
 
   std::string newer_version = "1.0.0.1";
   // Repeat the same thing with a newer version of the extension.
@@ -1412,21 +1422,21 @@ TEST_F(ExtensionServiceTest, UninstallingExternalExtensions) {
   provider->UpdateOrAddExtension(std::move(info));
   task_environment()->RunUntilIdle();
   ASSERT_FALSE(registry()->enabled_extensions().GetByID(good_crx));
-  EXPECT_TRUE(prefs->IsExternalExtensionUninstalled(good_crx));
+  EXPECT_TRUE(prefs()->IsExternalExtensionUninstalled(good_crx));
 
   // Try adding the same extension from an external update URL.
-  ASSERT_FALSE(service()->pending_extension_manager()->AddFromExternalUpdateUrl(
+  ASSERT_FALSE(pending_extension_manager()->AddFromExternalUpdateUrl(
       good_crx, std::string(), GURL("http:://fake.update/url"),
       ManifestLocation::kExternalPrefDownload, Extension::NO_FLAGS, false));
 
   // Installation of the same extension through the policy should be successful.
-  ASSERT_TRUE(service()->pending_extension_manager()->AddFromExternalUpdateUrl(
+  ASSERT_TRUE(pending_extension_manager()->AddFromExternalUpdateUrl(
       good_crx, std::string(), GURL("http:://fake.update/url"),
       ManifestLocation::kExternalPolicyDownload, Extension::NO_FLAGS, false));
-  EXPECT_TRUE(service()->pending_extension_manager()->IsIdPending(good_crx));
-  EXPECT_TRUE(service()->pending_extension_manager()->Remove(good_crx));
+  EXPECT_TRUE(pending_extension_manager()->IsIdPending(good_crx));
+  EXPECT_TRUE(pending_extension_manager()->Remove(good_crx));
 
-  ASSERT_FALSE(service()->pending_extension_manager()->IsIdPending(good_crx));
+  ASSERT_FALSE(pending_extension_manager()->IsIdPending(good_crx));
 }
 
 // Tests that uninstalling an external extension, and then reinstalling the
@@ -1450,11 +1460,10 @@ TEST_F(ExtensionServiceTest, UninstallExternalExtensionAndReinstallAsUser) {
 
   // Uninstall the extension.
   UninstallExtension(good_crx);
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-  EXPECT_TRUE(prefs->IsExternalExtensionUninstalled(good_crx));
+  EXPECT_TRUE(prefs()->IsExternalExtensionUninstalled(good_crx));
 
   // Reinstall the extension as a user-space extension. This should succeed.
-  scoped_refptr<CrxInstaller> installer(CrxInstaller::CreateSilent(service()));
+  scoped_refptr<CrxInstaller> installer(CrxInstaller::CreateSilent(profile()));
   installer->set_allow_silent_install(true);
   base::RunLoop run_loop;
   installer->AddInstallerCallback(base::BindOnce(
@@ -1493,12 +1502,11 @@ TEST_F(ExtensionServiceTest,
 
   // Uninstall the extension.
   UninstallExtension(good_crx);
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-  EXPECT_TRUE(prefs->IsExternalExtensionUninstalled(good_crx));
+  EXPECT_TRUE(prefs()->IsExternalExtensionUninstalled(good_crx));
 
   // Reinstall the extension as a user-space extension with a lower version.
   // This should succeed.
-  scoped_refptr<CrxInstaller> installer(CrxInstaller::CreateSilent(service()));
+  scoped_refptr<CrxInstaller> installer(CrxInstaller::CreateSilent(profile()));
   installer->set_allow_silent_install(true);
   base::RunLoop run_loop;
   installer->AddInstallerCallback(base::BindOnce(
@@ -1541,7 +1549,7 @@ TEST_F(ExtensionServiceTest, UninstallingNotLoadedExtension) {
   // in CheckExternalUninstall, a crash will happen here because we will get or
   // dereference a NULL pointer (extension) inside UninstallExtension.
   MockExternalProvider provider(nullptr, ManifestLocation::kExternalRegistry);
-  service()->OnExternalProviderReady(&provider);
+  external_provider_manager()->OnExternalProviderReady(&provider);
 }
 
 // Test that external extensions with incorrect IDs are not installed.
@@ -1595,7 +1603,7 @@ TEST_F(ExtensionServiceTest, FailOnWrongVersion) {
   ASSERT_FALSE(registry()->enabled_extensions().GetByID(good_crx));
 
   // Try again with the right version. Expect success.
-  service()->pending_extension_manager()->Remove(good_crx);
+  pending_extension_manager()->Remove(good_crx);
   std::unique_ptr<ExternalInstallInfoFile> correct_info =
       CreateExternalExtension(good_crx, "1.0.0.0", path,
                               ManifestLocation::kExternalPref,
@@ -1614,7 +1622,7 @@ TEST_F(ExtensionServiceTest, InstallUserScript) {
   base::FilePath path = data_dir().AppendASCII("user_script_basic.user.js");
 
   ASSERT_TRUE(base::PathExists(path));
-  scoped_refptr<CrxInstaller> installer(CrxInstaller::CreateSilent(service()));
+  scoped_refptr<CrxInstaller> installer(CrxInstaller::CreateSilent(profile()));
   installer->set_allow_silent_install(true);
   installer->InstallUserScript(
       path,
@@ -1636,11 +1644,10 @@ TEST_F(ExtensionServiceTest, InstallUserScript) {
 TEST_F(ExtensionServiceTest, InstallExtensionDuringShutdown) {
   InitializeEmptyExtensionService();
 
-  // Simulate shutdown.
-  service()->set_browser_terminating_for_test(true);
-
   base::FilePath path = data_dir().AppendASCII("good.crx");
-  scoped_refptr<CrxInstaller> installer(CrxInstaller::CreateSilent(service()));
+  scoped_refptr<CrxInstaller> installer(CrxInstaller::CreateSilent(profile()));
+  // Simulate shutdown.
+  installer->set_browser_terminating_for_test(true);
   installer->set_allow_silent_install(true);
   installer->InstallCrx(path);
   task_environment()->RunUntilIdle();
@@ -1662,14 +1669,13 @@ TEST_F(ExtensionServiceTest, GrantedPermissions) {
   ASSERT_TRUE(base::PathExists(pem_path));
   ASSERT_TRUE(base::PathExists(path));
 
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
 
   APIPermissionSet expected_api_perms;
   URLPatternSet expected_host_perms;
 
   // Make sure there aren't any granted permissions before the
   // extension is installed.
-  EXPECT_FALSE(prefs->GetGrantedPermissions(permissions_crx).get());
+  EXPECT_FALSE(prefs()->GetGrantedPermissions(permissions_crx).get());
 
   const Extension* extension = PackAndInstallCRX(path, pem_path, INSTALL_NEW);
 
@@ -1686,7 +1692,7 @@ TEST_F(ExtensionServiceTest, GrantedPermissions) {
   AddPattern(&expected_host_perms, "http://www.example.com/*");
 
   std::unique_ptr<const PermissionSet> known_perms =
-      prefs->GetGrantedPermissions(extension->id());
+      prefs()->GetGrantedPermissions(extension->id());
   ASSERT_TRUE(known_perms.get());
   EXPECT_FALSE(known_perms->IsEmpty());
   EXPECT_EQ(expected_api_perms, known_perms->apis());
@@ -1721,10 +1727,8 @@ TEST_F(ExtensionServiceTest,
   EXPECT_TRUE(extension->permissions_data()->HasAPIPermission(
       mojom::APIPermissionID::kStorage));
 
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-
   std::unique_ptr<const PermissionSet> granted_perms =
-      prefs->GetGrantedPermissions(extension->id());
+      prefs()->GetGrantedPermissions(extension->id());
   ASSERT_TRUE(granted_perms);
   EXPECT_EQ(1u, granted_perms->apis().size());
   EXPECT_TRUE(
@@ -1754,8 +1758,6 @@ TEST_F(ExtensionServiceTest, GrantedPermissionsOnUpdate) {
   ASSERT_TRUE(base::PathExists(path4));
   ASSERT_TRUE(base::PathExists(path5));
 
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-
   // Install version 1, which has the kHistory permission.
   const Extension* extension = PackAndInstallCRX(path1, pem_path, INSTALL_NEW);
   const std::string id = extension->id();
@@ -1768,7 +1770,7 @@ TEST_F(ExtensionServiceTest, GrantedPermissionsOnUpdate) {
   expected_api_perms.insert(APIPermissionID::kHistory);
   {
     std::unique_ptr<const PermissionSet> known_perms =
-        prefs->GetGrantedPermissions(id);
+        prefs()->GetGrantedPermissions(id);
     ASSERT_TRUE(known_perms.get());
     EXPECT_EQ(expected_api_perms, known_perms->apis());
   }
@@ -1785,7 +1787,7 @@ TEST_F(ExtensionServiceTest, GrantedPermissionsOnUpdate) {
   expected_api_perms.insert(APIPermissionID::kTopSites);
   {
     std::unique_ptr<const PermissionSet> known_perms =
-        prefs->GetGrantedPermissions(id);
+        prefs()->GetGrantedPermissions(id);
     ASSERT_TRUE(known_perms.get());
     EXPECT_EQ(expected_api_perms, known_perms->apis());
   }
@@ -1801,7 +1803,7 @@ TEST_F(ExtensionServiceTest, GrantedPermissionsOnUpdate) {
   expected_api_perms.insert(APIPermissionID::kStorage);
   {
     std::unique_ptr<const PermissionSet> known_perms =
-        prefs->GetGrantedPermissions(id);
+        prefs()->GetGrantedPermissions(id);
     ASSERT_TRUE(known_perms.get());
     EXPECT_EQ(expected_api_perms, known_perms->apis());
   }
@@ -1817,7 +1819,7 @@ TEST_F(ExtensionServiceTest, GrantedPermissionsOnUpdate) {
   // No new permissions should have been granted.
   {
     std::unique_ptr<const PermissionSet> known_perms =
-        prefs->GetGrantedPermissions(id);
+        prefs()->GetGrantedPermissions(id);
     ASSERT_TRUE(known_perms.get());
     EXPECT_EQ(expected_api_perms, known_perms->apis());
   }
@@ -1837,8 +1839,6 @@ TEST_F(ExtensionServiceTest, ReenableWithAllPermissionsGranted) {
   ASSERT_TRUE(base::PathExists(path4));
   ASSERT_TRUE(base::PathExists(path5));
 
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-
   // Install version 1, which has the kHistory permission.
   const Extension* extension = PackAndInstallCRX(path1, pem_path, INSTALL_NEW);
   const std::string id = extension->id();
@@ -1853,7 +1853,7 @@ TEST_F(ExtensionServiceTest, ReenableWithAllPermissionsGranted) {
   extension = registry()->GetInstalledExtension(id);
   ASSERT_TRUE(extension);
   EXPECT_TRUE(registry()->disabled_extensions().Contains(id));
-  EXPECT_TRUE(prefs->HasDisableReason(
+  EXPECT_TRUE(prefs()->HasDisableReason(
       id, disable_reason::DISABLE_PERMISSIONS_INCREASE));
 
   // Update to version 5 that removes the kNotifications permission again.
@@ -1881,20 +1881,18 @@ TEST_F(ExtensionServiceTest, ReenableWithAllPermissionsGrantedOnStartup) {
   EXPECT_EQ(0u, GetErrors().size());
   ASSERT_TRUE(registry()->enabled_extensions().Contains(id));
 
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-
   // Disable the extension due to a supposed permission increase, but retain its
   // granted permissions.
   service()->DisableExtension(id, disable_reason::DISABLE_PERMISSIONS_INCREASE);
   EXPECT_TRUE(registry()->disabled_extensions().Contains(id));
-  EXPECT_TRUE(prefs->HasDisableReason(
+  EXPECT_TRUE(prefs()->HasDisableReason(
       id, disable_reason::DISABLE_PERMISSIONS_INCREASE));
 
   // Simulate a Chrome restart. Since the extension has all required
   // permissions, it should get re-enabled.
   service()->ReloadExtensionsForTest();
   EXPECT_TRUE(registry()->enabled_extensions().Contains(id));
-  EXPECT_FALSE(prefs->HasDisableReason(
+  EXPECT_FALSE(prefs()->HasDisableReason(
       id, disable_reason::DISABLE_PERMISSIONS_INCREASE));
 }
 
@@ -1913,8 +1911,6 @@ TEST_F(ExtensionServiceTest,
   ASSERT_TRUE(base::PathExists(path4));
   ASSERT_TRUE(base::PathExists(path5));
 
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-
   // Install version 1, which has the kHistory permission.
   const Extension* extension = PackAndInstallCRX(path1, pem_path, INSTALL_NEW);
   const std::string id = extension->id();
@@ -1925,7 +1921,8 @@ TEST_F(ExtensionServiceTest,
   // Disable the extension.
   service()->DisableExtension(id, disable_reason::DISABLE_USER_ACTION);
   EXPECT_TRUE(registry()->disabled_extensions().Contains(id));
-  EXPECT_TRUE(prefs->HasDisableReason(id, disable_reason::DISABLE_USER_ACTION));
+  EXPECT_TRUE(
+      prefs()->HasDisableReason(id, disable_reason::DISABLE_USER_ACTION));
 
   // Update to version 4 that adds the kNotifications permission, which has a
   // message and hence is considered a permission increase. The extension
@@ -1934,10 +1931,11 @@ TEST_F(ExtensionServiceTest,
   extension = registry()->GetInstalledExtension(id);
   ASSERT_TRUE(extension);
   EXPECT_TRUE(registry()->disabled_extensions().Contains(id));
-  EXPECT_TRUE(prefs->HasDisableReason(
+  EXPECT_TRUE(prefs()->HasDisableReason(
       id, disable_reason::DISABLE_PERMISSIONS_INCREASE));
   // The USER_ACTION reason should also still be there.
-  EXPECT_TRUE(prefs->HasDisableReason(id, disable_reason::DISABLE_USER_ACTION));
+  EXPECT_TRUE(
+      prefs()->HasDisableReason(id, disable_reason::DISABLE_USER_ACTION));
 
   // Update to version 5 that removes the kNotifications permission again.
   // The PERMISSIONS_INCREASE should be removed, but the extension should stay
@@ -1946,7 +1944,9 @@ TEST_F(ExtensionServiceTest,
   extension = registry()->GetInstalledExtension(id);
   ASSERT_TRUE(extension);
   EXPECT_TRUE(registry()->disabled_extensions().Contains(id));
-  EXPECT_EQ(disable_reason::DISABLE_USER_ACTION, prefs->GetDisableReasons(id));
+  EXPECT_THAT(
+      prefs()->GetDisableReasons(id),
+      testing::UnorderedElementsAre(disable_reason::DISABLE_USER_ACTION));
 }
 
 TEST_F(ExtensionServiceTest,
@@ -1967,14 +1967,12 @@ TEST_F(ExtensionServiceTest,
   EXPECT_EQ(0u, GetErrors().size());
   ASSERT_TRUE(registry()->enabled_extensions().Contains(id));
 
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-
   // Disable the extension due to a supposed permission increase, but retain its
   // granted permissions.
-  service()->DisableExtension(id, disable_reason::DISABLE_PERMISSIONS_INCREASE |
-                                      disable_reason::DISABLE_USER_ACTION);
+  service()->DisableExtension(id, {disable_reason::DISABLE_PERMISSIONS_INCREASE,
+                                   disable_reason::DISABLE_USER_ACTION});
   EXPECT_TRUE(registry()->disabled_extensions().Contains(id));
-  EXPECT_TRUE(prefs->HasDisableReason(
+  EXPECT_TRUE(prefs()->HasDisableReason(
       id, disable_reason::DISABLE_PERMISSIONS_INCREASE));
 
   // Simulate a Chrome restart. Since the extension has all required
@@ -1982,7 +1980,9 @@ TEST_F(ExtensionServiceTest,
   // should stay disabled due to the remaining DISABLE_USER_ACTION reason.
   service()->ReloadExtensionsForTest();
   EXPECT_TRUE(registry()->disabled_extensions().Contains(id));
-  EXPECT_EQ(disable_reason::DISABLE_USER_ACTION, prefs->GetDisableReasons(id));
+  EXPECT_THAT(
+      prefs()->GetDisableReasons(id),
+      testing::UnorderedElementsAre(disable_reason::DISABLE_USER_ACTION));
 }
 
 // Tests that installing an extension with a permission adds it to the granted
@@ -2020,14 +2020,12 @@ TEST_F(ExtensionServiceTest,
   EXPECT_EQ(0u, GetErrors().size());
   ASSERT_TRUE(registry()->enabled_extensions().Contains(id));
 
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-
-  auto get_granted_permissions = [prefs, id]() {
-    return prefs->GetGrantedPermissions(id);
+  auto get_granted_permissions = [this, id]() {
+    return prefs()->GetGrantedPermissions(id);
   };
 
-  auto get_active_permissions = [prefs, id]() {
-    return prefs->GetDesiredActivePermissions(id);
+  auto get_active_permissions = [this, id]() {
+    return prefs()->GetDesiredActivePermissions(id);
   };
 
   APIPermissionSet tabs_permission_set;
@@ -2131,14 +2129,12 @@ TEST_F(ExtensionServiceTest, PreinstalledAppsGrantedPermissions) {
   ASSERT_TRUE(base::PathExists(pem_path));
   ASSERT_TRUE(base::PathExists(path));
 
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-
   APIPermissionSet expected_api_perms;
   URLPatternSet expected_host_perms;
 
   // Make sure there aren't any granted permissions before the
   // extension is installed.
-  EXPECT_FALSE(prefs->GetGrantedPermissions(permissions_crx).get());
+  EXPECT_FALSE(prefs()->GetGrantedPermissions(permissions_crx).get());
 
   const Extension* extension = PackAndInstallCRX(
       path, pem_path, INSTALL_NEW, Extension::WAS_INSTALLED_BY_DEFAULT,
@@ -2152,7 +2148,7 @@ TEST_F(ExtensionServiceTest, PreinstalledAppsGrantedPermissions) {
   expected_api_perms.insert(APIPermissionID::kTab);
 
   std::unique_ptr<const PermissionSet> known_perms =
-      prefs->GetGrantedPermissions(extension->id());
+      prefs()->GetGrantedPermissions(extension->id());
   EXPECT_TRUE(known_perms.get());
   EXPECT_FALSE(known_perms->IsEmpty());
   EXPECT_EQ(expected_api_perms, known_perms->apis());
@@ -2176,8 +2172,6 @@ TEST_F(ExtensionServiceTest, GrantedAPIAndHostPermissions) {
   EXPECT_EQ(1u, registry()->enabled_extensions().size());
   std::string extension_id = extension->id();
 
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-
   APIPermissionSet expected_api_permissions;
   URLPatternSet expected_host_permissions;
 
@@ -2200,19 +2194,19 @@ TEST_F(ExtensionServiceTest, GrantedAPIAndHostPermissions) {
   EXPECT_EQ(1u, registry()->disabled_extensions().size());
   extension = registry()->disabled_extensions().begin()->get();
 
-  ASSERT_TRUE(prefs->IsExtensionDisabled(extension_id));
-  ASSERT_FALSE(service()->IsExtensionEnabled(extension_id));
-  ASSERT_TRUE(prefs->DidExtensionEscalatePermissions(extension_id));
+  ASSERT_TRUE(prefs()->IsExtensionDisabled(extension_id));
+  ASSERT_FALSE(registrar()->IsExtensionEnabled(extension_id));
+  ASSERT_TRUE(prefs()->DidExtensionEscalatePermissions(extension_id));
 
   // Now grant and re-enable the extension, making sure the prefs are updated.
-  service()->GrantPermissionsAndEnableExtension(extension);
+  registrar()->GrantPermissionsAndEnableExtension(*extension);
 
-  ASSERT_FALSE(prefs->IsExtensionDisabled(extension_id));
-  ASSERT_TRUE(service()->IsExtensionEnabled(extension_id));
-  ASSERT_FALSE(prefs->DidExtensionEscalatePermissions(extension_id));
+  ASSERT_FALSE(prefs()->IsExtensionDisabled(extension_id));
+  ASSERT_TRUE(registrar()->IsExtensionEnabled(extension_id));
+  ASSERT_FALSE(prefs()->DidExtensionEscalatePermissions(extension_id));
 
   std::unique_ptr<const PermissionSet> current_perms =
-      prefs->GetGrantedPermissions(extension_id);
+      prefs()->GetGrantedPermissions(extension_id);
   ASSERT_TRUE(current_perms.get());
   ASSERT_FALSE(current_perms->IsEmpty());
   ASSERT_EQ(expected_api_permissions, current_perms->apis());
@@ -2240,17 +2234,17 @@ TEST_F(ExtensionServiceTest, GrantedAPIAndHostPermissions) {
   EXPECT_EQ(1u, registry()->disabled_extensions().size());
   extension = registry()->disabled_extensions().begin()->get();
 
-  ASSERT_TRUE(prefs->IsExtensionDisabled(extension_id));
-  ASSERT_FALSE(service()->IsExtensionEnabled(extension_id));
-  ASSERT_TRUE(prefs->DidExtensionEscalatePermissions(extension_id));
+  ASSERT_TRUE(prefs()->IsExtensionDisabled(extension_id));
+  ASSERT_FALSE(registrar()->IsExtensionEnabled(extension_id));
+  ASSERT_TRUE(prefs()->DidExtensionEscalatePermissions(extension_id));
 
   // Now grant and re-enable the extension, making sure the prefs are updated.
-  service()->GrantPermissionsAndEnableExtension(extension);
+  registrar()->GrantPermissionsAndEnableExtension(*extension);
 
-  ASSERT_TRUE(service()->IsExtensionEnabled(extension_id));
-  ASSERT_FALSE(prefs->DidExtensionEscalatePermissions(extension_id));
+  ASSERT_TRUE(registrar()->IsExtensionEnabled(extension_id));
+  ASSERT_FALSE(prefs()->DidExtensionEscalatePermissions(extension_id));
 
-  current_perms = prefs->GetGrantedPermissions(extension_id);
+  current_perms = prefs()->GetGrantedPermissions(extension_id);
   ASSERT_TRUE(current_perms.get());
   ASSERT_FALSE(current_perms->IsEmpty());
   ASSERT_EQ(expected_api_permissions, current_perms->apis());
@@ -2344,24 +2338,24 @@ TEST_F(ExtensionServiceTest, PackPunctuatedExtension) {
 
   // Extension names containing punctuation, and the expected names for the
   // packed extensions.
-  const base::FilePath punctuated_names[] = {
-    base::FilePath(FILE_PATH_LITERAL("this.extensions.name.has.periods")),
-    base::FilePath(FILE_PATH_LITERAL(".thisextensionsnamestartswithaperiod")),
-    base::FilePath(FILE_PATH_LITERAL("thisextensionhasaslashinitsname/")).
-        NormalizePathSeparators(),
-  };
-  const base::FilePath expected_crx_names[] = {
-    base::FilePath(FILE_PATH_LITERAL("this.extensions.name.has.periods.crx")),
-    base::FilePath(
-        FILE_PATH_LITERAL(".thisextensionsnamestartswithaperiod.crx")),
-    base::FilePath(FILE_PATH_LITERAL("thisextensionhasaslashinitsname.crx")),
-  };
-  const base::FilePath expected_private_key_names[] = {
-    base::FilePath(FILE_PATH_LITERAL("this.extensions.name.has.periods.pem")),
-    base::FilePath(
-        FILE_PATH_LITERAL(".thisextensionsnamestartswithaperiod.pem")),
-    base::FilePath(FILE_PATH_LITERAL("thisextensionhasaslashinitsname.pem")),
-  };
+  const auto punctuated_names = std::to_array<base::FilePath>({
+      base::FilePath(FILE_PATH_LITERAL("this.extensions.name.has.periods")),
+      base::FilePath(FILE_PATH_LITERAL(".thisextensionsnamestartswithaperiod")),
+      base::FilePath(FILE_PATH_LITERAL("thisextensionhasaslashinitsname/"))
+          .NormalizePathSeparators(),
+  });
+  const auto expected_crx_names = std::to_array<base::FilePath>({
+      base::FilePath(FILE_PATH_LITERAL("this.extensions.name.has.periods.crx")),
+      base::FilePath(
+          FILE_PATH_LITERAL(".thisextensionsnamestartswithaperiod.crx")),
+      base::FilePath(FILE_PATH_LITERAL("thisextensionhasaslashinitsname.crx")),
+  });
+  const auto expected_private_key_names = std::to_array<base::FilePath>({
+      base::FilePath(FILE_PATH_LITERAL("this.extensions.name.has.periods.pem")),
+      base::FilePath(
+          FILE_PATH_LITERAL(".thisextensionsnamestartswithaperiod.pem")),
+      base::FilePath(FILE_PATH_LITERAL("thisextensionhasaslashinitsname.pem")),
+  });
 
   for (size_t i = 0; i < std::size(punctuated_names); ++i) {
     SCOPED_TRACE(punctuated_names[i].value().c_str());
@@ -2480,7 +2474,7 @@ TEST_F(ExtensionServiceTest, TestInstallThemeWithExtensionsDisabled) {
   base::FilePath path = data_dir().AppendASCII("theme.crx");
   InstallCRX(path, INSTALL_NEW);
   ValidatePrefKeyCount(1);
-  ValidateIntegerPref(theme_crx, "state", Extension::ENABLED);
+  EXPECT_FALSE(prefs()->IsExtensionDisabled(theme_crx));
   ValidateIntegerPref(theme_crx, "location",
                       static_cast<int>(ManifestLocation::kInternal));
 }
@@ -2500,14 +2494,14 @@ TEST_F(ExtensionServiceTest, MAYBE_InstallTheme) {
   InstallCRX(path, INSTALL_NEW);
   int pref_count = 0;
   ValidatePrefKeyCount(++pref_count);
-  ValidateIntegerPref(theme_crx, "state", Extension::ENABLED);
+  EXPECT_FALSE(prefs()->IsExtensionDisabled(theme_crx));
   ValidateIntegerPref(theme_crx, "location",
                       static_cast<int>(ManifestLocation::kInternal));
 
   path = data_dir().AppendASCII("theme2.crx");
   InstallCRX(path, INSTALL_NEW);
   ValidatePrefKeyCount(++pref_count);
-  ValidateIntegerPref(theme2_crx, "state", Extension::ENABLED);
+  EXPECT_FALSE(prefs()->IsExtensionDisabled(theme2_crx));
   ValidateIntegerPref(theme2_crx, "location",
                       static_cast<int>(ManifestLocation::kInternal));
 
@@ -2539,7 +2533,7 @@ TEST_F(ExtensionServiceTest, LoadLocalizedTheme) {
   // modify the source tree.
   ThemeService::DisableThemePackForTesting();
 
-  UnpackedInstaller::Create(service())->Load(extension_path);
+  UnpackedInstaller::Create(profile())->Load(extension_path);
   task_environment()->RunUntilIdle();
   EXPECT_EQ(0u, GetErrors().size());
   ASSERT_EQ(1u, loaded_extensions().size());
@@ -2571,7 +2565,7 @@ TEST_F(ExtensionServiceTest, UnpackedExtensionMayContainSymlinkedFiles) {
 
   // Load extension.
   InitializeEmptyExtensionService();
-  UnpackedInstaller::Create(service())->Load(extension_path);
+  UnpackedInstaller::Create(profile())->Load(extension_path);
   task_environment()->RunUntilIdle();
 
   EXPECT_TRUE(GetErrors().empty());
@@ -2591,7 +2585,7 @@ TEST_F(ExtensionServiceTest, UnpackedExtensionWithEmptyMetadataFolder) {
   PersistExtensionWithPaths(extension_dir, {metadata_dir}, {});
   EXPECT_TRUE(base::DirectoryExists(metadata_dir));
 
-  UnpackedInstaller::Create(service())->Load(extension_dir);
+  UnpackedInstaller::Create(profile())->Load(extension_dir);
   task_environment()->RunUntilIdle();
   EXPECT_EQ(0u, GetErrors().size());
   EXPECT_EQ(1u, registry()->enabled_extensions().size());
@@ -2614,7 +2608,7 @@ TEST_F(ExtensionServiceTest, UnpackedExtensionWithReservedMetadataFiles) {
       file_util::GetReservedMetadataFilePaths(extension_dir));
   EXPECT_TRUE(base::DirectoryExists(metadata_dir));
 
-  UnpackedInstaller::Create(service())->Load(extension_dir);
+  UnpackedInstaller::Create(profile())->Load(extension_dir);
   task_environment()->RunUntilIdle();
   EXPECT_EQ(0u, GetErrors().size());
   EXPECT_EQ(1u, registry()->enabled_extensions().size());
@@ -2639,7 +2633,7 @@ TEST_F(ExtensionServiceTest, UnpackedExtensionWithUserMetadataFiles) {
       {file_util::GetVerifiedContentsPath(extension_dir), non_reserved_file});
   EXPECT_TRUE(base::PathExists(non_reserved_file));
 
-  UnpackedInstaller::Create(service())->Load(extension_dir);
+  UnpackedInstaller::Create(profile())->Load(extension_dir);
   task_environment()->RunUntilIdle();
   ASSERT_EQ(1u, GetErrors().size());
 
@@ -2672,7 +2666,7 @@ TEST_F(ExtensionServiceTest,
       {metadata_dir, extension_dir.Append(FILE_PATH_LITERAL("_badfolder"))},
       {});
 
-  UnpackedInstaller::Create(service())->Load(extension_dir);
+  UnpackedInstaller::Create(profile())->Load(extension_dir);
   task_environment()->RunUntilIdle();
   EXPECT_EQ(1u, GetErrors().size());
 
@@ -2705,7 +2699,7 @@ TEST_F(ExtensionServiceTest, UnpackedExtensionMayNotHaveUnderscore) {
       {underscore_folder.Append(FILE_PATH_LITERAL("a.js"))});
   EXPECT_TRUE(base::DirectoryExists(underscore_folder));
 
-  UnpackedInstaller::Create(service())->Load(extension_dir);
+  UnpackedInstaller::Create(profile())->Load(extension_dir);
   task_environment()->RunUntilIdle();
   EXPECT_EQ(1u, GetErrors().size());
 
@@ -2740,7 +2734,7 @@ TEST_F(ExtensionServiceTest,
   ASSERT_TRUE(serializer.Serialize(manifest));
 
   // Load the extension successfully.
-  UnpackedInstaller::Create(service())->Load(extension_dir);
+  UnpackedInstaller::Create(profile())->Load(extension_dir);
   task_environment()->RunUntilIdle();
   // Verify that Load was successful
   EXPECT_EQ(0u, GetErrors().size());
@@ -2810,7 +2804,7 @@ TEST_F(ExtensionServiceTest, InstallApps) {
   int pref_count = 0;
   ValidatePrefKeyCount(++pref_count);
   ASSERT_EQ(1u, registry()->enabled_extensions().size());
-  ValidateIntegerPref(app->id(), "state", Extension::ENABLED);
+  EXPECT_FALSE(prefs()->IsExtensionDisabled(app->id()));
   ValidateIntegerPref(app->id(), "location",
                       static_cast<int>(ManifestLocation::kInternal));
 
@@ -2832,10 +2826,9 @@ TEST_F(ExtensionServiceTest, DefaultPackedFileAccess) {
   EXPECT_EQ(0u, GetErrors().size());
   EXPECT_EQ(1u, registry()->enabled_extensions().size());
 
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-  EXPECT_FALSE(prefs->HasAllowFileAccessSetting(extension->id()));
-  EXPECT_FALSE(prefs->AllowFileAccess(extension->id()));
-  EXPECT_FALSE(prefs->GetCreationFlags(extension->id()) &
+  EXPECT_FALSE(prefs()->HasAllowFileAccessSetting(extension->id()));
+  EXPECT_FALSE(prefs()->AllowFileAccess(extension->id()));
+  EXPECT_FALSE(prefs()->GetCreationFlags(extension->id()) &
                Extension::ALLOW_FILE_ACCESS);
   EXPECT_FALSE(extension->creation_flags() & Extension::ALLOW_FILE_ACCESS);
   EXPECT_FALSE(
@@ -2848,17 +2841,16 @@ TEST_F(ExtensionServiceTest, DefaultUnpackedFileAccess) {
   InitializeEmptyExtensionService();
   GURL file_url("file:///etc/passwd");
 
-  ChromeTestExtensionLoader loader(testing_profile());
+  ChromeTestExtensionLoader loader(profile());
   loader.set_pack_extension(false);
   scoped_refptr<const Extension> extension = loader.LoadExtension(
       data_dir().AppendASCII("permissions").AppendASCII("files"));
   EXPECT_EQ(0u, GetErrors().size());
   EXPECT_EQ(1u, registry()->enabled_extensions().size());
 
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-  EXPECT_TRUE(prefs->HasAllowFileAccessSetting(extension->id()));
-  EXPECT_TRUE(prefs->AllowFileAccess(extension->id()));
-  EXPECT_TRUE(prefs->GetCreationFlags(extension->id()) &
+  EXPECT_TRUE(prefs()->HasAllowFileAccessSetting(extension->id()));
+  EXPECT_TRUE(prefs()->AllowFileAccess(extension->id()));
+  EXPECT_TRUE(prefs()->GetCreationFlags(extension->id()) &
               Extension::ALLOW_FILE_ACCESS);
   EXPECT_TRUE(extension->creation_flags() & Extension::ALLOW_FILE_ACCESS);
   EXPECT_TRUE(
@@ -2884,13 +2876,12 @@ TEST_F(ExtensionServiceTest, DefaultPackedFileAccessWithCreationFlag) {
   EXPECT_EQ(1u, registry()->enabled_extensions().size());
   std::string id = extension->id();
 
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-  EXPECT_FALSE(prefs->HasAllowFileAccessSetting(id));
-  EXPECT_FALSE(prefs->AllowFileAccess(id));
+  EXPECT_FALSE(prefs()->HasAllowFileAccessSetting(id));
+  EXPECT_FALSE(prefs()->AllowFileAccess(id));
   // Even though there is no file access pref, the stored creation flags and the
   // computed creation flags on the extension will mean that it does have file
   // access. This is weird.
-  EXPECT_TRUE(prefs->GetCreationFlags(extension->id()) &
+  EXPECT_TRUE(prefs()->GetCreationFlags(extension->id()) &
               Extension::ALLOW_FILE_ACCESS);
   EXPECT_TRUE(extension->creation_flags() & Extension::ALLOW_FILE_ACCESS);
   EXPECT_TRUE(
@@ -2901,9 +2892,9 @@ TEST_F(ExtensionServiceTest, DefaultPackedFileAccessWithCreationFlag) {
   // mean that it will not longer have file access. Again this is weird.
   service()->ReloadExtensionsForTest();
   extension = registry()->GetInstalledExtension(id);
-  EXPECT_FALSE(prefs->HasAllowFileAccessSetting(id));
-  EXPECT_FALSE(prefs->AllowFileAccess(id));
-  EXPECT_TRUE(prefs->GetCreationFlags(extension->id()) &
+  EXPECT_FALSE(prefs()->HasAllowFileAccessSetting(id));
+  EXPECT_FALSE(prefs()->AllowFileAccess(id));
+  EXPECT_TRUE(prefs()->GetCreationFlags(extension->id()) &
               Extension::ALLOW_FILE_ACCESS);
   EXPECT_FALSE(extension->creation_flags() & Extension::ALLOW_FILE_ACCESS);
   EXPECT_FALSE(
@@ -2922,16 +2913,15 @@ TEST_F(ExtensionServiceTest, FileAccessFlagAndPrefMismatch) {
   // flags that say the extension was installed with file access as well as
   // having the file access pref explicitly set to true (which we do for
   // unpacked extensions on install)
-  ChromeTestExtensionLoader loader(testing_profile());
+  ChromeTestExtensionLoader loader(profile());
   loader.set_pack_extension(false);
   scoped_refptr<const Extension> extension = loader.LoadExtension(
       data_dir().AppendASCII("permissions").AppendASCII("files"));
   std::string id = extension->id();
 
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-  EXPECT_TRUE(prefs->HasAllowFileAccessSetting(id));
-  EXPECT_TRUE(prefs->AllowFileAccess(id));
-  EXPECT_TRUE(prefs->GetCreationFlags(extension->id()) &
+  EXPECT_TRUE(prefs()->HasAllowFileAccessSetting(id));
+  EXPECT_TRUE(prefs()->AllowFileAccess(id));
+  EXPECT_TRUE(prefs()->GetCreationFlags(extension->id()) &
               Extension::ALLOW_FILE_ACCESS);
   EXPECT_TRUE(extension->creation_flags() & Extension::ALLOW_FILE_ACCESS);
   EXPECT_TRUE(
@@ -2940,11 +2930,11 @@ TEST_F(ExtensionServiceTest, FileAccessFlagAndPrefMismatch) {
   // If we cause a mismatch with the pref saying the extension doesn't have file
   // access, on installed extension reload (i.e. browser restart) it will have
   // lost file access.
-  prefs->SetAllowFileAccess(id, false);
+  prefs()->SetAllowFileAccess(id, false);
   service()->ReloadExtensionsForTest();
   extension = registry()->GetInstalledExtension(id);
-  EXPECT_FALSE(prefs->AllowFileAccess(id));
-  EXPECT_TRUE(prefs->GetCreationFlags(extension->id()) &
+  EXPECT_FALSE(prefs()->AllowFileAccess(id));
+  EXPECT_TRUE(prefs()->GetCreationFlags(extension->id()) &
               Extension::ALLOW_FILE_ACCESS);
   EXPECT_FALSE(extension->creation_flags() & Extension::ALLOW_FILE_ACCESS);
   EXPECT_FALSE(
@@ -2953,11 +2943,11 @@ TEST_F(ExtensionServiceTest, FileAccessFlagAndPrefMismatch) {
   // Similarly, if the pref is mismatched to say the extension does have file
   // access, on installed extension reload (i.e. browser restart) file access
   // will be granted.
-  prefs->SetAllowFileAccess(id, true);
+  prefs()->SetAllowFileAccess(id, true);
   service()->ReloadExtensionsForTest();
   extension = registry()->GetInstalledExtension(id);
-  EXPECT_TRUE(prefs->AllowFileAccess(id));
-  EXPECT_TRUE(prefs->GetCreationFlags(extension->id()) &
+  EXPECT_TRUE(prefs()->AllowFileAccess(id));
+  EXPECT_TRUE(prefs()->GetCreationFlags(extension->id()) &
               Extension::ALLOW_FILE_ACCESS);
   EXPECT_TRUE(extension->creation_flags() & Extension::ALLOW_FILE_ACCESS);
   EXPECT_TRUE(
@@ -3020,7 +3010,7 @@ TEST_F(ExtensionServiceTest, UpdateAppsRetainOrdinals) {
 // Ensures that the CWS has properly initialized ordinals.
 TEST_F(ExtensionServiceTest, EnsureCWSOrdinalsInitialized) {
   InitializeEmptyExtensionService();
-  service()->component_loader()->Add(
+  ComponentLoader::Get(profile())->Add(
       IDR_WEBSTORE_MANIFEST, base::FilePath(FILE_PATH_LITERAL("web_store")));
   service()->Init();
 
@@ -3131,7 +3121,7 @@ TEST_F(ExtensionServiceTest, Reinstall) {
   InstallCRX(path, INSTALL_NEW);
 
   ValidatePrefKeyCount(1);
-  ValidateIntegerPref(good_crx, "state", Extension::ENABLED);
+  EXPECT_FALSE(prefs()->IsExtensionDisabled(good_crx));
   ValidateIntegerPref(good_crx, "location",
                       static_cast<int>(ManifestLocation::kInternal));
 
@@ -3139,7 +3129,7 @@ TEST_F(ExtensionServiceTest, Reinstall) {
   InstallCRX(path, INSTALL_UPDATED);
 
   ValidatePrefKeyCount(1);
-  ValidateIntegerPref(good_crx, "state", Extension::ENABLED);
+  EXPECT_FALSE(prefs()->IsExtensionDisabled(good_crx));
   ValidateIntegerPref(good_crx, "location",
                       static_cast<int>(ManifestLocation::kInternal));
 }
@@ -3241,14 +3231,17 @@ TEST_F(ExtensionServiceTest, UpdateExtensionDuringShutdown) {
   ASSERT_EQ(good_crx, good->id());
 
   // Simulate shutdown.
-  service()->set_browser_terminating_for_test(true);
+  ExtensionUpdater updater(profile());
+  updater.InitAndEnable(prefs(), prefs()->pref_service(), base::Minutes(10),
+                        /*cache=*/nullptr, ExtensionDownloader::Factory());
+  updater.set_browser_terminating_for_test(true);
 
   // Update should fail and extension should not be updated.
   path = data_dir().AppendASCII("good2.crx");
   CRXFileInfo crx_info(path, GetTestVerifierFormat());
   crx_info.extension_id = good_crx;
   scoped_refptr<extensions::CrxInstaller> installer =
-      service()->CreateUpdateInstaller(crx_info, true);
+      updater.CreateUpdateInstaller(crx_info, true);
   ASSERT_FALSE(installer);
   ASSERT_EQ("1.0.0.0", registry()
                            ->enabled_extensions()
@@ -3324,8 +3317,9 @@ TEST_F(ExtensionServiceTest, UpdateExtensionPreservesState) {
       registry()->disabled_extensions().GetByID(good_crx);
   ASSERT_EQ("1.0.0.1", goodext2->version().GetString());
   EXPECT_TRUE(util::IsIncognitoEnabled(goodext2->id(), profile()));
-  EXPECT_EQ(disable_reason::DISABLE_USER_ACTION,
-            ExtensionPrefs::Get(profile())->GetDisableReasons(goodext2->id()));
+  EXPECT_THAT(
+      prefs()->GetDisableReasons(goodext2->id()),
+      testing::UnorderedElementsAre(disable_reason::DISABLE_USER_ACTION));
 }
 
 // Tests that updating preserves extension location.
@@ -3370,7 +3364,7 @@ TEST_F(ExtensionServiceTest, LoadExtensionsCanDowngrade) {
   JSONFileValueSerializer serializer(manifest_path);
   ASSERT_TRUE(serializer.Serialize(manifest));
 
-  UnpackedInstaller::Create(service())->Load(extension_path);
+  UnpackedInstaller::Create(profile())->Load(extension_path);
   task_environment()->RunUntilIdle();
 
   EXPECT_EQ(0u, GetErrors().size());
@@ -3384,7 +3378,7 @@ TEST_F(ExtensionServiceTest, LoadExtensionsCanDowngrade) {
   manifest.Set("version", "1.0");
   ASSERT_TRUE(serializer.Serialize(manifest));
 
-  UnpackedInstaller::Create(service())->Load(extension_path);
+  UnpackedInstaller::Create(profile())->Load(extension_path);
   task_environment()->RunUntilIdle();
 
   EXPECT_EQ(0u, GetErrors().size());
@@ -3424,7 +3418,7 @@ TEST_F(ExtensionServiceTest, AddPendingExtensionFromSync) {
   const bool kFakeRemoteInstall(false);
 
   EXPECT_TRUE(
-      service()->pending_extension_manager()->AddFromSync(
+      pending_extension_manager()->AddFromSync(
           kFakeId,
           kFakeUpdateURL,
           base::Version(),
@@ -3433,7 +3427,7 @@ TEST_F(ExtensionServiceTest, AddPendingExtensionFromSync) {
 
   const PendingExtensionInfo* pending_extension_info;
   ASSERT_TRUE((pending_extension_info =
-                   service()->pending_extension_manager()->GetById(kFakeId)));
+                   pending_extension_manager()->GetById(kFakeId)));
   EXPECT_EQ(kFakeUpdateURL, pending_extension_info->update_url());
   EXPECT_EQ(&IsExtension, pending_extension_info->should_allow_install_);
   // Use
@@ -3461,18 +3455,18 @@ const bool kGoodRemoteInstall = false;
 TEST_F(ExtensionServiceTest, UpdatePendingExtension) {
   InitializeEmptyExtensionService();
   EXPECT_TRUE(
-      service()->pending_extension_manager()->AddFromSync(
+      pending_extension_manager()->AddFromSync(
           kGoodId,
           GURL(kGoodUpdateURL),
           base::Version(kGoodVersion),
           &IsExtension,
           kGoodRemoteInstall));
-  EXPECT_TRUE(service()->pending_extension_manager()->IsIdPending(kGoodId));
+  EXPECT_TRUE(pending_extension_manager()->IsIdPending(kGoodId));
 
   base::FilePath path = data_dir().AppendASCII("good.crx");
   UpdateExtension(kGoodId, path, ENABLED);
 
-  EXPECT_FALSE(service()->pending_extension_manager()->IsIdPending(kGoodId));
+  EXPECT_FALSE(pending_extension_manager()->IsIdPending(kGoodId));
 
   const Extension* extension =
       registry()->enabled_extensions().GetByID(kGoodId);
@@ -3485,24 +3479,23 @@ TEST_F(ExtensionServiceTest, UpdatePendingExtensionWrongVersion) {
   ASSERT_TRUE(other_version.IsValid());
   ASSERT_NE(other_version, base::Version(kGoodVersion));
   EXPECT_TRUE(
-      service()->pending_extension_manager()->AddFromSync(
+      pending_extension_manager()->AddFromSync(
           kGoodId,
           GURL(kGoodUpdateURL),
           other_version,
           &IsExtension,
           kGoodRemoteInstall));
-  EXPECT_TRUE(service()->pending_extension_manager()->IsIdPending(kGoodId));
+  EXPECT_TRUE(pending_extension_manager()->IsIdPending(kGoodId));
 
   base::FilePath path = data_dir().AppendASCII("good.crx");
   // After installation, the extension should be disabled, because it's missing
   // permissions.
   UpdateExtension(kGoodId, path, DISABLED);
 
-  EXPECT_TRUE(
-      ExtensionPrefs::Get(profile())->DidExtensionEscalatePermissions(kGoodId));
+  EXPECT_TRUE(prefs()->DidExtensionEscalatePermissions(kGoodId));
 
   // It should still have been installed though.
-  EXPECT_FALSE(service()->pending_extension_manager()->IsIdPending(kGoodId));
+  EXPECT_FALSE(pending_extension_manager()->IsIdPending(kGoodId));
 
   const Extension* extension =
       registry()->disabled_extensions().GetByID(kGoodId);
@@ -3520,22 +3513,21 @@ bool IsTheme(const Extension* extension, content::BrowserContext* context) {
 // Test updating a pending theme.
 TEST_F(ExtensionServiceTest, UpdatePendingTheme) {
   InitializeEmptyExtensionService();
-  EXPECT_TRUE(service()->pending_extension_manager()->AddFromSync(
+  EXPECT_TRUE(pending_extension_manager()->AddFromSync(
       theme_crx, GURL(), base::Version(), &IsTheme, false));
-  EXPECT_TRUE(service()->pending_extension_manager()->IsIdPending(theme_crx));
+  EXPECT_TRUE(pending_extension_manager()->IsIdPending(theme_crx));
 
   base::FilePath path = data_dir().AppendASCII("theme.crx");
   UpdateExtension(theme_crx, path, ENABLED);
 
-  EXPECT_FALSE(service()->pending_extension_manager()->IsIdPending(theme_crx));
+  EXPECT_FALSE(pending_extension_manager()->IsIdPending(theme_crx));
 
   const Extension* extension =
       registry()->enabled_extensions().GetByID(theme_crx);
   ASSERT_TRUE(extension);
 
-  EXPECT_FALSE(
-      ExtensionPrefs::Get(profile())->IsExtensionDisabled(extension->id()));
-  EXPECT_TRUE(service()->IsExtensionEnabled(theme_crx));
+  EXPECT_FALSE(prefs()->IsExtensionDisabled(extension->id()));
+  EXPECT_TRUE(registrar()->IsExtensionEnabled(theme_crx));
 }
 
 // Test updating a pending CRX as if the source is an external extension
@@ -3543,24 +3535,23 @@ TEST_F(ExtensionServiceTest, UpdatePendingTheme) {
 // or not.
 TEST_F(ExtensionServiceTest, UpdatePendingExternalCrx) {
   InitializeEmptyExtensionService();
-  EXPECT_TRUE(service()->pending_extension_manager()->AddFromExternalUpdateUrl(
+  EXPECT_TRUE(pending_extension_manager()->AddFromExternalUpdateUrl(
       theme_crx, std::string(), GURL(), ManifestLocation::kExternalPrefDownload,
       Extension::NO_FLAGS, false));
 
-  EXPECT_TRUE(service()->pending_extension_manager()->IsIdPending(theme_crx));
+  EXPECT_TRUE(pending_extension_manager()->IsIdPending(theme_crx));
 
   base::FilePath path = data_dir().AppendASCII("theme.crx");
   UpdateExtension(theme_crx, path, ENABLED);
 
-  EXPECT_FALSE(service()->pending_extension_manager()->IsIdPending(theme_crx));
+  EXPECT_FALSE(pending_extension_manager()->IsIdPending(theme_crx));
 
   const Extension* extension =
       registry()->enabled_extensions().GetByID(theme_crx);
   ASSERT_TRUE(extension);
 
-  EXPECT_FALSE(
-      ExtensionPrefs::Get(profile())->IsExtensionDisabled(extension->id()));
-  EXPECT_TRUE(service()->IsExtensionEnabled(extension->id()));
+  EXPECT_FALSE(prefs()->IsExtensionDisabled(extension->id()));
+  EXPECT_TRUE(registrar()->IsExtensionEnabled(extension->id()));
   EXPECT_FALSE(util::IsIncognitoEnabled(extension->id(), profile()));
 }
 
@@ -3572,7 +3563,7 @@ TEST_F(ExtensionServiceTest, UpdatePendingExternalCrxWinsOverSync) {
 
   // Add a crx to be installed from the update mechanism.
   EXPECT_TRUE(
-      service()->pending_extension_manager()->AddFromSync(
+      pending_extension_manager()->AddFromSync(
           kGoodId,
           GURL(kGoodUpdateURL),
           base::Version(),
@@ -3582,24 +3573,24 @@ TEST_F(ExtensionServiceTest, UpdatePendingExternalCrxWinsOverSync) {
   // Check that there is a pending crx, with is_from_sync set to true.
   const PendingExtensionInfo* pending_extension_info;
   ASSERT_TRUE((pending_extension_info =
-                   service()->pending_extension_manager()->GetById(kGoodId)));
+                   pending_extension_manager()->GetById(kGoodId)));
   EXPECT_TRUE(pending_extension_info->is_from_sync());
 
   // Add a crx to be updated, with the same ID, from a non-sync source.
-  EXPECT_TRUE(service()->pending_extension_manager()->AddFromExternalUpdateUrl(
+  EXPECT_TRUE(pending_extension_manager()->AddFromExternalUpdateUrl(
       kGoodId, std::string(), GURL(kGoodUpdateURL),
       ManifestLocation::kExternalPrefDownload, Extension::NO_FLAGS, false));
 
   // Check that there is a pending crx, with is_from_sync set to false.
   ASSERT_TRUE((pending_extension_info =
-                   service()->pending_extension_manager()->GetById(kGoodId)));
+                   pending_extension_manager()->GetById(kGoodId)));
   EXPECT_FALSE(pending_extension_info->is_from_sync());
   EXPECT_EQ(ManifestLocation::kExternalPrefDownload,
             pending_extension_info->install_source());
 
   // Add a crx to be installed from the update mechanism.
   EXPECT_FALSE(
-      service()->pending_extension_manager()->AddFromSync(
+      pending_extension_manager()->AddFromSync(
           kGoodId,
           GURL(kGoodUpdateURL),
           base::Version(),
@@ -3608,7 +3599,7 @@ TEST_F(ExtensionServiceTest, UpdatePendingExternalCrxWinsOverSync) {
 
   // Check that the external, non-sync update was not overridden.
   ASSERT_TRUE((pending_extension_info =
-                   service()->pending_extension_manager()->GetById(kGoodId)));
+                   pending_extension_manager()->GetById(kGoodId)));
   EXPECT_FALSE(pending_extension_info->is_from_sync());
   EXPECT_EQ(ManifestLocation::kExternalPrefDownload,
             pending_extension_info->install_source());
@@ -3618,15 +3609,15 @@ TEST_F(ExtensionServiceTest, UpdatePendingExternalCrxWinsOverSync) {
 // the CRX is not a theme.
 TEST_F(ExtensionServiceTest, UpdatePendingCrxThemeMismatch) {
   InitializeEmptyExtensionService();
-  EXPECT_TRUE(service()->pending_extension_manager()->AddFromSync(
+  EXPECT_TRUE(pending_extension_manager()->AddFromSync(
       theme_crx, GURL(), base::Version(), &IsExtension, false));
 
-  EXPECT_TRUE(service()->pending_extension_manager()->IsIdPending(theme_crx));
+  EXPECT_TRUE(pending_extension_manager()->IsIdPending(theme_crx));
 
   base::FilePath path = data_dir().AppendASCII("theme.crx");
   UpdateExtension(theme_crx, path, FAILED_SILENTLY);
 
-  EXPECT_FALSE(service()->pending_extension_manager()->IsIdPending(theme_crx));
+  EXPECT_FALSE(pending_extension_manager()->IsIdPending(theme_crx));
 
   const Extension* extension =
       registry()->GetExtensionById(theme_crx, ExtensionRegistry::EVERYTHING);
@@ -3642,13 +3633,13 @@ TEST_F(ExtensionServiceTest, UpdatePendingExtensionFailedShouldInstallTest) {
   InitializeEmptyExtensionService();
   // Add pending extension with a flipped is_theme.
   EXPECT_TRUE(
-      service()->pending_extension_manager()->AddFromSync(
+      pending_extension_manager()->AddFromSync(
           kGoodId,
           GURL(kGoodUpdateURL),
           base::Version(),
           &IsTheme,
           kGoodRemoteInstall));
-  EXPECT_TRUE(service()->pending_extension_manager()->IsIdPending(kGoodId));
+  EXPECT_TRUE(pending_extension_manager()->IsIdPending(kGoodId));
 
   base::FilePath path = data_dir().AppendASCII("good.crx");
   UpdateExtension(kGoodId, path, UPDATED);
@@ -3656,7 +3647,7 @@ TEST_F(ExtensionServiceTest, UpdatePendingExtensionFailedShouldInstallTest) {
   // TODO(akalin): Figure out how to check that the extensions
   // directory is cleaned up properly in OnExtensionInstalled().
 
-  EXPECT_FALSE(service()->pending_extension_manager()->IsIdPending(kGoodId));
+  EXPECT_FALSE(pending_extension_manager()->IsIdPending(kGoodId));
 }
 
 // TODO(akalin): Figure out how to test that installs of pending
@@ -3669,7 +3660,7 @@ TEST_F(ExtensionServiceTest, UpdatePendingExtensionNotPending) {
   base::FilePath path = data_dir().AppendASCII("good.crx");
   UpdateExtension(kGoodId, path, UPDATED);
 
-  EXPECT_FALSE(service()->pending_extension_manager()->IsIdPending(kGoodId));
+  EXPECT_FALSE(pending_extension_manager()->IsIdPending(kGoodId));
 }
 
 // Test updating a pending extension for one that is already
@@ -3684,14 +3675,14 @@ TEST_F(ExtensionServiceTest, UpdatePendingExtensionAlreadyInstalled) {
   EXPECT_FALSE(good->is_theme());
 
   // Use AddExtensionImpl() as AddFrom*() would balk.
-  service()->pending_extension_manager()->AddExtensionImpl(
+  pending_extension_manager()->AddExtensionImpl(
       good->id(), std::string(), ManifestURL::GetUpdateURL(good),
       base::Version(), &IsExtension, kGoodIsFromSync,
       ManifestLocation::kInternal, Extension::NO_FLAGS, false,
       kGoodRemoteInstall);
   UpdateExtension(good->id(), path, ENABLED);
 
-  EXPECT_FALSE(service()->pending_extension_manager()->IsIdPending(kGoodId));
+  EXPECT_FALSE(pending_extension_manager()->IsIdPending(kGoodId));
 }
 
 #if defined(ENABLE_BLOCKLIST_TESTS)
@@ -3775,10 +3766,9 @@ TEST_F(ExtensionServiceTest, NoUnsetBlocklistInPrefs) {
 
   auto attributes = base::Value::Dict().Set("_malware", true);
 
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
   service()->PerformActionBasedOnOmahaAttributes(good0, attributes);
   EXPECT_TRUE(blocklist_prefs::HasOmahaBlocklistState(
-      good0, BitMapBlocklistState::BLOCKLISTED_MALWARE, prefs));
+      good0, BitMapBlocklistState::BLOCKLISTED_MALWARE, prefs()));
   EXPECT_FALSE(registry()->enabled_extensions().Contains(good0));
   EXPECT_TRUE(registry()->blocklisted_extensions().Contains(good0));
 
@@ -3793,7 +3783,7 @@ TEST_F(ExtensionServiceTest, NoUnsetBlocklistInPrefs) {
   EXPECT_FALSE(registry()->enabled_extensions().Contains(good0));
   EXPECT_TRUE(registry()->blocklisted_extensions().Contains(good0));
   EXPECT_TRUE(blocklist_prefs::HasOmahaBlocklistState(
-      good0, BitMapBlocklistState::BLOCKLISTED_MALWARE, prefs));
+      good0, BitMapBlocklistState::BLOCKLISTED_MALWARE, prefs()));
   EXPECT_FALSE(DoesIntegerPrefExist(good1, kPrefBlocklistState));
 }
 #endif  // defined(ENABLE_BLOCKLIST_TESTS)
@@ -3841,12 +3831,11 @@ TEST_F(ExtensionServiceTest, RemoveExtensionFromBlocklist) {
   observer.WaitForExtensionUnloaded();
 
   // The extension should be disabled, "blocklist_state" prefs should be set.
-  auto* prefs = ExtensionPrefs::Get(profile());
   EXPECT_FALSE(registry()->enabled_extensions().Contains(good0));
-  EXPECT_TRUE(blocklist_prefs::IsExtensionBlocklisted(good0, prefs));
+  EXPECT_TRUE(blocklist_prefs::IsExtensionBlocklisted(good0, prefs()));
   EXPECT_EQ(
       BitMapBlocklistState::BLOCKLISTED_MALWARE,
-      blocklist_prefs::GetSafeBrowsingExtensionBlocklistState(good0, prefs));
+      blocklist_prefs::GetSafeBrowsingExtensionBlocklistState(good0, prefs()));
 
   // Remove the extension from the blocklist.
   test_blocklist.SetBlocklistState(good0, NOT_BLOCKLISTED, true);
@@ -3854,10 +3843,10 @@ TEST_F(ExtensionServiceTest, RemoveExtensionFromBlocklist) {
 
   // The extension should be enabled, "blocklist_state" should be cleared.
   EXPECT_TRUE(registry()->enabled_extensions().Contains(good0));
-  EXPECT_FALSE(blocklist_prefs::IsExtensionBlocklisted(good0, prefs));
+  EXPECT_FALSE(blocklist_prefs::IsExtensionBlocklisted(good0, prefs()));
   EXPECT_EQ(
       BitMapBlocklistState::NOT_BLOCKLISTED,
-      blocklist_prefs::GetSafeBrowsingExtensionBlocklistState(good0, prefs));
+      blocklist_prefs::GetSafeBrowsingExtensionBlocklistState(good0, prefs()));
 }
 #endif  // defined(ENABLE_BLOCKLIST_TESTS)
 
@@ -3931,17 +3920,15 @@ TEST_F(ExtensionServiceTest, BlocklistedInPrefsFromStartup) {
   InitializeGoodInstalledExtensionService();
   test_blocklist.Attach(service()->blocklist_);
   blocklist_prefs::SetSafeBrowsingExtensionBlocklistState(
-      good0, BitMapBlocklistState::BLOCKLISTED_MALWARE,
-      ExtensionPrefs::Get(profile()));
+      good0, BitMapBlocklistState::BLOCKLISTED_MALWARE, prefs());
   blocklist_prefs::SetSafeBrowsingExtensionBlocklistState(
-      good1, BitMapBlocklistState::BLOCKLISTED_MALWARE,
-      ExtensionPrefs::Get(profile()));
+      good1, BitMapBlocklistState::BLOCKLISTED_MALWARE, prefs());
 
   // Extension service hasn't loaded yet, but IsExtensionEnabled reads out of
   // prefs. Ensure it takes into account the blocklist state (crbug.com/373842).
-  EXPECT_FALSE(service()->IsExtensionEnabled(good0));
-  EXPECT_FALSE(service()->IsExtensionEnabled(good1));
-  EXPECT_TRUE(service()->IsExtensionEnabled(good2));
+  EXPECT_FALSE(registrar()->IsExtensionEnabled(good0));
+  EXPECT_FALSE(registrar()->IsExtensionEnabled(good1));
+  EXPECT_TRUE(registrar()->IsExtensionEnabled(good2));
 
   service()->Init();
 
@@ -4079,7 +4066,7 @@ TEST_F(ExtensionServiceTest, BlockAndUnblockBlocklistedExtension) {
   AssertExtensionBlocksAndUnblocks(false, good0);
   AssertExtensionBlocksAndUnblocks(false, good1);
 
-  service()->BlockAllExtensions();
+  registrar()->BlockAllExtensions();
 
   // Remove an extension from the blocklist while the service is blocked.
   test_blocklist.SetBlocklistState(good0, NOT_BLOCKLISTED, true);
@@ -4108,7 +4095,7 @@ TEST_F(ExtensionServiceTest, BlockAndUnblockEnabledComponentExtension) {
   std::string manifest;
   ASSERT_TRUE(
       base::ReadFileToString(path.Append(kManifestFilename), &manifest));
-  service()->component_loader()->Add(manifest, path);
+  ComponentLoader::Get(profile())->Add(manifest, path);
   service()->Init();
 
   // Component extension should never block.
@@ -4132,7 +4119,7 @@ TEST_F(ExtensionServiceTest, BlockAndUnblockTheme) {
 TEST_F(ExtensionServiceTest, WillNotLoadExtensionsWhenBlocked) {
   InitializeGoodInstalledExtensionService();
 
-  service()->BlockAllExtensions();
+  registrar()->BlockAllExtensions();
 
   service()->Init();
 
@@ -4145,9 +4132,9 @@ TEST_F(ExtensionServiceTest, WillNotLoadExtensionsWhenBlocked) {
 TEST_F(ExtensionServiceTest, IsEnabledExtensionBlockedAndNotInstalled) {
   InitializeEmptyExtensionService();
 
-  service()->BlockAllExtensions();
+  registrar()->BlockAllExtensions();
 
-  service()->IsExtensionEnabled(theme_crx);
+  registrar()->IsExtensionEnabled(theme_crx);
 }
 
 // Will not install extension blocklisted by policy.
@@ -4215,7 +4202,7 @@ TEST_F(ExtensionServiceTest, ComponentExtensionAllowlisted) {
   std::string manifest;
   ASSERT_TRUE(
       base::ReadFileToString(path.Append(kManifestFilename), &manifest));
-  service()->component_loader()->Add(manifest, path);
+  ComponentLoader::Get(profile())->Add(manifest, path);
   service()->Init();
 
   // Extension should be installed despite blocklist.
@@ -4223,7 +4210,7 @@ TEST_F(ExtensionServiceTest, ComponentExtensionAllowlisted) {
   EXPECT_TRUE(registry()->enabled_extensions().GetByID(good0));
 
   // Poke external providers and make sure the extension is still present.
-  service()->CheckForExternalUpdates();
+  external_provider_manager()->CheckForExternalUpdates();
   ASSERT_EQ(1u, registry()->enabled_extensions().size());
   EXPECT_TRUE(registry()->enabled_extensions().GetByID(good0));
 
@@ -4251,7 +4238,7 @@ TEST_F(ExtensionServiceTest, ComponentExtensionAllowlistedPermission) {
   std::string manifest;
   ASSERT_TRUE(
       base::ReadFileToString(path.Append(kManifestFilename), &manifest));
-  service()->component_loader()->Add(manifest, path);
+  ComponentLoader::Get(profile())->Add(manifest, path);
   service()->Init();
 
   // Extension should have the "tabs" permission.
@@ -4335,7 +4322,7 @@ TEST_F(ExtensionServiceTest, NonCWSForceInstalledDisabledOnNonDomainJoin) {
   scoped_refptr<const Extension> extension =
       CreateExtension("policy_installed", data_dir().AppendASCII("good.crx"),
                       ManifestLocation::kExternalPolicyDownload);
-  service()->AddExtension(extension.get());
+  registrar()->AddExtension(extension);
 
   {
     ManagementPrefUpdater pref(profile_->GetTestingPrefService());
@@ -4347,8 +4334,9 @@ TEST_F(ExtensionServiceTest, NonCWSForceInstalledDisabledOnNonDomainJoin) {
   // The extension should be disabled because it is force-installed from a
   // non-CWS source in a non-domain-joined (low-trust) environment.
   EXPECT_TRUE(registry()->disabled_extensions().GetByID(extension->id()));
-  EXPECT_EQ(disable_reason::DISABLE_NOT_VERIFIED,
-            ExtensionPrefs::Get(profile())->GetDisableReasons(extension->id()));
+  EXPECT_THAT(
+      prefs()->GetDisableReasons(extension->id()),
+      testing::UnorderedElementsAre(disable_reason::DISABLE_NOT_VERIFIED));
 }
 
 // Tests that non-CWS extensions are enabled when force-installed in a domain-
@@ -4362,7 +4350,7 @@ TEST_F(ExtensionServiceTest, NonCWSForceInstalledEnabledOnDomainJoin) {
   scoped_refptr<const Extension> extension =
       CreateExtension("policy_installed", data_dir().AppendASCII("good.crx"),
                       ManifestLocation::kExternalPolicyDownload);
-  service()->AddExtension(extension.get());
+  registrar()->AddExtension(extension);
 
   {
     ManagementPrefUpdater pref(profile_->GetTestingPrefService());
@@ -4412,12 +4400,12 @@ TEST_F(ExtensionServiceTest, ManagementPolicyProhibitsLoadFromPrefs) {
   // Ensure we can load it with no management policy in place.
   GetManagementPolicy()->UnregisterAllProviders();
   EXPECT_EQ(0u, registry()->enabled_extensions().size());
-  InstalledLoader(service()).Load(extension_info, false);
+  InstalledLoader(profile()).Load(extension_info, false);
   EXPECT_EQ(1u, registry()->enabled_extensions().size());
 
   const Extension* extension =
       (registry()->enabled_extensions().begin())->get();
-  EXPECT_TRUE(service()->UninstallExtension(
+  EXPECT_TRUE(registrar()->UninstallExtension(
       extension->id(), UNINSTALL_REASON_FOR_TESTING, nullptr));
   EXPECT_EQ(0u, registry()->enabled_extensions().size());
 
@@ -4426,7 +4414,7 @@ TEST_F(ExtensionServiceTest, ManagementPolicyProhibitsLoadFromPrefs) {
       TestManagementPolicyProvider::PROHIBIT_LOAD);
   GetManagementPolicy()->RegisterProvider(&provider_);
 
-  InstalledLoader(service()).Load(extension_info, false);
+  InstalledLoader(profile()).Load(extension_info, false);
   EXPECT_EQ(0u, registry()->enabled_extensions().size());
 }
 
@@ -4449,20 +4437,18 @@ TEST_F(ExtensionServiceTest, ManagementPolicyProhibitsDisable) {
   EXPECT_EQ(1u, registry()->enabled_extensions().size());
   EXPECT_TRUE(registry()->enabled_extensions().GetByID(good_crx));
   EXPECT_EQ(0u, registry()->disabled_extensions().size());
-  EXPECT_EQ(disable_reason::DISABLE_NONE,
-            ExtensionPrefs::Get(profile())->GetDisableReasons(good_crx));
+  EXPECT_TRUE(prefs()->GetDisableReasons(good_crx).empty());
 
   // Internal disable reasons are allowed.
-  service()->DisableExtension(
-      good_crx,
-      disable_reason::DISABLE_CORRUPTED | disable_reason::DISABLE_USER_ACTION);
+  service()->DisableExtension(good_crx, {disable_reason::DISABLE_CORRUPTED,
+                                         disable_reason::DISABLE_USER_ACTION});
 
   EXPECT_EQ(0u, registry()->enabled_extensions().size());
   EXPECT_EQ(1u, registry()->disabled_extensions().size());
   EXPECT_TRUE(registry()->disabled_extensions().GetByID(good_crx));
   EXPECT_FALSE(registry()->enabled_extensions().GetByID(good_crx));
-  EXPECT_EQ(disable_reason::DISABLE_CORRUPTED,
-            ExtensionPrefs::Get(profile())->GetDisableReasons(good_crx));
+  EXPECT_THAT(prefs()->GetDisableReasons(good_crx),
+              testing::UnorderedElementsAre(disable_reason::DISABLE_CORRUPTED));
 }
 
 // Tests uninstalling an extension when prohibited by the ManagementPolicy.
@@ -4479,7 +4465,7 @@ TEST_F(ExtensionServiceTest, ManagementPolicyProhibitsUninstall) {
   GetManagementPolicy()->RegisterProvider(&provider);
 
   // Attempt to uninstall it.
-  EXPECT_FALSE(service()->UninstallExtension(
+  EXPECT_FALSE(registrar()->UninstallExtension(
       good_crx, UNINSTALL_REASON_FOR_TESTING, nullptr));
 
   EXPECT_EQ(1u, registry()->enabled_extensions().size());
@@ -4501,16 +4487,16 @@ TEST_F(ExtensionServiceTest, ManagementPolicyUnloadsAllProhibited) {
       TestManagementPolicyProvider::PROHIBIT_LOAD);
   GetManagementPolicy()->RegisterProvider(&provider);
 
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-
   // Run the policy check.
   service()->CheckManagementPolicy();
   EXPECT_EQ(0u, registry()->enabled_extensions().size());
   EXPECT_EQ(2u, registry()->disabled_extensions().size());
-  EXPECT_EQ(disable_reason::DISABLE_BLOCKED_BY_POLICY,
-            prefs->GetDisableReasons(good_crx));
-  EXPECT_EQ(disable_reason::DISABLE_BLOCKED_BY_POLICY,
-            prefs->GetDisableReasons(page_action));
+  EXPECT_THAT(
+      prefs()->GetDisableReasons(good_crx),
+      testing::UnorderedElementsAre(disable_reason::DISABLE_BLOCKED_BY_POLICY));
+  EXPECT_THAT(
+      prefs()->GetDisableReasons(page_action),
+      testing::UnorderedElementsAre(disable_reason::DISABLE_BLOCKED_BY_POLICY));
 
   // Removing the extensions from policy blocklist should re-enable them.
   GetManagementPolicy()->UnregisterAllProviders();
@@ -4564,8 +4550,9 @@ TEST_F(ExtensionServiceTest, ManagementPolicyProhibitsEnableOnInstalled) {
   EXPECT_EQ(1u, registry()->disabled_extensions().size());
 
   // Verifies that the disable reason is set properly.
-  EXPECT_EQ(disable_reason::DISABLE_NOT_VERIFIED,
-            service()->extension_prefs_->GetDisableReasons(kGoodId));
+  EXPECT_THAT(
+      service()->extension_prefs_->GetDisableReasons(kGoodId),
+      testing::UnorderedElementsAre(disable_reason::DISABLE_NOT_VERIFIED));
 }
 
 // Tests that extensions with conflicting required permissions by enterprise
@@ -4639,7 +4626,7 @@ TEST_F(ExtensionServiceTest, PolicyBlockedPermissionConflictsWithForceInstall) {
 
   // Remove this extension from pending extension manager as we would like to
   // give another attempt later.
-  service()->pending_extension_manager()->Remove(permissions_blocklist);
+  pending_extension_manager()->Remove(permissions_blocklist);
 
   {
     // Clears the permission block list.
@@ -4735,7 +4722,7 @@ TEST_F(ExtensionServiceTest, PolicyBlockedPermissionPolicyUpdate) {
   GrantAllOptionalPermissions(ext2_forced);
 
   std::unique_ptr<const PermissionSet> active_permissions =
-      ExtensionPrefs::Get(profile())->GetDesiredActivePermissions(ext1);
+      prefs()->GetDesiredActivePermissions(ext1);
   EXPECT_TRUE(
       active_permissions->HasAPIPermission(APIPermissionID::kDownloads));
 
@@ -4749,8 +4736,7 @@ TEST_F(ExtensionServiceTest, PolicyBlockedPermissionPolicyUpdate) {
 
   // 'ext1' should still be enabled, but with 'downloads' permission revoked.
   EXPECT_TRUE(registry->enabled_extensions().GetByID(ext1));
-  active_permissions =
-      ExtensionPrefs::Get(profile())->GetDesiredActivePermissions(ext1);
+  active_permissions = prefs()->GetDesiredActivePermissions(ext1);
   EXPECT_FALSE(
       active_permissions->HasAPIPermission(APIPermissionID::kDownloads));
 
@@ -4790,7 +4776,7 @@ TEST_F(ExtensionServiceTest, MAYBE_ExternalExtensionAutoAcknowledgement) {
   {
     ExtensionLoadedObserver good_crx_loaded(registry(), good_crx);
     ExtensionLoadedObserver page_action_loaded(registry(), page_action);
-    service()->CheckForExternalUpdates();
+    external_provider_manager()->CheckForExternalUpdates();
     good_crx_loaded.Wait();
     page_action_loaded.Wait();
   }
@@ -4798,9 +4784,8 @@ TEST_F(ExtensionServiceTest, MAYBE_ExternalExtensionAutoAcknowledgement) {
   ASSERT_EQ(2u, registry()->enabled_extensions().size());
   EXPECT_TRUE(registry()->enabled_extensions().GetByID(good_crx));
   EXPECT_TRUE(registry()->enabled_extensions().GetByID(page_action));
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-  ASSERT_TRUE(!prefs->IsExternalExtensionAcknowledged(good_crx));
-  ASSERT_TRUE(prefs->IsExternalExtensionAcknowledged(page_action));
+  ASSERT_TRUE(!prefs()->IsExternalExtensionAcknowledged(good_crx));
+  ASSERT_TRUE(prefs()->IsExternalExtensionAcknowledged(page_action));
 }
 
 // Tests that an extension added through an external source is initially
@@ -4819,10 +4804,10 @@ TEST_F(ExtensionServiceTest, ExternalExtensionDisabledOnInstallation) {
   WaitForInstallationAttemptToComplete(good_crx);
 
   EXPECT_TRUE(registry()->disabled_extensions().Contains(good_crx));
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-  EXPECT_FALSE(prefs->IsExternalExtensionAcknowledged(good_crx));
-  EXPECT_EQ(disable_reason::DISABLE_EXTERNAL_EXTENSION,
-            prefs->GetDisableReasons(good_crx));
+  EXPECT_FALSE(prefs()->IsExternalExtensionAcknowledged(good_crx));
+  EXPECT_THAT(prefs()->GetDisableReasons(good_crx),
+              testing::UnorderedElementsAre(
+                  disable_reason::DISABLE_EXTERNAL_EXTENSION));
 
   // Updating the extension shouldn't cause it to be enabled.
   provider->UpdateOrAddExtension(good_crx, "1.0.0.1",
@@ -4830,9 +4815,10 @@ TEST_F(ExtensionServiceTest, ExternalExtensionDisabledOnInstallation) {
   WaitForInstallationAttemptToComplete(good_crx);
 
   EXPECT_TRUE(registry()->disabled_extensions().Contains(good_crx));
-  EXPECT_FALSE(prefs->IsExternalExtensionAcknowledged(good_crx));
-  EXPECT_EQ(disable_reason::DISABLE_EXTERNAL_EXTENSION,
-            prefs->GetDisableReasons(good_crx));
+  EXPECT_FALSE(prefs()->IsExternalExtensionAcknowledged(good_crx));
+  EXPECT_THAT(prefs()->GetDisableReasons(good_crx),
+              testing::UnorderedElementsAre(
+                  disable_reason::DISABLE_EXTERNAL_EXTENSION));
   const Extension* extension =
       registry()->disabled_extensions().GetByID(good_crx);
   ASSERT_TRUE(extension);
@@ -4858,9 +4844,8 @@ TEST_F(ExtensionServiceTest, ExternalExtensionIsNotDisabledOnUpdate) {
   WaitForExternalExtensionInstalled(good_crx);
 
   EXPECT_TRUE(registry()->enabled_extensions().Contains(good_crx));
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-  EXPECT_FALSE(prefs->IsExternalExtensionAcknowledged(good_crx));
-  EXPECT_EQ(disable_reason::DISABLE_NONE, prefs->GetDisableReasons(good_crx));
+  EXPECT_FALSE(prefs()->IsExternalExtensionAcknowledged(good_crx));
+  EXPECT_TRUE(prefs()->GetDisableReasons(good_crx).empty());
 
   provider->UpdateOrAddExtension(good_crx, "1.0.0.1",
                                  data_dir().AppendASCII("good2.crx"));
@@ -4882,8 +4867,8 @@ TEST_F(ExtensionServiceTest, ExternalExtensionIsNotDisabledOnUpdate) {
     ASSERT_TRUE(extension);
     EXPECT_EQ("1.0.0.1", extension->version().GetString());
   }
-  EXPECT_FALSE(prefs->IsExternalExtensionAcknowledged(good_crx));
-  EXPECT_EQ(disable_reason::DISABLE_NONE, prefs->GetDisableReasons(good_crx));
+  EXPECT_FALSE(prefs()->IsExternalExtensionAcknowledged(good_crx));
+  EXPECT_TRUE(prefs()->GetDisableReasons(good_crx).empty());
 }
 
 // Test that if an external extension warning is ignored three times, the
@@ -4902,17 +4887,14 @@ TEST_F(ExtensionServiceTest, ExternalExtensionRemainsDisabledIfIgnored) {
   WaitForInstallationAttemptToComplete(good_crx);
 
   EXPECT_TRUE(registry()->disabled_extensions().Contains(good_crx));
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-  EXPECT_FALSE(prefs->IsExternalExtensionAcknowledged(good_crx));
-  EXPECT_EQ(disable_reason::DISABLE_EXTERNAL_EXTENSION,
-            prefs->GetDisableReasons(good_crx));
-
-  ExternalInstallManager* external_install_manager =
-      service()->external_install_manager();
+  EXPECT_FALSE(prefs()->IsExternalExtensionAcknowledged(good_crx));
+  EXPECT_THAT(prefs()->GetDisableReasons(good_crx),
+              testing::UnorderedElementsAre(
+                  disable_reason::DISABLE_EXTERNAL_EXTENSION));
 
   for (int i = 0; i < 3; ++i) {
     std::vector<ExternalInstallError*> errors =
-        external_install_manager->GetErrorsForTesting();
+        external_install_manager()->GetErrorsForTesting();
     ASSERT_EQ(1u, errors.size());
     errors[0]->OnInstallPromptDone(ExtensionInstallPrompt::DoneCallbackPayload(
         ExtensionInstallPrompt::Result::ABORTED));
@@ -4920,25 +4902,27 @@ TEST_F(ExtensionServiceTest, ExternalExtensionRemainsDisabledIfIgnored) {
     // Note: Calling OnInstallPromptDone() can result in the removal of the
     // error by the manager (which owns the object), so the contents |errors|
     // are invalidated now!
-    EXPECT_TRUE(external_install_manager->GetErrorsForTesting().empty());
-    external_install_manager->ClearShownIdsForTesting();
-    external_install_manager->UpdateExternalExtensionAlert();
+    EXPECT_TRUE(external_install_manager()->GetErrorsForTesting().empty());
+    external_install_manager()->ClearShownIdsForTesting();
+    external_install_manager()->UpdateExternalExtensionAlert();
   }
 
   // We should have stopped prompting, since the user was shown the warning
   // three times.
-  EXPECT_TRUE(external_install_manager->GetErrorsForTesting().empty());
-  EXPECT_TRUE(prefs->IsExternalExtensionAcknowledged(good_crx));
+  EXPECT_TRUE(external_install_manager()->GetErrorsForTesting().empty());
+  EXPECT_TRUE(prefs()->IsExternalExtensionAcknowledged(good_crx));
   EXPECT_TRUE(registry()->disabled_extensions().Contains(good_crx));
-  EXPECT_EQ(disable_reason::DISABLE_EXTERNAL_EXTENSION,
-            prefs->GetDisableReasons(good_crx));
+  EXPECT_THAT(prefs()->GetDisableReasons(good_crx),
+              testing::UnorderedElementsAre(
+                  disable_reason::DISABLE_EXTERNAL_EXTENSION));
 
   // The extension should remain disabled.
   service()->ReloadExtensionsForTest();
-  EXPECT_TRUE(prefs->IsExternalExtensionAcknowledged(good_crx));
+  EXPECT_TRUE(prefs()->IsExternalExtensionAcknowledged(good_crx));
   EXPECT_TRUE(registry()->disabled_extensions().Contains(good_crx));
-  EXPECT_EQ(disable_reason::DISABLE_EXTERNAL_EXTENSION,
-            prefs->GetDisableReasons(good_crx));
+  EXPECT_THAT(prefs()->GetDisableReasons(good_crx),
+              testing::UnorderedElementsAre(
+                  disable_reason::DISABLE_EXTERNAL_EXTENSION));
 
   // Then re-enabling the extension (or otherwise causing the alert to be
   // updated again) should work. Regression test for https://crbug.com/736292.
@@ -4965,10 +4949,10 @@ TEST_F(ExtensionServiceTest, ExternalExtensionBecomesEnabledIfForceInstalled) {
   WaitForInstallationAttemptToComplete(good_crx);
 
   EXPECT_TRUE(registry()->disabled_extensions().Contains(good_crx));
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-  EXPECT_FALSE(prefs->IsExternalExtensionAcknowledged(good_crx));
-  EXPECT_EQ(disable_reason::DISABLE_EXTERNAL_EXTENSION,
-            prefs->GetDisableReasons(good_crx));
+  EXPECT_FALSE(prefs()->IsExternalExtensionAcknowledged(good_crx));
+  EXPECT_THAT(prefs()->GetDisableReasons(good_crx),
+              testing::UnorderedElementsAre(
+                  disable_reason::DISABLE_EXTERNAL_EXTENSION));
 
   // Make the extension force-installed now. It should flip from disabled to
   // enabled.
@@ -4983,8 +4967,8 @@ TEST_F(ExtensionServiceTest, ExternalExtensionBecomesEnabledIfForceInstalled) {
   }
 
   EXPECT_TRUE(registry()->enabled_extensions().Contains(good_crx));
-  EXPECT_TRUE(prefs->IsExternalExtensionAcknowledged(good_crx));
-  EXPECT_EQ(disable_reason::DISABLE_NONE, prefs->GetDisableReasons(good_crx));
+  EXPECT_TRUE(prefs()->IsExternalExtensionAcknowledged(good_crx));
+  EXPECT_TRUE(prefs()->GetDisableReasons(good_crx).empty());
 }
 
 #if !BUILDFLAG(IS_CHROMEOS)
@@ -5006,11 +4990,13 @@ TEST_F(ExtensionServiceTest, PreinstalledAppsInstall) {
         "  }"
         "}";
     preinstalled_apps::Provider* provider = new preinstalled_apps::Provider(
-        profile(), service(), new ExternalTestingLoader(json_data, data_dir()),
+        profile(), external_provider_manager(),
+        new ExternalTestingLoader(json_data, data_dir()),
         ManifestLocation::kInternal, ManifestLocation::kInvalidLocation,
         Extension::FROM_WEBSTORE | Extension::WAS_INSTALLED_BY_DEFAULT);
 
-    service()->AddProviderForTesting(base::WrapUnique(provider));
+    external_provider_manager()->AddProviderForTesting(
+        base::WrapUnique(provider));
   }
 
   ASSERT_EQ(0u, registry()->enabled_extensions().size());
@@ -5059,17 +5045,16 @@ TEST_F(ExtensionServiceTest, DisableRemotelyForMalware) {
   auto attributes = base::Value::Dict().Set("_malware", true);
   EXPECT_EQ(1u, registry()->enabled_extensions().size());
 
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
   service()->PerformActionBasedOnOmahaAttributes(good_crx, attributes);
   EXPECT_TRUE(blocklist_prefs::HasOmahaBlocklistState(
-      good_crx, BitMapBlocklistState::BLOCKLISTED_MALWARE, prefs));
-  EXPECT_TRUE(blocklist_prefs::IsExtensionBlocklisted(good_crx, prefs));
+      good_crx, BitMapBlocklistState::BLOCKLISTED_MALWARE, prefs()));
+  EXPECT_TRUE(blocklist_prefs::IsExtensionBlocklisted(good_crx, prefs()));
 
   attributes.Set("_malware", false);
   service()->PerformActionBasedOnOmahaAttributes(good_crx, attributes);
   EXPECT_EQ(1u, registry()->enabled_extensions().size());
-  EXPECT_EQ(0, prefs->GetDisableReasons(good_crx));
-  EXPECT_FALSE(blocklist_prefs::IsExtensionBlocklisted(good_crx, prefs));
+  EXPECT_TRUE(prefs()->GetDisableReasons(good_crx).empty());
+  EXPECT_FALSE(blocklist_prefs::IsExtensionBlocklisted(good_crx, prefs()));
 }
 
 // Tests not re-enabling previously remotely disabled extension if it's not the
@@ -5081,23 +5066,21 @@ TEST_F(ExtensionServiceTest, NoEnableRemotelyDisabledExtension) {
   EXPECT_TRUE(registry()->enabled_extensions().GetByID(good_crx));
 
   auto attributes = base::Value::Dict().Set("_malware", true);
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
   service()->DisableExtension(good_crx, disable_reason::DISABLE_USER_ACTION);
   EXPECT_TRUE(registry()->disabled_extensions().GetByID(good_crx));
   service()->PerformActionBasedOnOmahaAttributes(good_crx, attributes);
-  EXPECT_TRUE(blocklist_prefs::IsExtensionBlocklisted(good_crx, prefs));
+  EXPECT_TRUE(blocklist_prefs::IsExtensionBlocklisted(good_crx, prefs()));
 
   attributes.Set("_malware", false);
   service()->PerformActionBasedOnOmahaAttributes(good_crx, attributes);
   EXPECT_TRUE(registry()->disabled_extensions().GetByID(good_crx));
   EXPECT_FALSE(blocklist_prefs::HasOmahaBlocklistState(
-      good_crx, BitMapBlocklistState::BLOCKLISTED_MALWARE, prefs));
-  EXPECT_FALSE(blocklist_prefs::IsExtensionBlocklisted(good_crx, prefs));
+      good_crx, BitMapBlocklistState::BLOCKLISTED_MALWARE, prefs()));
+  EXPECT_FALSE(blocklist_prefs::IsExtensionBlocklisted(good_crx, prefs()));
 }
 
 TEST_F(ExtensionServiceTest, CanAddDisableReasonToBlocklistedExtension) {
   InitializeGoodInstalledExtensionService();
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
   TestBlocklist blocklist;
 
   blocklist.Attach(service()->blocklist_);
@@ -5106,14 +5089,14 @@ TEST_F(ExtensionServiceTest, CanAddDisableReasonToBlocklistedExtension) {
   blocklist.SetBlocklistState(good0, BLOCKLISTED_MALWARE, true);
   blocklist.SetBlocklistState(good1, BLOCKLISTED_MALWARE, true);
   task_environment()->RunUntilIdle();
-  EXPECT_TRUE(blocklist_prefs::IsExtensionBlocklisted(good0, prefs));
-  EXPECT_TRUE(blocklist_prefs::IsExtensionBlocklisted(good1, prefs));
+  EXPECT_TRUE(blocklist_prefs::IsExtensionBlocklisted(good0, prefs()));
+  EXPECT_TRUE(blocklist_prefs::IsExtensionBlocklisted(good1, prefs()));
 
   // Test that a blocklisted extension can be disabled.
-  service()->DisableExtension(good1, disable_reason::DISABLE_BLOCKED_BY_POLICY);
-  EXPECT_TRUE(prefs->HasDisableReason(
-      good1, disable_reason::DISABLE_BLOCKED_BY_POLICY));
-  EXPECT_TRUE(blocklist_prefs::IsExtensionBlocklisted(good1, prefs));
+  service()->DisableExtension(good1, disable_reason::DISABLE_USER_ACTION);
+  EXPECT_TRUE(
+      prefs()->HasDisableReason(good1, disable_reason::DISABLE_USER_ACTION));
+  EXPECT_TRUE(blocklist_prefs::IsExtensionBlocklisted(good1, prefs()));
   // Even though the extension was disabled with a new disable reason, it should
   // remain in the blocklisted set (which can't be re-enabled by the user).
   EXPECT_TRUE(registry()->blocklisted_extensions().Contains(good1));
@@ -5123,21 +5106,21 @@ TEST_F(ExtensionServiceTest, CanAddDisableReasonToBlocklistedExtension) {
   // Extensions should remain in the appropriate sets after being reloaded (as
   // in a profile restart).
   service()->ReloadExtensionsForTest();
-  EXPECT_TRUE(prefs->HasDisableReason(
-      good1, disable_reason::DISABLE_BLOCKED_BY_POLICY));
-  EXPECT_TRUE(blocklist_prefs::IsExtensionBlocklisted(good1, prefs));
+  EXPECT_TRUE(
+      prefs()->HasDisableReason(good1, disable_reason::DISABLE_USER_ACTION));
+  EXPECT_TRUE(blocklist_prefs::IsExtensionBlocklisted(good1, prefs()));
   EXPECT_TRUE(registry()->blocklisted_extensions().Contains(good1));
   EXPECT_FALSE(registry()->disabled_extensions().Contains(good1));
 
   // Test that the extension is disabled when unblocklisted.
   blocklist.SetBlocklistState(good1, NOT_BLOCKLISTED, true);
   task_environment()->RunUntilIdle();
-  EXPECT_FALSE(blocklist_prefs::IsExtensionBlocklisted(good1, prefs));
-  EXPECT_TRUE(prefs->IsExtensionDisabled(good1));
+  EXPECT_FALSE(blocklist_prefs::IsExtensionBlocklisted(good1, prefs()));
+  EXPECT_TRUE(prefs()->IsExtensionDisabled(good1));
   EXPECT_FALSE(registry()->blocklisted_extensions().Contains(good1));
   EXPECT_TRUE(registry()->disabled_extensions().Contains(good1));
-  EXPECT_TRUE(prefs->HasDisableReason(
-      good1, disable_reason::DISABLE_BLOCKED_BY_POLICY));
+  EXPECT_TRUE(
+      prefs()->HasDisableReason(good1, disable_reason::DISABLE_USER_ACTION));
 }
 
 // Tests the Extension Telemetry service verdict to remotely disable an
@@ -5154,17 +5137,16 @@ TEST_F(ExtensionServiceTest,
   state_map[good_crx] = BlocklistState::BLOCKLISTED_MALWARE;
   service()->PerformActionBasedOnExtensionTelemetryServiceVerdicts(state_map);
 
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
   EXPECT_EQ(blocklist_prefs::GetExtensionTelemetryServiceBlocklistState(
-                good_crx, prefs),
+                good_crx, prefs()),
             BitMapBlocklistState::BLOCKLISTED_MALWARE);
-  EXPECT_TRUE(blocklist_prefs::IsExtensionBlocklisted(good_crx, prefs));
+  EXPECT_TRUE(blocklist_prefs::IsExtensionBlocklisted(good_crx, prefs()));
 
   state_map[good_crx] = BlocklistState::NOT_BLOCKLISTED;
   service()->PerformActionBasedOnExtensionTelemetryServiceVerdicts(state_map);
   EXPECT_EQ(1u, registry()->enabled_extensions().size());
-  EXPECT_EQ(0, prefs->GetDisableReasons(good_crx));
-  EXPECT_FALSE(blocklist_prefs::IsExtensionBlocklisted(good_crx, prefs));
+  EXPECT_TRUE(prefs()->GetDisableReasons(good_crx).empty());
+  EXPECT_FALSE(blocklist_prefs::IsExtensionBlocklisted(good_crx, prefs()));
 }
 
 TEST_F(ExtensionServiceTest,
@@ -5187,9 +5169,9 @@ TEST_F(ExtensionServiceTest,
   util::SetDeveloperModeForProfile(profile(), false);
   EXPECT_FALSE(registry()->enabled_extensions().Contains(unpacked_crx->id()));
   EXPECT_TRUE(registry()->disabled_extensions().Contains(unpacked_crx->id()));
-  EXPECT_EQ(
-      disable_reason::DISABLE_UNSUPPORTED_DEVELOPER_EXTENSION,
-      ExtensionPrefs::Get(profile())->GetDisableReasons(unpacked_crx->id()));
+  EXPECT_THAT(prefs()->GetDisableReasons(unpacked_crx->id()),
+              testing::UnorderedElementsAre(
+                  disable_reason::DISABLE_UNSUPPORTED_DEVELOPER_EXTENSION));
 
   // Turn developer mode ON. The unpacked extension should now be enabled.
   util::SetDeveloperModeForProfile(profile(), true);
@@ -5261,7 +5243,7 @@ TEST_F(ExtensionServiceTest, DisableTerminatedExtension) {
 // the ExtensionService...
 TEST_F(ExtensionServiceTest, PRE_DisableAllExtensions) {
   base::CommandLine::ForCurrentProcess()->AppendSwitch(
-      ::switches::kDisableExtensions);
+      extensions::switches::kDisableExtensions);
   InitializeGoodInstalledExtensionService();
   service()->Init();
   EXPECT_TRUE(registry()->GenerateInstalledExtensionsSet().empty());
@@ -5270,7 +5252,7 @@ TEST_F(ExtensionServiceTest, PRE_DisableAllExtensions) {
 // ... But, if we remove the switch, they are.
 TEST_F(ExtensionServiceTest, DisableAllExtensions) {
   EXPECT_FALSE(base::CommandLine::ForCurrentProcess()->HasSwitch(
-      ::switches::kDisableExtensions));
+      switches::kDisableExtensions));
   InitializeGoodInstalledExtensionService();
   service()->Init();
   EXPECT_FALSE(registry()->GenerateInstalledExtensionsSet().empty());
@@ -5331,7 +5313,7 @@ TEST_F(ExtensionServiceTest, ReloadExtension) {
                            .AppendASCII("Extensions")
                            .AppendASCII(extension_id)
                            .AppendASCII("1.0.0.0");
-  UnpackedInstaller::Create(service())->Load(ext);
+  UnpackedInstaller::Create(profile())->Load(ext);
   task_environment()->RunUntilIdle();
 
   EXPECT_EQ(1u, registry()->enabled_extensions().size());
@@ -5342,8 +5324,8 @@ TEST_F(ExtensionServiceTest, ReloadExtension) {
   // Extension should be disabled now, waiting to be reloaded.
   EXPECT_EQ(0u, registry()->enabled_extensions().size());
   EXPECT_EQ(1u, registry()->disabled_extensions().size());
-  EXPECT_EQ(disable_reason::DISABLE_RELOAD,
-            ExtensionPrefs::Get(profile())->GetDisableReasons(extension_id));
+  EXPECT_THAT(prefs()->GetDisableReasons(extension_id),
+              testing::UnorderedElementsAre(disable_reason::DISABLE_RELOAD));
 
   // Reloading again should not crash.
   service()->ReloadExtension(extension_id);
@@ -5398,7 +5380,7 @@ TEST_F(ExtensionServiceWithEmptyServiceTest,
            "manifest_version": 3
          })");
 
-  ChromeTestExtensionLoader loader(testing_profile());
+  ChromeTestExtensionLoader loader(profile());
   loader.set_pack_extension(false);
   scoped_refptr<const Extension> extension =
       loader.LoadExtension(test_dir.UnpackedPath());
@@ -5417,8 +5399,8 @@ class ExtensionServiceZipUninstallProfileFeatureTest
  public:
   void SetUp() override {
     ExtensionServiceWithEmptyServiceTest::SetUp();
-      expected_extension_install_directory_ =
-          service()->unpacked_install_directory();
+    expected_extension_install_directory_ =
+        registrar()->unpacked_install_directory();
   }
 
  protected:
@@ -5438,15 +5420,15 @@ TEST_F(ExtensionServiceZipUninstallProfileFeatureTest,
   ASSERT_TRUE(base::PathExists(original_path)) << original_path.value();
   scoped_refptr<ZipFileInstaller> zipfile_installer = ZipFileInstaller::Create(
       GetExtensionFileTaskRunner(),
-      MakeRegisterInExtensionServiceCallback(service()));
+      MakeRegisterInExtensionServiceCallback(profile()));
 
   registry()->AddObserver(&observer);
 
-    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE,
-        base::BindOnce(&ZipFileInstaller::InstallZipFileToUnpackedExtensionsDir,
-                       zipfile_installer, original_path,
-                       service()->unpacked_install_directory()));
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE,
+      base::BindOnce(&ZipFileInstaller::InstallZipFileToUnpackedExtensionsDir,
+                     zipfile_installer, original_path,
+                     registrar()->unpacked_install_directory()));
   task_environment()->RunUntilIdle();
 
   std::string extension_id = std::string(observer.last_extension_installed);
@@ -5504,7 +5486,7 @@ TEST_F(ExtensionServiceTest, UpgradingRequirementsEnabled) {
                                                     pem_path,
                                                     INSTALL_NEW);
   std::string id = extension_v1->id();
-  EXPECT_TRUE(service()->IsExtensionEnabled(id));
+  EXPECT_TRUE(registrar()->IsExtensionEnabled(id));
 
   base::FilePath v2_bad_requirements_crx = GetTemporaryFile();
 
@@ -5512,13 +5494,13 @@ TEST_F(ExtensionServiceTest, UpgradingRequirementsEnabled) {
           pem_path,
           v2_bad_requirements_crx);
   UpdateExtension(id, v2_bad_requirements_crx, INSTALLED);
-  EXPECT_FALSE(service()->IsExtensionEnabled(id));
+  EXPECT_FALSE(registrar()->IsExtensionEnabled(id));
 
   base::FilePath v3_good_crx = GetTemporaryFile();
 
   PackCRX(path.AppendASCII("v3_good"), pem_path, v3_good_crx);
   UpdateExtension(id, v3_good_crx, ENABLED);
-  EXPECT_TRUE(service()->IsExtensionEnabled(id));
+  EXPECT_TRUE(registrar()->IsExtensionEnabled(id));
 }
 
 // Extensions disabled through user action should stay disabled.
@@ -5534,7 +5516,7 @@ TEST_F(ExtensionServiceTest, UpgradingRequirementsDisabled) {
                                                     INSTALL_NEW);
   std::string id = extension_v1->id();
   service()->DisableExtension(id, disable_reason::DISABLE_USER_ACTION);
-  EXPECT_FALSE(service()->IsExtensionEnabled(id));
+  EXPECT_FALSE(registrar()->IsExtensionEnabled(id));
 
   base::FilePath v2_bad_requirements_crx = GetTemporaryFile();
 
@@ -5542,13 +5524,13 @@ TEST_F(ExtensionServiceTest, UpgradingRequirementsDisabled) {
           pem_path,
           v2_bad_requirements_crx);
   UpdateExtension(id, v2_bad_requirements_crx, INSTALLED);
-  EXPECT_FALSE(service()->IsExtensionEnabled(id));
+  EXPECT_FALSE(registrar()->IsExtensionEnabled(id));
 
   base::FilePath v3_good_crx = GetTemporaryFile();
 
   PackCRX(path.AppendASCII("v3_good"), pem_path, v3_good_crx);
   UpdateExtension(id, v3_good_crx, INSTALLED);
-  EXPECT_FALSE(service()->IsExtensionEnabled(id));
+  EXPECT_FALSE(registrar()->IsExtensionEnabled(id));
 }
 
 // The extension should not re-enabled because it was disabled from a
@@ -5564,7 +5546,7 @@ TEST_F(ExtensionServiceTest, UpgradingRequirementsPermissions) {
                                                     pem_path,
                                                     INSTALL_NEW);
   std::string id = extension_v1->id();
-  EXPECT_TRUE(service()->IsExtensionEnabled(id));
+  EXPECT_TRUE(registrar()->IsExtensionEnabled(id));
 
   base::FilePath v2_bad_requirements_and_permissions_crx = GetTemporaryFile();
 
@@ -5572,7 +5554,7 @@ TEST_F(ExtensionServiceTest, UpgradingRequirementsPermissions) {
           pem_path,
           v2_bad_requirements_and_permissions_crx);
   UpdateExtension(id, v2_bad_requirements_and_permissions_crx, INSTALLED);
-  EXPECT_FALSE(service()->IsExtensionEnabled(id));
+  EXPECT_FALSE(registrar()->IsExtensionEnabled(id));
 
   base::FilePath v3_bad_permissions_crx = GetTemporaryFile();
 
@@ -5580,7 +5562,7 @@ TEST_F(ExtensionServiceTest, UpgradingRequirementsPermissions) {
           pem_path,
           v3_bad_permissions_crx);
   UpdateExtension(id, v3_bad_permissions_crx, INSTALLED);
-  EXPECT_FALSE(service()->IsExtensionEnabled(id));
+  EXPECT_FALSE(registrar()->IsExtensionEnabled(id));
 }
 
 // Unpacked extensions are not allowed to be installed if they have unsupported
@@ -5591,7 +5573,7 @@ TEST_F(ExtensionServiceTest, UnpackedRequirements) {
 
   base::FilePath path =
       data_dir().AppendASCII("requirements").AppendASCII("v2_bad_requirements");
-  UnpackedInstaller::Create(service())->Load(path);
+  UnpackedInstaller::Create(profile())->Load(path);
   task_environment()->RunUntilIdle();
   EXPECT_EQ(1u, GetErrors().size());
   EXPECT_EQ(0u, registry()->enabled_extensions().size());
@@ -5668,7 +5650,8 @@ TEST_F(ExtensionServiceTest, ClearExtensionData) {
   auto& idb_control =
       profile()->GetDefaultStoragePartition()->GetIndexedDBControl();
   mojo::Remote<storage::mojom::IndexedDBControlTest> idb_control_test;
-  idb_control.BindTestInterface(idb_control_test.BindNewPipeAndPassReceiver());
+  idb_control.BindTestInterfaceForTesting(
+      idb_control_test.BindNewPipeAndPassReceiver());
 
   base::FilePath idb_path;
   {
@@ -5688,7 +5671,7 @@ TEST_F(ExtensionServiceTest, ClearExtensionData) {
   }
 
   // Uninstall the extension.
-  ASSERT_TRUE(service()->UninstallExtension(
+  ASSERT_TRUE(registrar()->UninstallExtension(
       good_crx, UNINSTALL_REASON_FOR_TESTING, nullptr));
   // The data deletion happens on the IO thread; since we use a
   // BrowserTaskEnvironment (without REAL_IO_THREAD), the IO and UI threads are
@@ -5809,7 +5792,8 @@ TEST_F(ExtensionServiceTest, ClearAppData) {
   auto& idb_control =
       profile()->GetDefaultStoragePartition()->GetIndexedDBControl();
   mojo::Remote<storage::mojom::IndexedDBControlTest> idb_control_test;
-  idb_control.BindTestInterface(idb_control_test.BindNewPipeAndPassReceiver());
+  idb_control.BindTestInterfaceForTesting(
+      idb_control_test.BindNewPipeAndPassReceiver());
 
   base::FilePath idb_path;
   {
@@ -5936,7 +5920,8 @@ TEST_F(ExtensionServiceTest, LoadExtension) {
   const ExtensionId good_id =
       get_extension_by_name(registry()->enabled_extensions(), kGoodExtension)
           ->id();
-  service()->UninstallExtension(good_id, UNINSTALL_REASON_FOR_TESTING, nullptr);
+  registrar()->UninstallExtension(good_id, UNINSTALL_REASON_FOR_TESTING,
+                                  nullptr);
   task_environment()->RunUntilIdle();
   EXPECT_TRUE(registry()->GenerateInstalledExtensionsSet().empty());
 }
@@ -5961,6 +5946,7 @@ TEST_F(ExtensionServiceTest, WillNotLoadFromCommandLineForESBUsers) {
 
 // Tests --load-extension works for non-ESB users.
 TEST_F(ExtensionServiceTest, LoadsFromCommandLineForNonESBUsers) {
+  base::HistogramTester histograms;
   InitializeEmptyExtensionServiceWithTestingPrefs();
   // Disable ESB.
   profile()->GetPrefs()->SetBoolean(prefs::kSafeBrowsingEnabled, false);
@@ -5975,6 +5961,9 @@ TEST_F(ExtensionServiceTest, LoadsFromCommandLineForNonESBUsers) {
   EXPECT_EQ(0u, GetErrors().size());
   ASSERT_EQ(1u, loaded_extensions().size());
   ValidatePrefKeyCount(1);
+
+  histograms.ExpectUniqueSample("Extensions.LoadingFromCommandLineBlocked",
+                                false, 1);
 }
 
 // Tests that --load-extension is ignored for users with policy
@@ -6014,13 +6003,40 @@ TEST_F(ExtensionServiceTest, LoadsFromCommandLineForUsersWithoutPolicy) {
   ValidatePrefKeyCount(1);
 }
 
+TEST_F(ExtensionServiceTest, DisableLoadExtensionCommandLineSwitch) {
+  base::HistogramTester histograms;
+  base::test::ScopedFeatureList feature_list(
+      /*enable_feature=*/extensions_features::
+          kDisableLoadExtensionCommandLineSwitch);
+  InitializeEmptyExtensionServiceWithTestingPrefs();
+
+  // Try to load an extension from command line.
+  base::FilePath path =
+      base::MakeAbsoluteFilePath(data_dir().AppendASCII("good_unpacked"));
+  base::CommandLine::ForCurrentProcess()->AppendSwitchPath(
+      switches::kLoadExtension, path);
+  service()->Init();
+
+  ExtensionSystem* extension_system = ExtensionSystem::Get(profile());
+  // Wait until the extension system is ready.
+  base::RunLoop run_loop;
+  extension_system->ready().Post(FROM_HERE, run_loop.QuitClosure());
+  run_loop.Run();
+
+  ASSERT_EQ(0u, loaded_extensions().size());
+  ValidatePrefKeyCount(0);
+
+  histograms.ExpectUniqueSample("Extensions.LoadingFromCommandLineBlocked",
+                                true, 1);
+}
+
 // Tests that we generate IDs when they are not specified in the manifest for
 // --load-extension.
 TEST_F(ExtensionServiceTest, GenerateID) {
   InitializeEmptyExtensionService();
 
   base::FilePath no_id_ext = data_dir().AppendASCII("no_id");
-  UnpackedInstaller::Create(service())->Load(no_id_ext);
+  UnpackedInstaller::Create(profile())->Load(no_id_ext);
   task_environment()->RunUntilIdle();
   EXPECT_EQ(0u, GetErrors().size());
   ASSERT_EQ(1u, loaded_extensions().size());
@@ -6032,7 +6048,7 @@ TEST_F(ExtensionServiceTest, GenerateID) {
   std::string previous_id = loaded_extensions()[0]->id();
 
   // If we reload the same path, we should get the same extension ID.
-  UnpackedInstaller::Create(service())->Load(no_id_ext);
+  UnpackedInstaller::Create(profile())->Load(no_id_ext);
   task_environment()->RunUntilIdle();
   ASSERT_EQ(1u, loaded_extensions().size());
   ASSERT_EQ(previous_id, loaded_extensions()[0]->id());
@@ -6043,7 +6059,7 @@ TEST_F(ExtensionServiceTest, UnpackedValidatesLocales) {
 
   base::FilePath bad_locale =
       data_dir().AppendASCII("unpacked").AppendASCII("bad_messages_file");
-  UnpackedInstaller::Create(service())->Load(bad_locale);
+  UnpackedInstaller::Create(profile())->Load(bad_locale);
   task_environment()->RunUntilIdle();
   EXPECT_EQ(1u, GetErrors().size());
   base::FilePath ms_messages_file = bad_locale.AppendASCII("_locales")
@@ -6077,12 +6093,11 @@ void ExtensionServiceTest::TestExternalProvider(MockExternalProvider* provider,
   ASSERT_EQ(1u, loaded_extensions().size());
   ASSERT_EQ(location, loaded_extensions()[0]->location());
   ASSERT_EQ("1.0.0.0", loaded_extensions()[0]->version().GetString());
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-  EXPECT_TRUE(prefs->GetInstalledExtensionInfo(good_crx));
+  EXPECT_TRUE(prefs()->GetInstalledExtensionInfo(good_crx));
   // TODO(devlin): Testing the underlying values of the prefs for extensions
   // should be done in an ExtensionPrefs test, not here. This should only be
   // using the public ExtensionPrefs interfaces.
-  ValidateIntegerPref(good_crx, "state", Extension::ENABLED);
+  EXPECT_FALSE(prefs()->IsExtensionDisabled(good_crx));
   ValidateIntegerPref(good_crx, "location", static_cast<int>(location));
 
   // Reload extensions without changing anything. The extension should be
@@ -6093,8 +6108,8 @@ void ExtensionServiceTest::TestExternalProvider(MockExternalProvider* provider,
   task_environment()->RunUntilIdle();
   ASSERT_EQ(0u, GetErrors().size());
   ASSERT_EQ(1u, loaded_extensions().size());
-  EXPECT_TRUE(prefs->GetInstalledExtensionInfo(good_crx));
-  ValidateIntegerPref(good_crx, "state", Extension::ENABLED);
+  EXPECT_TRUE(prefs()->GetInstalledExtensionInfo(good_crx));
+  EXPECT_FALSE(prefs()->IsExtensionDisabled(good_crx));
   ValidateIntegerPref(good_crx, "location", static_cast<int>(location));
 
   // Now update the extension with a new version. We should get upgraded.
@@ -6105,8 +6120,8 @@ void ExtensionServiceTest::TestExternalProvider(MockExternalProvider* provider,
   ASSERT_EQ(0u, GetErrors().size());
   ASSERT_EQ(1u, loaded_extensions().size());
   ASSERT_EQ("1.0.0.1", loaded_extensions()[0]->version().GetString());
-  EXPECT_TRUE(prefs->GetInstalledExtensionInfo(good_crx));
-  ValidateIntegerPref(good_crx, "state", Extension::ENABLED);
+  EXPECT_TRUE(prefs()->GetInstalledExtensionInfo(good_crx));
+  EXPECT_FALSE(prefs()->IsExtensionDisabled(good_crx));
   ValidateIntegerPref(good_crx, "location", static_cast<int>(location));
 
   // Uninstall the extension and reload. Nothing should happen because the
@@ -6115,33 +6130,33 @@ void ExtensionServiceTest::TestExternalProvider(MockExternalProvider* provider,
   EXPECT_EQ(id, good_crx);
   bool no_uninstall = GetManagementPolicy()->MustRemainEnabled(
       loaded_extensions()[0].get(), nullptr);
-  service()->UninstallExtension(id, UNINSTALL_REASON_FOR_TESTING, nullptr);
+  registrar()->UninstallExtension(id, UNINSTALL_REASON_FOR_TESTING, nullptr);
   task_environment()->RunUntilIdle();
 
   base::FilePath install_path = extensions_install_dir().AppendASCII(id);
   if (no_uninstall) {
     // Policy controlled extensions should not have been touched by uninstall.
     ASSERT_TRUE(base::PathExists(install_path));
-    EXPECT_TRUE(prefs->GetInstalledExtensionInfo(good_crx));
-    EXPECT_FALSE(prefs->IsExternalExtensionUninstalled(good_crx));
+    EXPECT_TRUE(prefs()->GetInstalledExtensionInfo(good_crx));
+    EXPECT_FALSE(prefs()->IsExternalExtensionUninstalled(good_crx));
   } else {
     // The extension should also be gone from the install directory.
     ASSERT_FALSE(base::PathExists(install_path));
-    service()->CheckForExternalUpdates();
+    external_provider_manager()->CheckForExternalUpdates();
     task_environment()->RunUntilIdle();
     ASSERT_EQ(0u, loaded_extensions().size());
-    EXPECT_TRUE(prefs->IsExternalExtensionUninstalled(good_crx));
-    EXPECT_FALSE(prefs->GetInstalledExtensionInfo(good_crx));
+    EXPECT_TRUE(prefs()->IsExternalExtensionUninstalled(good_crx));
+    EXPECT_FALSE(prefs()->GetInstalledExtensionInfo(good_crx));
 
     // Now clear the preference and reinstall.
-    prefs->ClearExternalExtensionUninstalled(good_crx);
+    prefs()->ClearExternalExtensionUninstalled(good_crx);
 
     WaitForExternalExtensionInstalled(good_crx);
     ASSERT_EQ(1u, loaded_extensions().size());
   }
-  EXPECT_TRUE(prefs->GetInstalledExtensionInfo(good_crx));
-  EXPECT_FALSE(prefs->IsExternalExtensionUninstalled(good_crx));
-  ValidateIntegerPref(good_crx, "state", Extension::ENABLED);
+  EXPECT_TRUE(prefs()->GetInstalledExtensionInfo(good_crx));
+  EXPECT_FALSE(prefs()->IsExternalExtensionUninstalled(good_crx));
+  EXPECT_FALSE(prefs()->IsExtensionDisabled(good_crx));
   ValidateIntegerPref(good_crx, "location", static_cast<int>(location));
 
   if (GetManagementPolicy()->MustRemainEnabled(loaded_extensions()[0].get(),
@@ -6151,11 +6166,11 @@ void ExtensionServiceTest::TestExternalProvider(MockExternalProvider* provider,
     // Now test an externally triggered uninstall (deleting the registry key or
     // the pref entry).
     provider->RemoveExtension(good_crx);
-    service()->OnExternalProviderReady(provider);
+    external_provider_manager()->OnExternalProviderReady(provider);
     task_environment()->RunUntilIdle();
     ASSERT_EQ(0u, loaded_extensions().size());
-    EXPECT_FALSE(prefs->IsExternalExtensionUninstalled(good_crx));
-    EXPECT_FALSE(prefs->GetInstalledExtensionInfo(good_crx));
+    EXPECT_FALSE(prefs()->IsExternalExtensionUninstalled(good_crx));
+    EXPECT_FALSE(prefs()->GetInstalledExtensionInfo(good_crx));
 
     // The extension should also be gone from the install directory.
     ASSERT_FALSE(base::PathExists(install_path));
@@ -6169,7 +6184,7 @@ void ExtensionServiceTest::TestExternalProvider(MockExternalProvider* provider,
     ASSERT_EQ(0u, GetErrors().size());
 
     // User uninstalls.
-    service()->UninstallExtension(id, UNINSTALL_REASON_FOR_TESTING, nullptr);
+    registrar()->UninstallExtension(id, UNINSTALL_REASON_FOR_TESTING, nullptr);
     task_environment()->RunUntilIdle();
     ASSERT_EQ(0u, loaded_extensions().size());
 
@@ -6182,8 +6197,8 @@ void ExtensionServiceTest::TestExternalProvider(MockExternalProvider* provider,
     task_environment()->RunUntilIdle();
     ASSERT_EQ(0u, loaded_extensions().size());
 
-    EXPECT_FALSE(prefs->GetInstalledExtensionInfo(good_crx));
-    EXPECT_TRUE(prefs->IsExternalExtensionUninstalled(good_crx));
+    EXPECT_FALSE(prefs()->GetInstalledExtensionInfo(good_crx));
+    EXPECT_TRUE(prefs()->IsExternalExtensionUninstalled(good_crx));
 
     EXPECT_EQ(5, provider->visit_count());
   }
@@ -6252,9 +6267,41 @@ TEST_F(ExtensionServiceTest, ExternalUninstall) {
   base::FilePath test_data_dir = data_dir().AppendASCII("good");
   ExtensionServiceInitParams params;
   ASSERT_TRUE(params.SetPrefsContentFromFile(
-      test_data_dir.AppendASCII("PreferencesExternal")));
+      test_data_dir.AppendASCII("PreferencesExternalPref")));
   params.extensions_dir = test_data_dir.AppendASCII("Extensions");
   InitializeExtensionService(std::move(params));
+  service()->Init();
+
+  ASSERT_EQ(0u, GetErrors().size());
+  ASSERT_EQ(0u, loaded_extensions().size());
+}
+
+// Tests that external extensions get uninstalled when the external extension
+// providers can't account for them, even if other provides can, but with a
+// different location value. Regression test for https://crbug.com/397903880.
+TEST_F(ExtensionServiceTest, ExternalUninstallDifferentLocation) {
+  // Start the extensions service with one external extension already installed.
+  // The extension's location is set to kExternalComponent, although no provider
+  // acknowledges it.
+  base::FilePath test_data_dir = data_dir().AppendASCII("good");
+  ExtensionServiceInitParams params;
+  ASSERT_TRUE(params.SetPrefsContentFromFile(
+      test_data_dir.AppendASCII("PreferencesExternalComponent")));
+  params.extensions_dir = test_data_dir.AppendASCII("Extensions");
+  InitializeExtensionService(std::move(params));
+
+  // Install an external extension as ManifestLocation::kExternalPref with the
+  // same id. It's expected that the extension will be uninstalled regardless of
+  // this provider, since the location doesn't match.
+  base::FilePath path = data_dir().AppendASCII("good.crx");
+  std::string version_str = "1.0.0.0";
+  std::unique_ptr<ExternalInstallInfoFile> info = CreateExternalExtension(
+      good_crx, version_str, path, ManifestLocation::kExternalPref,
+      Extension::NO_FLAGS);
+  MockExternalProvider* provider =
+      AddMockExternalProvider(ManifestLocation::kExternalPref);
+  provider->UpdateOrAddExtension(std::move(info));
+
   service()->Init();
 
   ASSERT_EQ(0u, GetErrors().size());
@@ -6275,8 +6322,8 @@ TEST_F(ExtensionServiceTest, MultipleExternalUpdateCheck) {
 
   // Start two checks for updates.
   provider->set_visit_count(0);
-  service()->CheckForExternalUpdates();
-  service()->CheckForExternalUpdates();
+  external_provider_manager()->CheckForExternalUpdates();
+  external_provider_manager()->CheckForExternalUpdates();
   task_environment()->RunUntilIdle();
 
   // Two calls should cause two checks for external extensions.
@@ -6293,8 +6340,8 @@ TEST_F(ExtensionServiceTest, MultipleExternalUpdateCheck) {
   provider->set_visit_count(0);
   {
     ExtensionLoadedObserver good_crx_loaded(registry(), good_crx);
-    service()->CheckForExternalUpdates();
-    service()->CheckForExternalUpdates();
+    external_provider_manager()->CheckForExternalUpdates();
+    external_provider_manager()->CheckForExternalUpdates();
     good_crx_loaded.Wait();
   }
   EXPECT_EQ(2, provider->visit_count());
@@ -6304,14 +6351,14 @@ TEST_F(ExtensionServiceTest, MultipleExternalUpdateCheck) {
             loaded_extensions()[0]->location());
   ASSERT_EQ("1.0.0.0", loaded_extensions()[0]->version().GetString());
   ValidatePrefKeyCount(1);
-  ValidateIntegerPref(good_crx, "state", Extension::ENABLED);
+  EXPECT_FALSE(prefs()->IsExtensionDisabled(good_crx));
   ValidateIntegerPref(good_crx, "location",
                       static_cast<int>(ManifestLocation::kExternalPref));
 
   provider->RemoveExtension(good_crx);
   provider->set_visit_count(0);
-  service()->CheckForExternalUpdates();
-  service()->CheckForExternalUpdates();
+  external_provider_manager()->CheckForExternalUpdates();
+  external_provider_manager()->CheckForExternalUpdates();
   task_environment()->RunUntilIdle();
 
   // Two calls should cause two checks for external extensions.
@@ -6778,7 +6825,9 @@ TEST_F(ExtensionServiceTestSimple, Enabledness) {
     ExtensionService* service =
         static_cast<TestExtensionSystem*>(ExtensionSystem::Get(profile.get()))
             ->CreateExtensionService(command_line.get(), install_dir, false);
-    EXPECT_TRUE(service->extensions_enabled());
+    // TODO(crbug.com/403283690): Move the logic that parses the command line to
+    // ExtensionRegistrar and move this test to extension_registrar_unittest.cc.
+    EXPECT_TRUE(ExtensionRegistrar::Get(profile.get())->extensions_enabled());
     service->Init();
     task_environment()->RunUntilIdle();
     EXPECT_TRUE(ready);
@@ -6794,11 +6843,12 @@ TEST_F(ExtensionServiceTestSimple, Enabledness) {
 
     base::FilePath install_dir =
         profile->GetPath().AppendASCII(kInstallDirectoryName);
-    command_line->AppendSwitch(::switches::kDisableExtensions);
+    command_line->AppendSwitch(switches::kDisableExtensions);
     ExtensionService* service =
         static_cast<TestExtensionSystem*>(ExtensionSystem::Get(profile.get()))
             ->CreateExtensionService(command_line.get(), install_dir, false);
-    EXPECT_FALSE(service->extensions_enabled());
+    // NOTE: See ExtensionRegistrar comment above.
+    EXPECT_FALSE(ExtensionRegistrar::Get(profile.get())->extensions_enabled());
     service->Init();
     task_environment()->RunUntilIdle();
     EXPECT_TRUE(ready);
@@ -6818,7 +6868,8 @@ TEST_F(ExtensionServiceTestSimple, Enabledness) {
     ExtensionService* service =
         static_cast<TestExtensionSystem*>(ExtensionSystem::Get(profile.get()))
             ->CreateExtensionService(command_line.get(), install_dir, false);
-    EXPECT_FALSE(service->extensions_enabled());
+    // NOTE: See ExtensionRegistrar comment above.
+    EXPECT_FALSE(ExtensionRegistrar::Get(profile.get())->extensions_enabled());
     service->Init();
     task_environment()->RunUntilIdle();
     EXPECT_TRUE(ready);
@@ -6840,7 +6891,8 @@ TEST_F(ExtensionServiceTestSimple, Enabledness) {
     ExtensionService* service =
         static_cast<TestExtensionSystem*>(ExtensionSystem::Get(profile.get()))
             ->CreateExtensionService(command_line.get(), install_dir, false);
-    EXPECT_FALSE(service->extensions_enabled());
+    // NOTE: See ExtensionRegistrar comment above.
+    EXPECT_FALSE(ExtensionRegistrar::Get(profile.get())->extensions_enabled());
     service->Init();
     task_environment()->RunUntilIdle();
     EXPECT_TRUE(ready);
@@ -6868,9 +6920,9 @@ TEST_F(ExtensionServiceTest, StorageQuota) {
   base::FilePath unlimited_quota_ext2 =
       extensions_path.AppendASCII("unlimited_quota")
       .AppendASCII("2.0");
-  UnpackedInstaller::Create(service())->Load(limited_quota_ext);
-  UnpackedInstaller::Create(service())->Load(unlimited_quota_ext);
-  UnpackedInstaller::Create(service())->Load(unlimited_quota_ext2);
+  UnpackedInstaller::Create(profile())->Load(limited_quota_ext);
+  UnpackedInstaller::Create(profile())->Load(unlimited_quota_ext);
+  UnpackedInstaller::Create(profile())->Load(unlimited_quota_ext2);
   task_environment()->RunUntilIdle();
 
   ASSERT_EQ(3u, loaded_extensions().size());
@@ -6900,7 +6952,7 @@ TEST_F(ExtensionServiceTest, ComponentExtensions) {
   ASSERT_TRUE(
       base::ReadFileToString(path.Append(kManifestFilename), &manifest));
 
-  service()->component_loader()->Add(manifest, path);
+  ComponentLoader::Get(profile())->Add(manifest, path);
   service()->Init();
 
   // Note that we do not pump messages -- the extension should be loaded
@@ -6928,11 +6980,11 @@ TEST_F(ExtensionServiceTest, InstallPriorityExternalUpdateUrl) {
   base::FilePath path = data_dir().AppendASCII("good.crx");
   InstallCRX(path, INSTALL_NEW);
   ValidatePrefKeyCount(1u);
-  ValidateIntegerPref(good_crx, "state", Extension::ENABLED);
+  EXPECT_FALSE(prefs()->IsExtensionDisabled(good_crx));
   ValidateIntegerPref(good_crx, "location",
                       static_cast<int>(ManifestLocation::kInternal));
 
-  PendingExtensionManager* pending = service()->pending_extension_manager();
+  PendingExtensionManager* pending = pending_extension_manager();
   EXPECT_FALSE(pending->IsIdPending(kGoodId));
 
   // Skip install when the location is the same.
@@ -6940,18 +6992,21 @@ TEST_F(ExtensionServiceTest, InstallPriorityExternalUpdateUrl) {
   ExternalInstallInfoUpdateUrl info(
       kGoodId, std::string(), std::move(good_update_url),
       ManifestLocation::kInternal, Extension::NO_FLAGS, false);
-  EXPECT_FALSE(service()->OnExternalExtensionUpdateUrlFound(info, true));
+  EXPECT_FALSE(external_provider_manager()->OnExternalExtensionUpdateUrlFound(
+      info, true));
   EXPECT_FALSE(pending->IsIdPending(kGoodId));
 
   // Update the download location when install is requested from higher priority
   // location.
   info.download_location = ManifestLocation::kExternalPolicyDownload;
-  EXPECT_FALSE(service()->OnExternalExtensionUpdateUrlFound(info, true));
+  EXPECT_FALSE(external_provider_manager()->OnExternalExtensionUpdateUrlFound(
+      info, true));
   EXPECT_FALSE(pending->IsIdPending(kGoodId));
 
   // Try the low priority again.  Should be rejected.
   info.download_location = ManifestLocation::kExternalPrefDownload;
-  EXPECT_FALSE(service()->OnExternalExtensionUpdateUrlFound(info, true));
+  EXPECT_FALSE(external_provider_manager()->OnExternalExtensionUpdateUrlFound(
+      info, true));
   // The existing record should still be present in the pending extension
   // manager.
   EXPECT_FALSE(pending->IsIdPending(kGoodId));
@@ -6959,7 +7014,8 @@ TEST_F(ExtensionServiceTest, InstallPriorityExternalUpdateUrl) {
   // Skip install when the location has the same priority as the installed
   // location.
   info.download_location = ManifestLocation::kExternalPolicyDownload;
-  EXPECT_FALSE(service()->OnExternalExtensionUpdateUrlFound(info, true));
+  EXPECT_FALSE(external_provider_manager()->OnExternalExtensionUpdateUrlFound(
+      info, true));
 
   EXPECT_FALSE(pending->IsIdPending(kGoodId));
 }
@@ -6977,7 +7033,7 @@ TEST_F(ExtensionServiceTest, FailedLocalFileInstallIsNotPending) {
 
   InitializeEmptyExtensionService();
 
-  PendingExtensionManager* pending = service()->pending_extension_manager();
+  PendingExtensionManager* pending = pending_extension_manager();
   EXPECT_FALSE(pending->IsIdPending(kGoodId));
 
   ExternalInstallInfoFile info(kGoodId, version, kInvalidPathToCrx,
@@ -6987,7 +7043,8 @@ TEST_F(ExtensionServiceTest, FailedLocalFileInstallIsNotPending) {
     PendingRemovalObserver observer(pending, kGoodId);
 
     // Simulate an external source adding the extension.
-    EXPECT_TRUE(service()->OnExternalExtensionFileFound(info));
+    EXPECT_TRUE(
+        external_provider_manager()->OnExternalExtensionFileFound(info));
     EXPECT_TRUE(pending->IsIdPending(kGoodId));
     observer.WaitForRemoval();
     EXPECT_FALSE(pending->IsIdPending(kGoodId));
@@ -7025,7 +7082,7 @@ TEST_F(ExtensionServiceTest, InstallPriorityExternalLocalFile) {
             Manifest::GetHigherPriorityLocation(ManifestLocation::kExternalPref,
                                                 ManifestLocation::kInternal));
 
-  PendingExtensionManager* pending = service()->pending_extension_manager();
+  PendingExtensionManager* pending = pending_extension_manager();
   EXPECT_FALSE(pending->IsIdPending(kGoodId));
 
   ExternalInstallInfoFile info(kGoodId, older_version, kInvalidPathToCrx,
@@ -7034,7 +7091,8 @@ TEST_F(ExtensionServiceTest, InstallPriorityExternalLocalFile) {
   {
     // Simulate an external source adding the extension as kInternal.
     PendingRemovalObserver observer(pending, kGoodId);
-    EXPECT_TRUE(service()->OnExternalExtensionFileFound(info));
+    EXPECT_TRUE(
+        external_provider_manager()->OnExternalExtensionFileFound(info));
     EXPECT_TRUE(pending->IsIdPending(kGoodId));
     observer.WaitForRemoval();
     VerifyCrxInstall(kInvalidPathToCrx, INSTALL_FAILED);
@@ -7044,18 +7102,21 @@ TEST_F(ExtensionServiceTest, InstallPriorityExternalLocalFile) {
     // Simulate an external source adding the extension as kExternalPref.
     PendingRemovalObserver observer(pending, kGoodId);
     info.crx_location = ManifestLocation::kExternalPref;
-    EXPECT_TRUE(service()->OnExternalExtensionFileFound(info));
+    EXPECT_TRUE(
+        external_provider_manager()->OnExternalExtensionFileFound(info));
     EXPECT_TRUE(pending->IsIdPending(kGoodId));
 
     // Simulate an external source adding as EXTERNAL_PREF again.
     // This is rejected because the version and the location are the same as
     // the previous installation, which is still pending.
-    EXPECT_FALSE(service()->OnExternalExtensionFileFound(info));
+    EXPECT_FALSE(
+        external_provider_manager()->OnExternalExtensionFileFound(info));
     EXPECT_TRUE(pending->IsIdPending(kGoodId));
 
     // Try INTERNAL again.  Should fail.
     info.crx_location = ManifestLocation::kInternal;
-    EXPECT_FALSE(service()->OnExternalExtensionFileFound(info));
+    EXPECT_FALSE(
+        external_provider_manager()->OnExternalExtensionFileFound(info));
     EXPECT_TRUE(pending->IsIdPending(kGoodId));
 
     observer.WaitForRemoval();
@@ -7066,16 +7127,20 @@ TEST_F(ExtensionServiceTest, InstallPriorityExternalLocalFile) {
     // Now the registry adds the extension.
     PendingRemovalObserver observer(pending, kGoodId);
     info.crx_location = ManifestLocation::kExternalRegistry;
-    EXPECT_TRUE(service()->OnExternalExtensionFileFound(info));
+
+    EXPECT_TRUE(
+        external_provider_manager()->OnExternalExtensionFileFound(info));
     EXPECT_TRUE(pending->IsIdPending(kGoodId));
 
     // Registry outranks both external pref and internal, so both fail.
     info.crx_location = ManifestLocation::kExternalPref;
-    EXPECT_FALSE(service()->OnExternalExtensionFileFound(info));
+    EXPECT_FALSE(
+        external_provider_manager()->OnExternalExtensionFileFound(info));
     EXPECT_TRUE(pending->IsIdPending(kGoodId));
 
     info.crx_location = ManifestLocation::kInternal;
-    EXPECT_FALSE(service()->OnExternalExtensionFileFound(info));
+    EXPECT_FALSE(
+        external_provider_manager()->OnExternalExtensionFileFound(info));
     EXPECT_TRUE(pending->IsIdPending(kGoodId));
 
     observer.WaitForRemoval();
@@ -7086,7 +7151,7 @@ TEST_F(ExtensionServiceTest, InstallPriorityExternalLocalFile) {
   base::FilePath path = data_dir().AppendASCII("good.crx");
   const Extension* ext = InstallCRX(path, INSTALL_NEW);
   ValidatePrefKeyCount(1u);
-  ValidateIntegerPref(good_crx, "state", Extension::ENABLED);
+  EXPECT_FALSE(prefs()->IsExtensionDisabled(good_crx));
   ValidateIntegerPref(good_crx, "location",
                       static_cast<int>(ManifestLocation::kInternal));
 
@@ -7103,41 +7168,41 @@ TEST_F(ExtensionServiceTest, InstallPriorityExternalLocalFile) {
 
   // Older than the installed version...
   info.version = older_version;
-  EXPECT_FALSE(service()->OnExternalExtensionFileFound(info));
+  EXPECT_FALSE(external_provider_manager()->OnExternalExtensionFileFound(info));
   EXPECT_FALSE(pending->IsIdPending(kGoodId));
 
   // Same version as the installed version...
   info.version = ext->version();
-  EXPECT_FALSE(service()->OnExternalExtensionFileFound(info));
+  EXPECT_FALSE(external_provider_manager()->OnExternalExtensionFileFound(info));
   EXPECT_FALSE(pending->IsIdPending(kGoodId));
 
   // Newer than the installed version...
   info.version = newer_version;
-  EXPECT_TRUE(service()->OnExternalExtensionFileFound(info));
+  EXPECT_TRUE(external_provider_manager()->OnExternalExtensionFileFound(info));
   EXPECT_TRUE(pending->IsIdPending(kGoodId));
 
   // An external install for a higher priority install source should succeed
   // if the version is greater.  |older_version| is not...
   info.version = older_version;
   info.crx_location = ManifestLocation::kExternalPref;
-  EXPECT_FALSE(service()->OnExternalExtensionFileFound(info));
+  EXPECT_FALSE(external_provider_manager()->OnExternalExtensionFileFound(info));
   EXPECT_TRUE(pending->IsIdPending(kGoodId));
 
   // |newer_version| is newer.
   info.version = newer_version;
-  EXPECT_TRUE(service()->OnExternalExtensionFileFound(info));
+  EXPECT_TRUE(external_provider_manager()->OnExternalExtensionFileFound(info));
   EXPECT_TRUE(pending->IsIdPending(kGoodId));
 
   // An external install for an even higher priority install source should
   // succeed if the version is greater.
   info.crx_location = ManifestLocation::kExternalRegistry;
-  EXPECT_TRUE(service()->OnExternalExtensionFileFound(info));
+  EXPECT_TRUE(external_provider_manager()->OnExternalExtensionFileFound(info));
   EXPECT_TRUE(pending->IsIdPending(kGoodId));
 
   // Because kExternalPref is a lower priority source than kExternalRegistry,
   // adding from external pref will now fail.
   info.crx_location = ManifestLocation::kExternalPref;
-  EXPECT_FALSE(service()->OnExternalExtensionFileFound(info));
+  EXPECT_FALSE(external_provider_manager()->OnExternalExtensionFileFound(info));
   EXPECT_TRUE(pending->IsIdPending(kGoodId));
 }
 
@@ -7152,14 +7217,14 @@ TEST_F(ExtensionServiceTest, ConcurrentExternalLocalFile) {
 
   InitializeEmptyExtensionService();
 
-  PendingExtensionManager* pending = service()->pending_extension_manager();
+  PendingExtensionManager* pending = pending_extension_manager();
   EXPECT_FALSE(pending->IsIdPending(kGoodId));
 
   // An external provider starts installing from a local crx.
   ExternalInstallInfoFile info(kGoodId, kVersion123, kInvalidPathToCrx,
                                ManifestLocation::kExternalPref, kCreationFlags,
                                kDontMarkAcknowledged, kDontInstallImmediately);
-  EXPECT_TRUE(service()->OnExternalExtensionFileFound(info));
+  EXPECT_TRUE(external_provider_manager()->OnExternalExtensionFileFound(info));
 
   const PendingExtensionInfo* pending_info;
   EXPECT_TRUE((pending_info = pending->GetById(kGoodId)));
@@ -7168,14 +7233,14 @@ TEST_F(ExtensionServiceTest, ConcurrentExternalLocalFile) {
 
   // Adding a newer version overrides the currently pending version.
   info.version = base::Version(kVersion124);
-  EXPECT_TRUE(service()->OnExternalExtensionFileFound(info));
+  EXPECT_TRUE(external_provider_manager()->OnExternalExtensionFileFound(info));
   EXPECT_TRUE((pending_info = pending->GetById(kGoodId)));
   EXPECT_TRUE(pending_info->version().IsValid());
   EXPECT_EQ(pending_info->version(), kVersion124);
 
   // Adding an older version fails.
   info.version = kVersion123;
-  EXPECT_FALSE(service()->OnExternalExtensionFileFound(info));
+  EXPECT_FALSE(external_provider_manager()->OnExternalExtensionFileFound(info));
   EXPECT_TRUE((pending_info = pending->GetById(kGoodId)));
   EXPECT_TRUE(pending_info->version().IsValid());
   EXPECT_EQ(pending_info->version(), kVersion124);
@@ -7183,7 +7248,7 @@ TEST_F(ExtensionServiceTest, ConcurrentExternalLocalFile) {
   // Adding an older version fails even when coming from a higher-priority
   // location.
   info.crx_location = ManifestLocation::kExternalRegistry;
-  EXPECT_FALSE(service()->OnExternalExtensionFileFound(info));
+  EXPECT_FALSE(external_provider_manager()->OnExternalExtensionFileFound(info));
   EXPECT_TRUE((pending_info = pending->GetById(kGoodId)));
   EXPECT_TRUE(pending_info->version().IsValid());
   EXPECT_EQ(pending_info->version(), kVersion124);
@@ -7193,7 +7258,8 @@ TEST_F(ExtensionServiceTest, ConcurrentExternalLocalFile) {
   ExternalInstallInfoUpdateUrl update_info(
       kGoodId, std::string(), kUpdateUrl,
       ManifestLocation::kExternalPolicyDownload, Extension::NO_FLAGS, false);
-  EXPECT_TRUE(service()->OnExternalExtensionUpdateUrlFound(update_info, true));
+  EXPECT_TRUE(external_provider_manager()->OnExternalExtensionUpdateUrlFound(
+      update_info, true));
   EXPECT_TRUE((pending_info = pending->GetById(kGoodId)));
   EXPECT_FALSE(pending_info->version().IsValid());
 }
@@ -7233,7 +7299,7 @@ class ExtensionSourcePriorityTest : public ExtensionServiceTest {
 
   // Fake an external source adding a URL to fetch an extension from.
   bool AddPendingExternalPrefUrl() {
-    return service()->pending_extension_manager()->AddFromExternalUpdateUrl(
+    return pending_extension_manager()->AddFromExternalUpdateUrl(
         crx_id_, std::string(), GURL(), ManifestLocation::kExternalPrefDownload,
         Extension::NO_FLAGS, false);
   }
@@ -7243,12 +7309,12 @@ class ExtensionSourcePriorityTest : public ExtensionServiceTest {
     ExternalInstallInfoFile info(crx_id_, base::Version("1.0.0.0"), crx_path_,
                                  ManifestLocation::kExternalPref,
                                  Extension::NO_FLAGS, false, false);
-    return service()->OnExternalExtensionFileFound(info);
+    return external_provider_manager()->OnExternalExtensionFileFound(info);
   }
 
   // Fake a request from sync to install an extension.
   bool AddPendingSyncInstall() {
-    return service()->pending_extension_manager()->AddFromSync(
+    return pending_extension_manager()->AddFromSync(
         crx_id_,
         GURL(kGoodUpdateURL),
         base::Version(),
@@ -7262,14 +7328,15 @@ class ExtensionSourcePriorityTest : public ExtensionServiceTest {
     ExternalInstallInfoUpdateUrl info(crx_id_, std::string(), GURL(),
                                       ManifestLocation::kExternalPolicyDownload,
                                       Extension::NO_FLAGS, false);
-    return service()->OnExternalExtensionUpdateUrlFound(info, true);
+    return external_provider_manager()->OnExternalExtensionUpdateUrlFound(info,
+                                                                          true);
   }
 
   // Get the install source of a pending extension.
   ManifestLocation GetPendingLocation() {
     const PendingExtensionInfo* info;
     EXPECT_TRUE(
-        (info = service()->pending_extension_manager()->GetById(crx_id_)));
+        (info = pending_extension_manager()->GetById(crx_id_)));
     return info->install_source();
   }
 
@@ -7277,13 +7344,13 @@ class ExtensionSourcePriorityTest : public ExtensionServiceTest {
   bool GetPendingIsFromSync() {
     const PendingExtensionInfo* info;
     EXPECT_TRUE(
-        (info = service()->pending_extension_manager()->GetById(crx_id_)));
+        (info = pending_extension_manager()->GetById(crx_id_)));
     return info->is_from_sync();
   }
 
   // Is the CRX id these tests use pending?
   bool IsCrxPending() {
-    return service()->pending_extension_manager()->IsIdPending(crx_id_);
+    return pending_extension_manager()->IsIdPending(crx_id_);
   }
 
   // Is an extension installed?
@@ -7386,19 +7453,19 @@ TEST_F(ExtensionServiceTest, BlockedExternalExtension) {
   MockExternalProvider* provider =
       AddMockExternalProvider(ManifestLocation::kExternalPref);
 
-  service()->external_install_manager()->UpdateExternalExtensionAlert();
-  EXPECT_FALSE(HasExternalInstallErrors(service()));
+  external_install_manager()->UpdateExternalExtensionAlert();
+  EXPECT_FALSE(HasExternalInstallErrors(profile()));
 
-  service()->BlockAllExtensions();
+  registrar()->BlockAllExtensions();
 
   provider->UpdateOrAddExtension(page_action, "1.0.0.0",
                                  data_dir().AppendASCII("page_action.crx"));
 
   WaitForInstallationAttemptToComplete(page_action);
-  EXPECT_FALSE(HasExternalInstallErrors(service()));
+  EXPECT_FALSE(HasExternalInstallErrors(profile()));
 
-  service()->UnblockAllExtensions();
-  EXPECT_TRUE(HasExternalInstallErrors(service()));
+  registrar()->UnblockAllExtensions();
+  EXPECT_TRUE(HasExternalInstallErrors(profile()));
 }
 
 // Test that installing an external extension displays a GlobalError.
@@ -7410,19 +7477,19 @@ TEST_F(ExtensionServiceTest, ExternalInstallGlobalError) {
   MockExternalProvider* provider =
       AddMockExternalProvider(ManifestLocation::kExternalPref);
 
-  service()->external_install_manager()->UpdateExternalExtensionAlert();
+  external_install_manager()->UpdateExternalExtensionAlert();
   // Should return false, meaning there aren't any extensions that the user
   // needs to know about.
-  EXPECT_FALSE(HasExternalInstallErrors(service()));
+  EXPECT_FALSE(HasExternalInstallErrors(profile()));
 
   // This is a normal extension, installed normally.
   // This should NOT trigger an alert.
   base::FilePath path = data_dir().AppendASCII("good.crx");
   InstallCRX(path, INSTALL_NEW);
 
-  service()->CheckForExternalUpdates();
+  external_provider_manager()->CheckForExternalUpdates();
   task_environment()->RunUntilIdle();
-  EXPECT_FALSE(HasExternalInstallErrors(service()));
+  EXPECT_FALSE(HasExternalInstallErrors(profile()));
 
   // A hosted app, installed externally.
   // This should NOT trigger an alert.
@@ -7430,7 +7497,7 @@ TEST_F(ExtensionServiceTest, ExternalInstallGlobalError) {
       hosted_app, "1.0.0.0", data_dir().AppendASCII("hosted_app.crx"));
 
   WaitForExternalExtensionInstalled(hosted_app);
-  EXPECT_FALSE(HasExternalInstallErrors(service()));
+  EXPECT_FALSE(HasExternalInstallErrors(profile()));
 
   // Another normal extension, but installed externally.
   // This SHOULD trigger an alert.
@@ -7438,7 +7505,7 @@ TEST_F(ExtensionServiceTest, ExternalInstallGlobalError) {
       page_action, "1.0.0.0", data_dir().AppendASCII("page_action.crx"));
 
   WaitForInstallationAttemptToComplete(page_action);
-  EXPECT_TRUE(HasExternalInstallErrors(service()));
+  EXPECT_TRUE(HasExternalInstallErrors(profile()));
 }
 
 // Test that external extensions are initially disabled, and that enabling
@@ -7455,8 +7522,8 @@ TEST_F(ExtensionServiceTest, ExternalInstallInitiallyDisabled) {
       page_action, "1.0.0.0", data_dir().AppendASCII("page_action.crx"));
   WaitForInstallationAttemptToComplete(page_action);
 
-  EXPECT_TRUE(HasExternalInstallErrors(service()));
-  EXPECT_FALSE(service()->IsExtensionEnabled(page_action));
+  EXPECT_TRUE(HasExternalInstallErrors(profile()));
+  EXPECT_FALSE(registrar()->IsExtensionEnabled(page_action));
 
   const Extension* extension =
       registry()->disabled_extensions().GetByID(page_action);
@@ -7464,8 +7531,8 @@ TEST_F(ExtensionServiceTest, ExternalInstallInitiallyDisabled) {
   EXPECT_EQ(page_action, extension->id());
 
   service()->EnableExtension(page_action);
-  EXPECT_FALSE(HasExternalInstallErrors(service()));
-  EXPECT_TRUE(service()->IsExtensionEnabled(page_action));
+  EXPECT_FALSE(HasExternalInstallErrors(profile()));
+  EXPECT_TRUE(registrar()->IsExtensionEnabled(page_action));
 }
 
 // As for components, only external component extensions can be disabled.
@@ -7477,7 +7544,7 @@ TEST_F(ExtensionServiceTest, DisablingComponentExtensions) {
       "external_component_extension",
       base::FilePath(FILE_PATH_LITERAL("//external_component_extension")),
       ManifestLocation::kExternalComponent);
-  service_->AddExtension(external_component_extension.get());
+  registrar()->AddExtension(external_component_extension);
   EXPECT_TRUE(registry()->enabled_extensions().Contains(
       external_component_extension->id()));
   service_->DisableExtension(external_component_extension->id(),
@@ -7489,7 +7556,7 @@ TEST_F(ExtensionServiceTest, DisablingComponentExtensions) {
       "component_extension",
       base::FilePath(FILE_PATH_LITERAL("//component_extension")),
       ManifestLocation::kComponent);
-  service_->AddExtension(component_extension.get());
+  registrar()->AddExtension(component_extension);
   EXPECT_TRUE(
       registry()->enabled_extensions().Contains(component_extension->id()));
   service_->DisableExtension(component_extension->id(),
@@ -7523,43 +7590,43 @@ TEST_F(ExtensionServiceTest, MAYBE_ExternalInstallMultiple) {
       theme_crx, "2.0", data_dir().AppendASCII("theme.crx"));
 
   {
-    PendingExtensionManager* pending = service()->pending_extension_manager();
+    PendingExtensionManager* pending = pending_extension_manager();
     PendingRemovalObserver page_action_observer(pending, page_action);
     PendingRemovalObserver good_crx_observer(pending, good_crx);
     PendingRemovalObserver theme_crx_observer(pending, theme_crx);
 
-    service()->CheckForExternalUpdates();
+    external_provider_manager()->CheckForExternalUpdates();
 
     page_action_observer.WaitForRemoval();
     good_crx_observer.WaitForRemoval();
     theme_crx_observer.WaitForRemoval();
 
-    EXPECT_TRUE(HasExternalInstallErrors(service()));
-    EXPECT_FALSE(service()->IsExtensionEnabled(page_action));
-    EXPECT_FALSE(service()->IsExtensionEnabled(good_crx));
-    EXPECT_FALSE(service()->IsExtensionEnabled(theme_crx));
+    EXPECT_TRUE(HasExternalInstallErrors(profile()));
+    EXPECT_FALSE(registrar()->IsExtensionEnabled(page_action));
+    EXPECT_FALSE(registrar()->IsExtensionEnabled(good_crx));
+    EXPECT_FALSE(registrar()->IsExtensionEnabled(theme_crx));
   }
 
   service()->EnableExtension(page_action);
   EXPECT_FALSE(GetError(page_action));
   EXPECT_TRUE(GetError(good_crx));
   EXPECT_TRUE(GetError(theme_crx));
-  EXPECT_TRUE(HasExternalInstallErrors(service()));
-  EXPECT_FALSE(HasExternalInstallBubble(service()));
+  EXPECT_TRUE(HasExternalInstallErrors(profile()));
+  EXPECT_FALSE(HasExternalInstallBubble(profile()));
 
   service()->EnableExtension(theme_crx);
   EXPECT_FALSE(GetError(page_action));
   EXPECT_FALSE(GetError(theme_crx));
   EXPECT_TRUE(GetError(good_crx));
-  EXPECT_TRUE(HasExternalInstallErrors(service()));
-  EXPECT_FALSE(HasExternalInstallBubble(service()));
+  EXPECT_TRUE(HasExternalInstallErrors(profile()));
+  EXPECT_FALSE(HasExternalInstallBubble(profile()));
 
   service()->EnableExtension(good_crx);
   EXPECT_FALSE(GetError(page_action));
   EXPECT_FALSE(GetError(good_crx));
   EXPECT_FALSE(GetError(theme_crx));
-  EXPECT_FALSE(HasExternalInstallErrors(service()));
-  EXPECT_FALSE(HasExternalInstallBubble(service()));
+  EXPECT_FALSE(HasExternalInstallErrors(profile()));
+  EXPECT_FALSE(HasExternalInstallBubble(profile()));
 }
 
 TEST_F(ExtensionServiceTest, MultipleExternalInstallErrors) {
@@ -7570,11 +7637,12 @@ TEST_F(ExtensionServiceTest, MultipleExternalInstallErrors) {
   MockExternalProvider* reg_provider =
       AddMockExternalProvider(ManifestLocation::kExternalRegistry);
 
-  std::string extension_info[][3] = {
+  auto extension_info = std::to_array<std::array<std::string, 3>>({
       // {id, path, version}
       {good_crx, "1.0.0.0", "good.crx"},
       {page_action, "1.0.0.0", "page_action.crx"},
-      {minimal_platform_app_crx, "0.1", "minimal_platform_app.crx"}};
+      {minimal_platform_app_crx, "0.1", "minimal_platform_app.crx"},
+  });
 
   for (size_t i = 0; i < std::size(extension_info); ++i) {
     reg_provider->UpdateOrAddExtension(
@@ -7582,15 +7650,16 @@ TEST_F(ExtensionServiceTest, MultipleExternalInstallErrors) {
         data_dir().AppendASCII(extension_info[i][2]));
     WaitForInstallationAttemptToComplete(extension_info[i][0]);
     const size_t expected_error_count = i + 1u;
-    EXPECT_EQ(
-        expected_error_count,
-        service()->external_install_manager()->GetErrorsForTesting().size());
-    EXPECT_FALSE(service()->IsExtensionEnabled(extension_info[i][0]));
+    EXPECT_EQ(expected_error_count,
+              external_install_manager()->GetErrorsForTesting().size());
+    EXPECT_FALSE(registrar()->IsExtensionEnabled(extension_info[i][0]));
   }
 
-  std::string extension_ids[] = {
-    extension_info[0][0], extension_info[1][0], extension_info[2][0]
-  };
+  auto extension_ids = std::to_array<std::string>({
+      extension_info[0][0],
+      extension_info[1][0],
+      extension_info[2][0],
+  });
 
   // Each extension should end up in error.
   ASSERT_TRUE(GetError(extension_ids[0]));
@@ -7620,7 +7689,7 @@ TEST_F(ExtensionServiceTest, MultipleExternalInstallErrors) {
   EXPECT_FALSE(GetError(extension_ids[1]));
   EXPECT_FALSE(GetError(extension_ids[2]));
 
-  EXPECT_FALSE(HasExternalInstallErrors(service_));
+  EXPECT_FALSE(HasExternalInstallErrors(profile()));
 }
 
 // Regression test for crbug.com/739142. Verifies that no UAF occurs when
@@ -7636,9 +7705,8 @@ TEST_F(ExtensionServiceTest, InstallPromptAborted) {
   reg_provider->UpdateOrAddExtension(good_crx, "1.0.0.0",
                                      data_dir().AppendASCII("good.crx"));
   WaitForInstallationAttemptToComplete(good_crx);
-  EXPECT_EQ(
-      1u, service()->external_install_manager()->GetErrorsForTesting().size());
-  EXPECT_FALSE(service()->IsExtensionEnabled(good_crx));
+  EXPECT_EQ(1u, external_install_manager()->GetErrorsForTesting().size());
+  EXPECT_FALSE(registrar()->IsExtensionEnabled(good_crx));
   EXPECT_TRUE(GetError(good_crx));
 
   // Abort the extension install prompt. This should cause the
@@ -7650,7 +7718,7 @@ TEST_F(ExtensionServiceTest, InstallPromptAborted) {
   base::RunLoop().RunUntilIdle();
   EXPECT_FALSE(GetError(good_crx));
 
-  EXPECT_FALSE(HasExternalInstallErrors(service_));
+  EXPECT_FALSE(HasExternalInstallErrors(profile()));
 }
 
 TEST_F(ExtensionServiceTest, MultipleExternalInstallBubbleErrors) {
@@ -7694,18 +7762,16 @@ TEST_F(ExtensionServiceTest, MultipleExternalInstallBubbleErrors) {
 
     const size_t expected_error_count = i + 1u;
     std::vector<ExternalInstallError*> errors =
-        service_->external_install_manager()->GetErrorsForTesting();
+        external_install_manager()->GetErrorsForTesting();
     EXPECT_EQ(expected_error_count, errors.size());
     EXPECT_EQ(data[i].expected_bubble_error_count,
-              GetExternalInstallBubbleCount(service()));
-    EXPECT_TRUE(service()
-                    ->external_install_manager()
-                    ->has_currently_visible_install_alert());
+              GetExternalInstallBubbleCount(profile()));
+    EXPECT_TRUE(
+        external_install_manager()->has_currently_visible_install_alert());
     // Make sure that the first error is only being shown.
-    EXPECT_EQ(errors[0], service()
-                             ->external_install_manager()
+    EXPECT_EQ(errors[0], external_install_manager()
                              ->currently_visible_install_alert_for_testing());
-    EXPECT_FALSE(service()->IsExtensionEnabled(data[i].id));
+    EXPECT_FALSE(registrar()->IsExtensionEnabled(data[i].id));
   }
 
   // Cancel all the install prompts.
@@ -7717,11 +7783,10 @@ TEST_F(ExtensionServiceTest, MultipleExternalInstallBubbleErrors) {
             ExtensionInstallPrompt::Result::USER_CANCELED));
     EXPECT_FALSE(GetError(extension_id));
   }
-  EXPECT_FALSE(service()
-                   ->external_install_manager()
-                   ->has_currently_visible_install_alert());
-  EXPECT_EQ(0u, GetExternalInstallBubbleCount(service()));
-  EXPECT_FALSE(HasExternalInstallErrors(service()));
+  EXPECT_FALSE(
+      external_install_manager()->has_currently_visible_install_alert());
+  EXPECT_EQ(0u, GetExternalInstallBubbleCount(profile()));
+  EXPECT_FALSE(HasExternalInstallErrors(profile()));
 
   // Add a new webstore install. Verify that this shows an error bubble since
   // there are no error bubbles pending at this point. Also verify that the
@@ -7742,17 +7807,15 @@ TEST_F(ExtensionServiceTest, MultipleExternalInstallBubbleErrors) {
     error_waiter.Wait();
 
     std::vector<ExternalInstallError*> errors =
-        service_->external_install_manager()->GetErrorsForTesting();
+        external_install_manager()->GetErrorsForTesting();
     EXPECT_EQ(1u, errors.size());
-    EXPECT_EQ(1u, GetExternalInstallBubbleCount(service()));
-    EXPECT_TRUE(service()
-                    ->external_install_manager()
-                    ->has_currently_visible_install_alert());
+    EXPECT_EQ(1u, GetExternalInstallBubbleCount(profile()));
+    EXPECT_TRUE(
+        external_install_manager()->has_currently_visible_install_alert());
     // Verify that the visible alert is for the current error.
-    EXPECT_EQ(errors[0], service()
-                             ->external_install_manager()
+    EXPECT_EQ(errors[0], external_install_manager()
                              ->currently_visible_install_alert_for_testing());
-    EXPECT_FALSE(service()->IsExtensionEnabled(updates_from_webstore3));
+    EXPECT_FALSE(registrar()->IsExtensionEnabled(updates_from_webstore3));
   }
 }
 
@@ -7790,15 +7853,13 @@ TEST_F(ExtensionServiceTest, BubbleAlertDoesNotHideAnotherAlertFromMenu) {
     error_waiter.Wait();
 
     std::vector<ExternalInstallError*> errors =
-        service_->external_install_manager()->GetErrorsForTesting();
+        external_install_manager()->GetErrorsForTesting();
     EXPECT_EQ(1u, errors.size());
-    EXPECT_EQ(1u, GetExternalInstallBubbleCount(service()));
-    EXPECT_TRUE(service()
-                    ->external_install_manager()
-                    ->has_currently_visible_install_alert());
+    EXPECT_EQ(1u, GetExternalInstallBubbleCount(profile()));
+    EXPECT_TRUE(
+        external_install_manager()->has_currently_visible_install_alert());
     // Verify that the visible alert is for the current error.
-    EXPECT_EQ(errors[0], service()
-                             ->external_install_manager()
+    EXPECT_EQ(errors[0], external_install_manager()
                              ->currently_visible_install_alert_for_testing());
   }
 
@@ -7825,16 +7886,14 @@ TEST_F(ExtensionServiceTest, BubbleAlertDoesNotHideAnotherAlertFromMenu) {
     error_waiter.Wait();
 
     std::vector<ExternalInstallError*> errors =
-        service_->external_install_manager()->GetErrorsForTesting();
+        external_install_manager()->GetErrorsForTesting();
     EXPECT_EQ(2u, errors.size());
-    EXPECT_EQ(2u, GetExternalInstallBubbleCount(service()));
-    EXPECT_TRUE(service()
-                    ->external_install_manager()
-                    ->has_currently_visible_install_alert());
+    EXPECT_EQ(2u, GetExternalInstallBubbleCount(profile()));
+    EXPECT_TRUE(
+        external_install_manager()->has_currently_visible_install_alert());
     // Verify that the old bubble alert was *not* replaced by the new alert.
     EXPECT_EQ(first_extension_error,
-              service()
-                  ->external_install_manager()
+              external_install_manager()
                   ->currently_visible_install_alert_for_testing());
   }
 }
@@ -7861,11 +7920,11 @@ TEST_F(ExtensionServiceTest, ExternalInstallUpdatesFromWebstoreOldProfile) {
   provider->UpdateOrAddExtension(updates_from_webstore, "1", crx_path);
   WaitForInstallationAttemptToComplete(updates_from_webstore);
 
-  EXPECT_TRUE(HasExternalInstallErrors(service()));
+  EXPECT_TRUE(HasExternalInstallErrors(profile()));
   ASSERT_TRUE(GetError(updates_from_webstore));
   EXPECT_EQ(ExternalInstallError::BUBBLE_ALERT,
             GetError(updates_from_webstore)->alert_type());
-  EXPECT_FALSE(service()->IsExtensionEnabled(updates_from_webstore));
+  EXPECT_FALSE(registrar()->IsExtensionEnabled(updates_from_webstore));
 }
 
 // Test that there is no bubble for external extensions if the profile is new.
@@ -7885,11 +7944,11 @@ TEST_F(ExtensionServiceTest, ExternalInstallUpdatesFromWebstoreNewProfile) {
   provider->UpdateOrAddExtension(updates_from_webstore, "1", crx_path);
   WaitForInstallationAttemptToComplete(updates_from_webstore);
 
-  EXPECT_TRUE(HasExternalInstallErrors(service()));
+  EXPECT_TRUE(HasExternalInstallErrors(profile()));
   ASSERT_TRUE(GetError(updates_from_webstore));
   EXPECT_NE(ExternalInstallError::BUBBLE_ALERT,
             GetError(updates_from_webstore)->alert_type());
-  EXPECT_FALSE(service()->IsExtensionEnabled(updates_from_webstore));
+  EXPECT_FALSE(registrar()->IsExtensionEnabled(updates_from_webstore));
 }
 
 // Test that clicking to remove the extension on an external install warning
@@ -7912,7 +7971,7 @@ TEST_F(ExtensionServiceTest, ExternalInstallClickToRemove) {
   provider->UpdateOrAddExtension(updates_from_webstore, "1", crx_path);
   WaitForInstallationAttemptToComplete(updates_from_webstore);
 
-  EXPECT_TRUE(HasExternalInstallErrors(service_));
+  EXPECT_TRUE(HasExternalInstallErrors(profile()));
 
   // We check both enabled and disabled, since these are "eventually exclusive"
   // sets.
@@ -7920,15 +7979,14 @@ TEST_F(ExtensionServiceTest, ExternalInstallClickToRemove) {
   EXPECT_FALSE(registry()->enabled_extensions().GetByID(updates_from_webstore));
 
   // Click the negative response.
-  service_->external_install_manager()
-      ->GetErrorsForTesting()[0]
-      ->OnInstallPromptDone(ExtensionInstallPrompt::DoneCallbackPayload(
+  external_install_manager()->GetErrorsForTesting()[0]->OnInstallPromptDone(
+      ExtensionInstallPrompt::DoneCallbackPayload(
           ExtensionInstallPrompt::Result::USER_CANCELED));
   // The Extension should be uninstalled.
   EXPECT_FALSE(registry()->GetExtensionById(updates_from_webstore,
                                             ExtensionRegistry::EVERYTHING));
   // The error should be removed.
-  EXPECT_FALSE(HasExternalInstallErrors(service_));
+  EXPECT_FALSE(HasExternalInstallErrors(profile()));
 }
 
 // Test that clicking to keep the extension on an external install warning
@@ -7951,7 +8009,7 @@ TEST_F(ExtensionServiceTest, ExternalInstallClickToKeep) {
   provider->UpdateOrAddExtension(updates_from_webstore, "1", crx_path);
   WaitForInstallationAttemptToComplete(updates_from_webstore);
 
-  EXPECT_TRUE(HasExternalInstallErrors(service_));
+  EXPECT_TRUE(HasExternalInstallErrors(profile()));
 
   // We check both enabled and disabled, since these are "eventually exclusive"
   // sets.
@@ -7959,9 +8017,8 @@ TEST_F(ExtensionServiceTest, ExternalInstallClickToKeep) {
   EXPECT_FALSE(registry()->enabled_extensions().GetByID(updates_from_webstore));
 
   // Accept the extension.
-  service_->external_install_manager()
-      ->GetErrorsForTesting()[0]
-      ->OnInstallPromptDone(ExtensionInstallPrompt::DoneCallbackPayload(
+  external_install_manager()->GetErrorsForTesting()[0]->OnInstallPromptDone(
+      ExtensionInstallPrompt::DoneCallbackPayload(
           ExtensionInstallPrompt::Result::ACCEPTED));
 
   // It should be enabled again.
@@ -7970,7 +8027,7 @@ TEST_F(ExtensionServiceTest, ExternalInstallClickToKeep) {
       registry()->disabled_extensions().GetByID(updates_from_webstore));
 
   // The error should be removed.
-  EXPECT_FALSE(HasExternalInstallErrors(service_));
+  EXPECT_FALSE(HasExternalInstallErrors(profile()));
 }
 
 // Test that the external install bubble only takes disabled extensions into
@@ -7992,9 +8049,8 @@ TEST_F(ExtensionServiceTest,
   WaitForExternalExtensionInstalled(good_crx);
 
   EXPECT_TRUE(registry()->enabled_extensions().Contains(good_crx));
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-  EXPECT_FALSE(prefs->IsExternalExtensionAcknowledged(good_crx));
-  EXPECT_EQ(disable_reason::DISABLE_NONE, prefs->GetDisableReasons(good_crx));
+  EXPECT_FALSE(prefs()->IsExternalExtensionAcknowledged(good_crx));
+  EXPECT_TRUE(prefs()->GetDisableReasons(good_crx).empty());
 
   // We explicitly reset the override first. ScopedOverrides reset the value
   // to the original value on destruction, but if we reset by passing a new
@@ -8005,20 +8061,20 @@ TEST_F(ExtensionServiceTest,
   external_prompt_override = std::make_unique<FeatureSwitch::ScopedOverride>(
       FeatureSwitch::prompt_for_external_extensions(), true);
 
-  ExternalInstallManager* external_manager =
-      service()->external_install_manager();
-  external_manager->UpdateExternalExtensionAlert();
-  EXPECT_FALSE(external_manager->has_currently_visible_install_alert());
-  EXPECT_TRUE(external_manager->GetErrorsForTesting().empty());
+  external_install_manager()->UpdateExternalExtensionAlert();
+  EXPECT_FALSE(
+      external_install_manager()->has_currently_visible_install_alert());
+  EXPECT_TRUE(external_install_manager()->GetErrorsForTesting().empty());
 
   provider->UpdateOrAddExtension(good_crx, "1.0.0.1",
                                  data_dir().AppendASCII("good2.crx"));
 
   WaitForExternalExtensionInstalled(good_crx);
 
-  external_manager->UpdateExternalExtensionAlert();
-  EXPECT_FALSE(external_manager->has_currently_visible_install_alert());
-  EXPECT_TRUE(external_manager->GetErrorsForTesting().empty());
+  external_install_manager()->UpdateExternalExtensionAlert();
+  EXPECT_FALSE(
+      external_install_manager()->has_currently_visible_install_alert());
+  EXPECT_TRUE(external_install_manager()->GetErrorsForTesting().empty());
 }
 
 TEST_F(ExtensionServiceTest, InstallBlocklistedExtension) {
@@ -8035,7 +8091,7 @@ TEST_F(ExtensionServiceTest, InstallBlocklistedExtension) {
   TestExtensionRegistryObserver observer(ExtensionRegistry::Get(profile()));
   // Installation should be allowed but the extension should never have been
   // loaded and it should be blocklisted in prefs.
-  service()->OnExtensionInstalled(
+  registrar()->OnExtensionInstalled(
       extension.get(), syncer::StringOrdinal(),
       (kInstallFlagIsBlocklistedForMalware | kInstallFlagInstallImmediately));
   task_environment()->RunUntilIdle();
@@ -8047,10 +8103,8 @@ TEST_F(ExtensionServiceTest, InstallBlocklistedExtension) {
   EXPECT_FALSE(registry()->enabled_extensions().Contains(id));
   EXPECT_TRUE(registry()->blocklisted_extensions().Contains(id));
 
-  EXPECT_TRUE(blocklist_prefs::IsExtensionBlocklisted(
-      id, ExtensionPrefs::Get(profile())));
-  EXPECT_TRUE(
-      ExtensionPrefs::Get(profile())->IsBlocklistedExtensionAcknowledged(id));
+  EXPECT_TRUE(blocklist_prefs::IsExtensionBlocklisted(id, prefs()));
+  EXPECT_TRUE(prefs()->IsBlocklistedExtensionAcknowledged(id));
 }
 
 // Test that we won't allow enabling a blocklisted extension.
@@ -8068,15 +8122,13 @@ TEST_F(ExtensionServiceTest, CannotEnableBlocklistedExtension) {
   EXPECT_FALSE(registry()->enabled_extensions().Contains(id));
   EXPECT_FALSE(registry()->disabled_extensions().Contains(id));
   EXPECT_TRUE(registry()->blocklisted_extensions().Contains(id));
-  EXPECT_TRUE(blocklist_prefs::IsExtensionBlocklisted(
-      id, ExtensionPrefs::Get(profile())));
+  EXPECT_TRUE(blocklist_prefs::IsExtensionBlocklisted(id, prefs()));
 
   service()->DisableExtension(id, disable_reason::DISABLE_USER_ACTION);
   EXPECT_FALSE(registry()->enabled_extensions().Contains(id));
   EXPECT_FALSE(registry()->disabled_extensions().Contains(id));
   EXPECT_TRUE(registry()->blocklisted_extensions().Contains(id));
-  EXPECT_TRUE(blocklist_prefs::IsExtensionBlocklisted(
-      id, ExtensionPrefs::Get(profile())));
+  EXPECT_TRUE(blocklist_prefs::IsExtensionBlocklisted(id, prefs()));
 }
 
 // Test that calls to disable Shared Modules do not work.
@@ -8089,8 +8141,8 @@ TEST_F(ExtensionServiceTest, CannotDisableSharedModules) {
           .AddFlags(Extension::FROM_WEBSTORE)
           .Build();
 
-  service()->OnExtensionInstalled(extension.get(), syncer::StringOrdinal(),
-                                  kInstallFlagInstallImmediately);
+  registrar()->OnExtensionInstalled(extension.get(), syncer::StringOrdinal(),
+                                    kInstallFlagInstallImmediately);
 
   ASSERT_TRUE(registry()->enabled_extensions().Contains(extension->id()));
   // Try to disable the extension.
@@ -8111,8 +8163,8 @@ TEST_F(ExtensionServiceTest, UninstallBlocklistedExtension) {
   service()->BlocklistExtensionForTest(id);
   EXPECT_NE(nullptr, registry()->GetInstalledExtension(id));
   std::u16string error;
-  EXPECT_TRUE(service()->UninstallExtension(id, UNINSTALL_REASON_USER_INITIATED,
-                                            nullptr));
+  EXPECT_TRUE(registrar()->UninstallExtension(
+      id, UNINSTALL_REASON_USER_INITIATED, nullptr));
   EXPECT_EQ(nullptr, registry()->GetInstalledExtension(id));
 }
 
@@ -8146,15 +8198,15 @@ TEST_F(ExtensionServiceTest, CorruptExtensionUpdate) {
 
   service()->DisableExtension(id, disable_reason::DISABLE_CORRUPTED);
 
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
   EXPECT_TRUE(registry()->disabled_extensions().Contains(id));
-  EXPECT_TRUE(prefs->HasDisableReason(id, disable_reason::DISABLE_CORRUPTED));
+  EXPECT_TRUE(prefs()->HasDisableReason(id, disable_reason::DISABLE_CORRUPTED));
 
   base::FilePath v2_path = data_dir().AppendASCII("good2.crx");
   UpdateExtension(id, v2_path, ENABLED);
 
   EXPECT_FALSE(registry()->disabled_extensions().Contains(id));
-  EXPECT_FALSE(prefs->HasDisableReason(id, disable_reason::DISABLE_CORRUPTED));
+  EXPECT_FALSE(
+      prefs()->HasDisableReason(id, disable_reason::DISABLE_CORRUPTED));
 }
 
 // Try re-enabling a reloading extension. Regression test for crbug.com/676815.
@@ -8177,7 +8229,7 @@ TEST_F(ExtensionServiceTest, ReloadAndReEnableExtension) {
   // While the extension is reloading, try to re-enable it. This is the flow
   // that could happen if, e.g., the user hit the enable toggle in the
   // chrome://extensions page while it was reloading.
-  service()->GrantPermissionsAndEnableExtension(extension.get());
+  registrar()->GrantPermissionsAndEnableExtension(*extension.get());
   EXPECT_FALSE(registry()->enabled_extensions().Contains(kExtensionId));
 
   // Wait for the reload to complete. This previously crashed (see
@@ -8220,42 +8272,41 @@ TEST_F(ExtensionServiceTest, ReloadSharedModule) {
 // Tests that component extensions that have been migrated can be uninstalled.
 TEST_F(ExtensionServiceTest, UninstallMigratedComponentExtensions) {
   InitializeEmptyExtensionServiceWithTestingPrefs();
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-  ASSERT_TRUE(prefs->ShouldInstallObsoleteComponentExtension(video_player_app));
+  ASSERT_TRUE(
+      prefs()->ShouldInstallObsoleteComponentExtension(video_player_app));
 
   scoped_refptr<const Extension> video_player_extension =
       ExtensionBuilder("video player")
           .SetID(video_player_app)
           .SetLocation(ManifestLocation::kInternal)
           .Build();
-  service()->AddComponentExtension(video_player_extension.get());
+  registrar()->AddComponentExtension(video_player_extension.get());
   ASSERT_TRUE(registry()->enabled_extensions().Contains(video_player_app));
 
   service()->UninstallMigratedExtensionsForTest();
   EXPECT_FALSE(registry()->GetInstalledExtension(video_player_app));
   EXPECT_FALSE(
-      prefs->ShouldInstallObsoleteComponentExtension(video_player_app));
+      prefs()->ShouldInstallObsoleteComponentExtension(video_player_app));
 }
 
 // Tests that component extensions that are not marked as obsolete will not be
 // uninstalled.
 TEST_F(ExtensionServiceTest, UninstallMigratedExtensionsKeepsGoodComponents) {
   InitializeEmptyExtensionServiceWithTestingPrefs();
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
 
   scoped_refptr<const Extension> good_extension =
       ExtensionBuilder("good")
           .SetID(good0)
           .SetLocation(ManifestLocation::kInternal)
           .Build();
-  service()->AddComponentExtension(good_extension.get());
+  registrar()->AddComponentExtension(good_extension.get());
   ASSERT_TRUE(registry()->enabled_extensions().Contains(good0));
 
   service()->UninstallMigratedExtensionsForTest();
   // Because good0 is not a migrated component extension it should still be
   // currently installed, and should continue to be installed in the future.
   EXPECT_TRUE(registry()->GetInstalledExtension(good0));
-  EXPECT_TRUE(prefs->ShouldInstallObsoleteComponentExtension(good0));
+  EXPECT_TRUE(prefs()->ShouldInstallObsoleteComponentExtension(good0));
 }
 
 // Tests that repeat calls to UninstallMigratedExtensions doesn't crash/fail.
@@ -8267,7 +8318,7 @@ TEST_F(ExtensionServiceTest, UninstallMigratedExtensionsMultipleCalls) {
           .SetID(video_player_app)
           .SetLocation(ManifestLocation::kInternal)
           .Build();
-  service()->AddComponentExtension(video_player_extension.get());
+  registrar()->AddComponentExtension(video_player_extension.get());
 
   service()->UninstallMigratedExtensionsForTest();
   service()->UninstallMigratedExtensionsForTest();
@@ -8305,13 +8356,13 @@ TEST_F(ExtensionServiceTest, UserInstalledExtensionThenRequiredByPolicy) {
   // versions?
   provider->UpdateOrAddExtension(good_crx, kVersionStr,
                                  data_dir().AppendASCII("good.crx"));
-  service()->CheckForExternalUpdates();
+  external_provider_manager()->CheckForExternalUpdates();
 
   ExtensionManagement* management =
       ExtensionManagementFactory::GetForBrowserContext(profile());
-  ExtensionManagement::InstallationMode installation_mode =
+  ManagedInstallationMode installation_mode =
       management->GetInstallationMode(extension);
-  EXPECT_EQ(ExtensionManagement::INSTALLATION_FORCED, installation_mode);
+  EXPECT_EQ(ManagedInstallationMode::kForced, installation_mode);
 
   // Reload all extensions.
   service()->ReloadExtensionsForTest();
@@ -8328,9 +8379,8 @@ TEST_F(ExtensionServiceTest, UserInstalledExtensionThenRequiredByPolicy) {
   // EXPECT_FALSE(policy->UserMayModifySettings(extension, nullptr));
 
   EXPECT_TRUE(registry()->enabled_extensions().GetByID(good_crx));
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-  EXPECT_EQ(disable_reason::DISABLE_NONE, prefs->GetDisableReasons(good_crx));
-  EXPECT_FALSE(prefs->IsExtensionDisabled(good_crx));
+  EXPECT_TRUE(prefs()->GetDisableReasons(good_crx).empty());
+  EXPECT_FALSE(prefs()->IsExtensionDisabled(good_crx));
 }
 
 // If the extension is first manually installed by the user, and then added to
@@ -8361,15 +8411,15 @@ TEST_F(ExtensionServiceTest,
 
   ExtensionManagement* management =
       ExtensionManagementFactory::GetForBrowserContext(profile());
-  ExtensionManagement::InstallationMode installation_mode =
+  ManagedInstallationMode installation_mode =
       management->GetInstallationMode(extension);
-  EXPECT_EQ(ExtensionManagement::INSTALLATION_FORCED, installation_mode);
+  EXPECT_EQ(ManagedInstallationMode::kForced, installation_mode);
 
   GURL good_update_url(kGoodUpdateURL);
   ExternalInstallInfoUpdateUrl info(
       good_crx, std::string(), std::move(good_update_url),
       ManifestLocation::kExternalPolicyDownload, Extension::NO_FLAGS, false);
-  service()->OnExternalExtensionUpdateUrlFound(info, true);
+  external_provider_manager()->OnExternalExtensionUpdateUrlFound(info, true);
   base::RunLoop().RunUntilIdle();
 
   extension = registry()->GetInstalledExtension(good_crx);
@@ -8384,9 +8434,8 @@ TEST_F(ExtensionServiceTest,
   EXPECT_EQ(extension->location(), ManifestLocation::kExternalPolicyDownload);
 
   EXPECT_TRUE(registry()->enabled_extensions().GetByID(good_crx));
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
-  EXPECT_EQ(disable_reason::DISABLE_NONE, prefs->GetDisableReasons(good_crx));
-  EXPECT_FALSE(prefs->IsExtensionDisabled(good_crx));
+  EXPECT_TRUE(prefs()->GetDisableReasons(good_crx).empty());
+  EXPECT_FALSE(prefs()->IsExtensionDisabled(good_crx));
 
   // Simulate a chrome process restart.
   service()->ReloadExtensionsForTest();
@@ -8427,16 +8476,15 @@ TEST_F(ExtensionServiceTest, InstallingUnacknowledgedExternalExtension) {
   EXPECT_EQ(ManifestLocation::kExternalPrefDownload, extension->location());
   EXPECT_EQ(version_str, extension->VersionString());
 
-  ExtensionManagement::InstallationMode installation_mode =
+  ManagedInstallationMode installation_mode =
       ExtensionManagementFactory::GetForBrowserContext(profile())
           ->GetInstallationMode(extension);
-  ExtensionPrefs* prefs = ExtensionPrefs::Get(profile());
 
-  EXPECT_EQ(ExtensionManagement::INSTALLATION_RECOMMENDED, installation_mode);
+  EXPECT_EQ(ManagedInstallationMode::kRecommended, installation_mode);
   EXPECT_TRUE(registry()->enabled_extensions().Contains(good_crx));
-  EXPECT_TRUE(prefs->IsExternalExtensionAcknowledged(extension->id()));
-  EXPECT_EQ(disable_reason::DISABLE_NONE, prefs->GetDisableReasons(good_crx));
-  EXPECT_FALSE(prefs->IsExtensionDisabled(good_crx));
+  EXPECT_TRUE(prefs()->IsExternalExtensionAcknowledged(extension->id()));
+  EXPECT_TRUE(prefs()->GetDisableReasons(good_crx).empty());
+  EXPECT_FALSE(prefs()->IsExtensionDisabled(good_crx));
 }
 
 // Regression test for crbug.com/979010.
@@ -8481,7 +8529,7 @@ TEST_F(ExtensionServiceTest, PluginManagerCrash) {
 
   // crbug.com/708230: This will cause OnExtensionUnloaded to be called
   // redundantly for a disabled extension.
-  service()->BlockAllExtensions();
+  registrar()->BlockAllExtensions();
 }
 #endif  // BUILDFLAG(ENABLE_PLUGINS)
 
@@ -8503,7 +8551,7 @@ TEST_F(ExtensionServiceTest, BlockDisabledExtensionNotification) {
   registry()->AddObserver(&observer);
 
   // Block the extension
-  service()->BlockAllExtensions();
+  registrar()->BlockAllExtensions();
 
   // Check that we didn't get unloading notification
   EXPECT_EQ(std::string(), observer.last_extension_unloaded);
@@ -8527,13 +8575,13 @@ TEST_P(ExternalExtensionPriorityTest, PolicyForegroundFetch) {
 
   ExtensionDownloaderTestHelper helper;
   NullExtensionCache extension_cache;
-  service()->updater()->SetExtensionDownloaderForTesting(
-      helper.CreateDownloader());
-  service()->updater()->SetExtensionCacheForTesting(&extension_cache);
-  service()->updater()->Start();
+  ExtensionUpdater* updater = ExtensionUpdater::Get(profile());
+  updater->SetExtensionDownloaderForTesting(helper.CreateDownloader());
+  updater->SetExtensionCacheForTesting(&extension_cache);
+  updater->Start();
 
   GURL update_url(extension_urls::kChromeWebstoreUpdateURL);
-  service()->OnExternalExtensionUpdateUrlFound(
+  external_provider_manager()->OnExternalExtensionUpdateUrlFound(
       ExternalInstallInfoUpdateUrl(all_zero /* extension_id */,
                                    "" /* install_parameter */, update_url,
                                    GetParam() /* download_location */,
@@ -8543,7 +8591,7 @@ TEST_P(ExternalExtensionPriorityTest, PolicyForegroundFetch) {
 
   MockExternalProvider provider(nullptr,
                                 ManifestLocation::kExternalPolicyDownload);
-  service()->OnExternalProviderReady(&provider);
+  external_provider_manager()->OnExternalProviderReady(&provider);
 
   task_environment()->RunUntilIdle();
 
@@ -8558,7 +8606,7 @@ TEST_P(ExternalExtensionPriorityTest, PolicyForegroundFetch) {
                                  "X-Goog-Update-Interactivity"));
 
   // Destroy updater's downloader as it uses |helper|.
-  service()->updater()->SetExtensionDownloaderForTesting(nullptr);
+  updater->SetExtensionDownloaderForTesting(nullptr);
 }
 
 INSTANTIATE_TEST_SUITE_P(

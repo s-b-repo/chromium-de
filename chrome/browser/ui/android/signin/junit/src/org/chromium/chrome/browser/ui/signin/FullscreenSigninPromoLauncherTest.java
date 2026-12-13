@@ -5,6 +5,7 @@
 package org.chromium.chrome.browser.ui.signin;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -13,6 +14,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import android.content.Context;
+import android.content.Intent;
 
 import org.junit.After;
 import org.junit.Assert;
@@ -23,12 +25,10 @@ import org.junit.runner.RunWith;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
-import org.robolectric.RuntimeEnvironment;
 
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
-import org.chromium.base.test.util.JniMocker;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.preferences.Pref;
 import org.chromium.chrome.browser.profiles.Profile;
@@ -37,8 +37,8 @@ import org.chromium.chrome.browser.signin.services.SigninPreferencesManager;
 import org.chromium.chrome.test.AutomotiveContextWrapperTestRule;
 import org.chromium.chrome.test.util.browser.signin.AccountManagerTestRule;
 import org.chromium.components.prefs.PrefService;
-import org.chromium.components.signin.identitymanager.ConsentLevel;
 import org.chromium.components.signin.identitymanager.IdentityManager;
+import org.chromium.components.signin.metrics.SigninAccessPoint;
 import org.chromium.components.signin.test.util.FakeAccountManagerFacade;
 import org.chromium.components.signin.test.util.TestAccounts;
 import org.chromium.components.user_prefs.UserPrefs;
@@ -55,8 +55,6 @@ import java.util.Set;
 public class FullscreenSigninPromoLauncherTest {
     private static final int CURRENT_MAJOR_VERSION = 42;
     @Rule public final MockitoRule mMockitoRule = MockitoJUnit.rule();
-
-    @Rule public final JniMocker mocker = new JniMocker();
 
     private final FakeAccountManagerFacade mFakeAccountManagerFacade =
             spy(new FakeAccountManagerFacade());
@@ -79,12 +77,15 @@ public class FullscreenSigninPromoLauncherTest {
 
     @Mock private Profile mProfile;
 
-    private final Context mContext = RuntimeEnvironment.systemContext;
+    @Mock private Context mContext;
+
+    @Mock private Intent mSigninIntent;
+
     private final SigninPreferencesManager mPrefManager = SigninPreferencesManager.getInstance();
 
     @Before
     public void setUp() {
-        mocker.mock(UserPrefsJni.TEST_HOOKS, mUserPrefsNativeMock);
+        UserPrefsJni.setInstanceForTesting(mUserPrefsNativeMock);
         IdentityServicesProvider.setInstanceForTests(mock(IdentityServicesProvider.class));
         when(IdentityServicesProvider.get().getIdentityManager(mProfile))
                 .thenReturn(mIdentityManagerMock);
@@ -108,7 +109,7 @@ public class FullscreenSigninPromoLauncherTest {
                         mContext, mProfile, mFullscreenSigninLauncherMock, CURRENT_MAJOR_VERSION));
         Assert.assertEquals(38, mPrefManager.getSigninPromoLastShownVersion());
         verify(mFullscreenSigninLauncherMock, never())
-                .launchFullscreenSigninActivityIfAllowed(any(), any(), any());
+                .createFullscreenSigninIntent(any(), any(), any(), anyInt());
     }
 
     @Test
@@ -125,38 +126,31 @@ public class FullscreenSigninPromoLauncherTest {
     @Test
     public void promoVisibleWhenForcingSigninPromoAtStartup() {
         mAccountManagerTestRule.addAccount(TestAccounts.ACCOUNT1);
+        when(mFullscreenSigninLauncherMock.createFullscreenSigninIntent(
+                        eq(mContext), eq(mProfile), any(), eq(SigninAccessPoint.SIGNIN_PROMO)))
+                .thenReturn(mSigninIntent);
+
         Assert.assertTrue(
                 FullscreenSigninPromoLauncher.launchPromoIfNeeded(
                         mContext, mProfile, mFullscreenSigninLauncherMock, CURRENT_MAJOR_VERSION));
-        verify(mFullscreenSigninLauncherMock)
-                .launchFullscreenSigninActivityIfAllowed(eq(mContext), eq(mProfile), any());
+
+        verify(mContext).startActivity(mSigninIntent);
     }
 
     @Test
     @EnableFeatures(ChromeFeatureList.FORCE_STARTUP_SIGNIN_PROMO)
-    public void promoNotShownWhenForcingSigninPromoAtStartupOnAuto() {
+    public void promoShownWhenForcingSigninPromoAtStartupOnAuto() {
         mAutomotiveContextWrapperTestRule.setIsAutomotive(true);
         mAccountManagerTestRule.addAccount(TestAccounts.ACCOUNT1);
+        when(mFullscreenSigninLauncherMock.createFullscreenSigninIntent(
+                        eq(mContext), eq(mProfile), any(), eq(SigninAccessPoint.SIGNIN_PROMO)))
+                .thenReturn(mSigninIntent);
 
-        Assert.assertFalse(
+        Assert.assertTrue(
                 FullscreenSigninPromoLauncher.launchPromoIfNeeded(
                         mContext, mProfile, mFullscreenSigninLauncherMock, CURRENT_MAJOR_VERSION));
-        verify(mFullscreenSigninLauncherMock, never())
-                .launchFullscreenSigninActivityIfAllowed(eq(mContext), eq(mProfile), any());
-    }
 
-    @Test
-    public void whenSignedInAndSyncingShouldReturnFalse() {
-        mAccountManagerTestRule.addAccount(TestAccounts.ACCOUNT1);
-        when(mIdentityManagerMock.getPrimaryAccountInfo(ConsentLevel.SYNC))
-                .thenReturn(TestAccounts.ACCOUNT1);
-        mPrefManager.setSigninPromoLastShownVersion(38);
-        Assert.assertFalse(
-                FullscreenSigninPromoLauncher.launchPromoIfNeeded(
-                        mContext, mProfile, mFullscreenSigninLauncherMock, CURRENT_MAJOR_VERSION));
-        verify(mFakeAccountManagerFacade, never()).getCoreAccountInfos();
-        verify(mFullscreenSigninLauncherMock, never())
-                .launchFullscreenSigninActivityIfAllowed(any(), any(), any());
+        verify(mContext).startActivity(mSigninIntent);
     }
 
     @Test
@@ -170,7 +164,7 @@ public class FullscreenSigninPromoLauncherTest {
                         mContext, mProfile, mFullscreenSigninLauncherMock, CURRENT_MAJOR_VERSION));
         verify(mFakeAccountManagerFacade, never()).getCoreAccountInfos();
         verify(mFullscreenSigninLauncherMock, never())
-                .launchFullscreenSigninActivityIfAllowed(any(), any(), any());
+                .createFullscreenSigninIntent(any(), any(), any(), anyInt());
     }
 
     @Test
@@ -182,7 +176,7 @@ public class FullscreenSigninPromoLauncherTest {
                         mContext, mProfile, mFullscreenSigninLauncherMock, CURRENT_MAJOR_VERSION));
         verify(mFakeAccountManagerFacade, never()).getCoreAccountInfos();
         verify(mFullscreenSigninLauncherMock, never())
-                .launchFullscreenSigninActivityIfAllowed(any(), any(), any());
+                .createFullscreenSigninIntent(any(), any(), any(), anyInt());
     }
 
     @Test
@@ -193,7 +187,7 @@ public class FullscreenSigninPromoLauncherTest {
                         mContext, mProfile, mFullscreenSigninLauncherMock, CURRENT_MAJOR_VERSION));
         verify(mFakeAccountManagerFacade).getCoreAccountInfos();
         verify(mFullscreenSigninLauncherMock, never())
-                .launchFullscreenSigninActivityIfAllowed(any(), any(), any());
+                .createFullscreenSigninIntent(any(), any(), any(), anyInt());
     }
 
     @Test
@@ -203,12 +197,16 @@ public class FullscreenSigninPromoLauncherTest {
                         TestAccounts.ACCOUNT1.getEmail()))
                 .thenReturn(TestAccounts.ACCOUNT1);
         mPrefManager.setSigninPromoLastShownVersion(40);
+        when(mFullscreenSigninLauncherMock.createFullscreenSigninIntent(
+                        eq(mContext), eq(mProfile), any(), eq(SigninAccessPoint.SIGNIN_PROMO)))
+                .thenReturn(mSigninIntent);
+
         // Old implementation hasn't been storing account list
         Assert.assertTrue(
                 FullscreenSigninPromoLauncher.launchPromoIfNeeded(
                         mContext, mProfile, mFullscreenSigninLauncherMock, CURRENT_MAJOR_VERSION));
-        verify(mFullscreenSigninLauncherMock)
-                .launchFullscreenSigninActivityIfAllowed(eq(mContext), eq(mProfile), any());
+
+        verify(mContext).startActivity(mSigninIntent);
         Assert.assertEquals(CURRENT_MAJOR_VERSION, mPrefManager.getSigninPromoLastShownVersion());
         Assert.assertArrayEquals(
                 mPrefManager.getSigninPromoLastAccountEmails().toArray(),
@@ -228,26 +226,30 @@ public class FullscreenSigninPromoLauncherTest {
                 FullscreenSigninPromoLauncher.launchPromoIfNeeded(
                         mContext, mProfile, mFullscreenSigninLauncherMock, CURRENT_MAJOR_VERSION));
         verify(mFullscreenSigninLauncherMock, never())
-                .launchFullscreenSigninActivityIfAllowed(eq(mContext), eq(mProfile), any());
+                .createFullscreenSigninIntent(
+                        eq(mContext), eq(mProfile), any(), eq(SigninAccessPoint.SIGNIN_PROMO));
         Assert.assertEquals(40, mPrefManager.getSigninPromoLastShownVersion());
         Assert.assertEquals(null, mPrefManager.getSigninPromoLastAccountEmails());
     }
 
     @Test
     public void whenHasNewAccountShouldReturnTrue() {
-        mAccountManagerTestRule.addAccount(AccountManagerTestRule.AADC_ADULT_ACCOUNT);
+        mAccountManagerTestRule.addAccount(TestAccounts.AADC_ADULT_ACCOUNT);
         when(mIdentityManagerMock.findExtendedAccountInfoByEmailAddress(
-                        AccountManagerTestRule.AADC_ADULT_ACCOUNT.getEmail()))
-                .thenReturn(AccountManagerTestRule.AADC_ADULT_ACCOUNT);
+                        TestAccounts.AADC_ADULT_ACCOUNT.getEmail()))
+                .thenReturn(TestAccounts.AADC_ADULT_ACCOUNT);
         mAccountManagerTestRule.addAccount(TestAccounts.ACCOUNT2);
         mPrefManager.setSigninPromoLastShownVersion(40);
         mPrefManager.setSigninPromoLastAccountEmails(Set.of(TestAccounts.ACCOUNT1.getEmail()));
+        when(mFullscreenSigninLauncherMock.createFullscreenSigninIntent(
+                        eq(mContext), eq(mProfile), any(), eq(SigninAccessPoint.SIGNIN_PROMO)))
+                .thenReturn(mSigninIntent);
 
         Assert.assertTrue(
                 FullscreenSigninPromoLauncher.launchPromoIfNeeded(
                         mContext, mProfile, mFullscreenSigninLauncherMock, CURRENT_MAJOR_VERSION));
-        verify(mFullscreenSigninLauncherMock)
-                .launchFullscreenSigninActivityIfAllowed(eq(mContext), eq(mProfile), any());
+
+        verify(mContext).startActivity(mSigninIntent);
         Assert.assertEquals(CURRENT_MAJOR_VERSION, mPrefManager.getSigninPromoLastShownVersion());
         Assert.assertEquals(2, mPrefManager.getSigninPromoLastAccountEmails().size());
     }
@@ -255,10 +257,10 @@ public class FullscreenSigninPromoLauncherTest {
     @Test
     public void whenHasNewAccountOnAutoShouldReturnFalse() {
         mAutomotiveContextWrapperTestRule.setIsAutomotive(true);
-        mAccountManagerTestRule.addAccount(AccountManagerTestRule.AADC_ADULT_ACCOUNT);
+        mAccountManagerTestRule.addAccount(TestAccounts.AADC_ADULT_ACCOUNT);
         when(mIdentityManagerMock.findExtendedAccountInfoByEmailAddress(
-                        AccountManagerTestRule.AADC_ADULT_ACCOUNT.getEmail()))
-                .thenReturn(AccountManagerTestRule.AADC_ADULT_ACCOUNT);
+                        TestAccounts.AADC_ADULT_ACCOUNT.getEmail()))
+                .thenReturn(TestAccounts.AADC_ADULT_ACCOUNT);
         mAccountManagerTestRule.addAccount(TestAccounts.ACCOUNT2);
         mPrefManager.setSigninPromoLastShownVersion(40);
         mPrefManager.setSigninPromoLastAccountEmails(Set.of(TestAccounts.ACCOUNT1.getEmail()));
@@ -267,7 +269,8 @@ public class FullscreenSigninPromoLauncherTest {
                 FullscreenSigninPromoLauncher.launchPromoIfNeeded(
                         mContext, mProfile, mFullscreenSigninLauncherMock, CURRENT_MAJOR_VERSION));
         verify(mFullscreenSigninLauncherMock, never())
-                .launchFullscreenSigninActivityIfAllowed(eq(mContext), eq(mProfile), any());
+                .createFullscreenSigninIntent(
+                        eq(mContext), eq(mProfile), any(), eq(SigninAccessPoint.SIGNIN_PROMO));
         Assert.assertEquals(40, mPrefManager.getSigninPromoLastShownVersion());
         Assert.assertArrayEquals(
                 new String[] {TestAccounts.ACCOUNT1.getEmail()},
@@ -284,7 +287,7 @@ public class FullscreenSigninPromoLauncherTest {
                         mContext, mProfile, mFullscreenSigninLauncherMock, CURRENT_MAJOR_VERSION));
         verify(mFakeAccountManagerFacade).getCoreAccountInfos();
         verify(mFullscreenSigninLauncherMock, never())
-                .launchFullscreenSigninActivityIfAllowed(any(), any(), any());
+                .createFullscreenSigninIntent(any(), any(), any(), anyInt());
         Assert.assertEquals(40, mPrefManager.getSigninPromoLastShownVersion());
         Assert.assertArrayEquals(
                 mPrefManager.getSigninPromoLastAccountEmails().toArray(),
@@ -302,8 +305,33 @@ public class FullscreenSigninPromoLauncherTest {
                         mContext, mProfile, mFullscreenSigninLauncherMock, CURRENT_MAJOR_VERSION));
         verify(mFakeAccountManagerFacade).getCoreAccountInfos();
         verify(mFullscreenSigninLauncherMock, never())
-                .launchFullscreenSigninActivityIfAllowed(any(), any(), any());
+                .createFullscreenSigninIntent(any(), any(), any(), anyInt());
         Assert.assertEquals(40, mPrefManager.getSigninPromoLastShownVersion());
         Assert.assertEquals(2, mPrefManager.getSigninPromoLastAccountEmails().size());
+    }
+
+    /**
+     * Tests that the upgrade promo doesn't record "promo shown" preferences when the related
+     * sign-in flow fails to launch, as the user will not see any UI in this case. The failure can
+     * occur (a null intent is returned by SigninAndHistorySyncActivityLauncher) due to multiple
+     * reasons: e.g. sign-in is disabled, the user is signed-in but can't opt-in to history sync, or
+     * the user is signed-in but declined history sync too recently. See {@link
+     * SigninAndHistorySyncActivityLauncherImpl#canStartSigninAndHistorySyncOrShowError}
+     */
+    @Test
+    public void testSigninFlowFailsToLaunch() {
+        mAccountManagerTestRule.addAccount(TestAccounts.ACCOUNT1);
+        mPrefManager.setSigninPromoLastShownVersion(10);
+        when(mFullscreenSigninLauncherMock.createFullscreenSigninIntent(
+                        eq(mContext), eq(mProfile), any(), eq(SigninAccessPoint.SIGNIN_PROMO)))
+                .thenReturn(null);
+
+        Assert.assertFalse(
+                FullscreenSigninPromoLauncher.launchPromoIfNeeded(
+                        mContext, mProfile, mFullscreenSigninLauncherMock, CURRENT_MAJOR_VERSION));
+
+        verify(mContext, never()).startActivity(any());
+        Assert.assertEquals(10, mPrefManager.getSigninPromoLastShownVersion());
+        Assert.assertEquals(null, mPrefManager.getSigninPromoLastAccountEmails());
     }
 }

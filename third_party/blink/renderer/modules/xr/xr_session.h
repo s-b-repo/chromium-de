@@ -18,6 +18,7 @@
 #include "third_party/blink/renderer/bindings/core/v8/script_promise.h"
 #include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
 #include "third_party/blink/renderer/bindings/modules/v8/v8_xr_depth_data_format.h"
+#include "third_party/blink/renderer/bindings/modules/v8/v8_xr_depth_type.h"
 #include "third_party/blink/renderer/bindings/modules/v8/v8_xr_depth_usage.h"
 #include "third_party/blink/renderer/bindings/modules/v8/v8_xr_environment_blend_mode.h"
 #include "third_party/blink/renderer/bindings/modules/v8/v8_xr_image_tracking_score.h"
@@ -31,7 +32,7 @@
 #include "third_party/blink/renderer/modules/xr/xr_graphics_binding.h"
 #include "third_party/blink/renderer/modules/xr/xr_input_source.h"
 #include "third_party/blink/renderer/modules/xr/xr_input_source_array.h"
-#include "third_party/blink/renderer/modules/xr/xr_layer_mailbox_manager.h"
+#include "third_party/blink/renderer/modules/xr/xr_layer_shared_image_manager.h"
 #include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_map.h"
 #include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_set.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
@@ -153,7 +154,9 @@ class XRSession final : public EventTarget,
   }
   V8XRVisibilityState visibilityState() const;
   std::optional<float> frameRate() const { return std::nullopt; }
-  DOMFloat32Array* supportedFrameRates() const { return nullptr; }
+  NotShared<DOMFloat32Array> supportedFrameRates() const {
+    return NotShared<DOMFloat32Array>();
+  }
   XRRenderState* renderState() const { return render_state_.Get(); }
 
   // ARCore by default returns textures in RGBA half-float HDR format and no
@@ -191,6 +194,7 @@ class XRSession final : public EventTarget,
   std::optional<V8XRDepthUsage> depthUsage(ExceptionState& exception_state);
   std::optional<V8XRDepthDataFormat> depthDataFormat(
       ExceptionState& exception_state);
+  std::optional<V8XRDepthType> depthType(ExceptionState& exception_state);
 
   ScriptPromise<IDLUndefined> updateTargetFrameRate(float rate,
                                                     ExceptionState&);
@@ -297,12 +301,15 @@ class XRSession final : public EventTarget,
   const AtomicString& InterfaceName() const override;
 
   void OnFocusChanged();
-  void OnFrame(
-      double timestamp,
-      const std::optional<gpu::MailboxHolder>& output_mailbox_holder,
-      const std::optional<gpu::MailboxHolder>& camera_image_mailbox_holder);
+  void OnFrame(double timestamp,
+               scoped_refptr<gpu::ClientSharedImage> output_shared_image,
+               const gpu::SyncToken& output_sync_token,
+               scoped_refptr<gpu::ClientSharedImage> camera_image_shared_image,
+               const gpu::SyncToken& camera_image_sync_token);
 
   const HeapVector<Member<XRViewData>>& views();
+
+  XRViewData* ViewDataForEye(device::mojom::blink::XREye eye);
 
   void AddTransientInputSource(XRInputSource* input_source);
   void RemoveTransientInputSource(XRInputSource* input_source);
@@ -411,8 +418,8 @@ class XRSession final : public EventTarget,
   uint64_t GetTraceId() const { return trace_id_; }
   base::TimeDelta TakeAnimationFrameTimerAverage();
 
-  const XRLayerMailboxManager& LayerMailboxManager() {
-    return layer_mailbox_manager_;
+  const XRLayerSharedImageManager& LayerSharedImageManager() {
+    return layer_shared_image_manager_;
   }
 
   uint32_t GetNextLayerId() { return ++last_layer_id_; }
@@ -515,6 +522,7 @@ class XRSession final : public EventTarget,
   device::mojom::blink::XRSessionDeviceConfigPtr device_config_;
   V8XRDepthUsage::Enum depth_usage_;
   V8XRDepthDataFormat::Enum depth_data_format_;
+  std::optional<V8XRDepthType::Enum> depth_type_;
 
   Member<XRLightProbe> world_light_probe_;
   HeapVector<Member<XRRenderStateInit>> pending_render_state_;
@@ -624,6 +632,9 @@ class XRSession final : public EventTarget,
   // Viewer pose in mojo space.
   std::unique_ptr<gfx::Transform> mojo_from_viewer_;
 
+  // Location of the floor in mojo space.
+  std::optional<gfx::Transform> mojo_from_floor_;
+
   bool pending_frame_ = false;
   bool resolving_frame_ = false;
   bool frames_throttled_ = false;
@@ -659,7 +670,7 @@ class XRSession final : public EventTarget,
 
   AverageTimer page_animation_frame_timer_;
 
-  XRLayerMailboxManager layer_mailbox_manager_;
+  XRLayerSharedImageManager layer_shared_image_manager_;
 };
 
 }  // namespace blink

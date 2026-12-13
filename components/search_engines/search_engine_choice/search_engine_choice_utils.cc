@@ -16,14 +16,16 @@
 #include "base/metrics/histogram_functions.h"
 #include "base/metrics/user_metrics.h"
 #include "base/strings/stringprintf.h"
+#include "base/types/expected.h"
 #include "base/values.h"
 #include "base/version.h"
+#include "base/version_info/version_info.h"
 #include "build/branding_buildflags.h"
 #include "components/country_codes/country_codes.h"
 #include "components/policy/core/common/policy_service.h"
 #include "components/policy/policy_constants.h"
 #include "components/prefs/pref_service.h"
-#include "components/search_engines/eea_countries_ids.h"
+#include "components/search_engines/choice_made_location.h"
 #include "components/search_engines/search_engine_type.h"
 #include "components/search_engines/search_engines_pref_names.h"
 #include "components/search_engines/search_engines_switches.h"
@@ -39,6 +41,8 @@
 #include "components/grit/components_scaled_resources.h"  // nogncheck
 #include "ui/resources/grit/ui_resources.h"               // nogncheck
 #endif
+
+using ::country_codes::CountryId;
 
 namespace search_engines {
 
@@ -57,7 +61,7 @@ constexpr char kDisplayStateSelectedEngineIndexKey[] = "selected_engine_index";
 
 ChoiceScreenDisplayState::ChoiceScreenDisplayState(
     std::vector<SearchEngineType> search_engines,
-    int country_id,
+    CountryId country_id,
     std::optional<int> selected_engine_index)
     : search_engines(std::move(search_engines)),
       selected_engine_index(selected_engine_index),
@@ -71,7 +75,7 @@ ChoiceScreenDisplayState::~ChoiceScreenDisplayState() = default;
 base::Value::Dict ChoiceScreenDisplayState::ToDict() const {
   auto dict = base::Value::Dict();
 
-  dict.Set(kDisplayStateCountryIdKey, country_id);
+  dict.Set(kDisplayStateCountryIdKey, country_id.Serialize());
 
   base::Value::List* search_engines_array =
       dict.EnsureList(kDisplayStateSearchEnginesKey);
@@ -90,8 +94,12 @@ base::Value::Dict ChoiceScreenDisplayState::ToDict() const {
 // static
 std::optional<ChoiceScreenDisplayState> ChoiceScreenDisplayState::FromDict(
     const base::Value::Dict& dict) {
-  std::optional<int> parsed_country_id =
+  std::optional<int> parsed_country_code =
       dict.FindInt(kDisplayStateCountryIdKey);
+  std::optional<CountryId> parsed_country_id;
+  if (parsed_country_code.has_value()) {
+    parsed_country_id = CountryId::Deserialize(parsed_country_code.value());
+  }
   const base::Value::List* parsed_search_engines =
       dict.FindList(kDisplayStateSearchEnginesKey);
   std::optional<int> parsed_selected_engine_index =
@@ -125,7 +133,7 @@ std::optional<ChoiceScreenDisplayState> ChoiceScreenDisplayState::FromDict(
 
 ChoiceScreenData::ChoiceScreenData(
     TemplateURL::OwnedTemplateURLVector owned_template_urls,
-    int country_id,
+    CountryId country_id,
     const SearchTermsData& search_terms_data)
     : search_engines_(std::move(owned_template_urls)),
       display_state_(ChoiceScreenDisplayState(
@@ -137,14 +145,6 @@ ChoiceScreenData::ChoiceScreenData(
           country_id)) {}
 
 ChoiceScreenData::~ChoiceScreenData() = default;
-
-bool IsEeaChoiceCountry(int country_id) {
-  // Consider the search engine list command line country override as an EEA
-  // region country to display the search engine choice screen.
-  return HasSearchEngineCountryListOverride()
-             ? true
-             : kEeaChoiceCountriesIds.contains(country_id);
-}
 
 void RecordChoiceScreenProfileInitCondition(
     SearchEngineChoiceScreenConditions condition) {
@@ -171,10 +171,17 @@ void RecordChoiceScreenEvent(SearchEngineChoiceScreenEvents event) {
   }
 }
 
-void RecordChoiceScreenDefaultSearchProviderType(SearchEngineType engine_type) {
+void RecordChoiceScreenDefaultSearchProviderType(
+    SearchEngineType engine_type,
+    ChoiceMadeLocation choice_location) {
   base::UmaHistogramEnumeration(
       kSearchEngineChoiceScreenDefaultSearchEngineTypeHistogram, engine_type,
       SEARCH_ENGINE_MAX);
+  if (choice_location == ChoiceMadeLocation::kChoiceScreen) {
+    base::UmaHistogramEnumeration(
+        kSearchEngineChoiceScreenDefaultSearchEngineType2Histogram, engine_type,
+        SEARCH_ENGINE_MAX);
+  }
 }
 
 void RecordChoiceScreenSelectedIndex(int selected_engine_index) {
@@ -203,13 +210,8 @@ void RecordChoiceScreenPositions(
   }
 }
 
-void RecordUnexpectedSearchProvider(const TemplateURLData& data) {
-  base::UmaHistogramSparse(kSearchEngineChoiceUnexpectedIdHistogram,
-                           data.prepopulate_id);
-}
-
 void WipeSearchEngineChoicePrefs(PrefService& profile_prefs,
-                                 WipeSearchEngineChoiceReason reason) {
+                                 SearchEngineChoiceWipeReason reason) {
   base::UmaHistogramEnumeration(kSearchEngineChoiceWipeReasonHistogram, reason);
   profile_prefs.ClearPref(
       prefs::kDefaultSearchProviderChoiceScreenCompletionTimestamp);
@@ -224,34 +226,59 @@ void WipeSearchEngineChoicePrefs(PrefService& profile_prefs,
 #endif
 }
 
-std::optional<SearchEngineCountryOverride> GetSearchEngineCountryOverride() {
-  base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
-  if (!command_line->HasSwitch(switches::kSearchEngineChoiceCountry)) {
+base::expected<ChoiceCompletionMetadata, ChoiceCompletionMetadata::ParseError>
+GetChoiceCompletionMetadata(const PrefService& prefs) {
+  if (!prefs.HasPrefPath(
+          prefs::kDefaultSearchProviderChoiceScreenCompletionVersion)) {
+    return base::unexpected(
+        prefs.HasPrefPath(
+            prefs::kDefaultSearchProviderChoiceScreenCompletionTimestamp)
+            ? ChoiceCompletionMetadata::ParseError::kMissingVersion
+            : ChoiceCompletionMetadata::ParseError::kAbsent);
+  }
+
+  base::Version version(prefs.GetString(
+      prefs::kDefaultSearchProviderChoiceScreenCompletionVersion));
+  if (!version.IsValid() ||
+      version.components().size() !=
+          version_info::GetVersion().components().size()) {
+    return base::unexpected(
+        ChoiceCompletionMetadata::ParseError::kInvalidVersion);
+  }
+
+  // Note: Other error conditions don't have dedicated handling, so we log all
+  // of them as `kOther`.
+
+  base::Time timestamp =
+      base::Time::FromDeltaSinceWindowsEpoch(base::Seconds(prefs.GetInt64(
+          prefs::kDefaultSearchProviderChoiceScreenCompletionTimestamp)));
+
+  if (timestamp.is_null()) {
+    return base::unexpected(ChoiceCompletionMetadata::ParseError::kOther);
+  }
+
+  return ChoiceCompletionMetadata{
+      .timestamp = timestamp,
+      .version = version,
+  };
+}
+
+void SetChoiceCompletionMetadata(PrefService& prefs,
+                                 ChoiceCompletionMetadata metadata) {
+  prefs.SetInt64(prefs::kDefaultSearchProviderChoiceScreenCompletionTimestamp,
+                 metadata.timestamp.ToDeltaSinceWindowsEpoch().InSeconds());
+  prefs.SetString(prefs::kDefaultSearchProviderChoiceScreenCompletionVersion,
+                  metadata.version.GetString());
+}
+
+std::optional<base::Time> GetChoiceScreenCompletionTimestamp(
+    PrefService& prefs) {
+  auto metadata = GetChoiceCompletionMetadata(prefs);
+  if (!metadata.has_value()) {
     return std::nullopt;
   }
 
-  std::string country_id =
-      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
-          switches::kSearchEngineChoiceCountry);
-
-  if (country_id == switches::kDefaultListCountryOverride) {
-    return SearchEngineCountryListOverride::kEeaDefault;
-  }
-  if (country_id == switches::kEeaListCountryOverride) {
-    return SearchEngineCountryListOverride::kEeaAll;
-  }
-  return country_codes::CountryStringToCountryID(country_id);
-}
-
-bool HasSearchEngineCountryListOverride() {
-  std::optional<SearchEngineCountryOverride> country_override =
-      GetSearchEngineCountryOverride();
-  if (!country_override.has_value()) {
-    return false;
-  }
-
-  return absl::holds_alternative<SearchEngineCountryListOverride>(
-      country_override.value());
+  return metadata->timestamp;
 }
 
 #if !BUILDFLAG(IS_ANDROID)
@@ -276,6 +303,6 @@ int GetIconResourceId(const std::u16string& engine_keyword) {
   return iterator == kSearchEngineResourceIdMap.cend() ? -1 : iterator->second;
 }
 
-#endif
+#endif  // !BUILDFLAG(IS_ANDROID)
 
 }  // namespace search_engines

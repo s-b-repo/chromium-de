@@ -10,6 +10,7 @@
 #ifndef THIRD_PARTY_BLINK_RENDERER_PLATFORM_FONTS_SHAPING_GLYPH_DATA_H_
 #define THIRD_PARTY_BLINK_RENDERER_PLATFORM_FONTS_SHAPING_GLYPH_DATA_H_
 
+#include "base/containers/span.h"
 #include "third_party/blink/renderer/platform/geometry/layout_unit.h"
 #include "third_party/blink/renderer/platform/wtf/allocator/allocator.h"
 #include "third_party/blink/renderer/platform/wtf/assertions.h"
@@ -17,8 +18,14 @@
 
 namespace blink {
 
+enum class SafeToBreak : uint8_t { kSafe = 0, kUnsafe = 1 };
+
+inline bool IsSafeToBreak(SafeToBreak value) {
+  return value == SafeToBreak::kSafe;
+}
+
 // Because glyph offsets are often zero, particularly for Latin runs, we hold it
-// in |ShapeResult::RunInfo::GlyphDataCollection::offsets_| for reducing memory
+// in |ShapeResultRun::GlyphDataCollection::offsets_| for reducing memory
 // usage.
 struct HarfBuzzRunGlyphData {
   DISALLOW_NEW();
@@ -35,12 +42,22 @@ struct HarfBuzzRunGlyphData {
   HarfBuzzRunGlyphData() = default;
   HarfBuzzRunGlyphData(unsigned glyph,
                        unsigned character_index,
-                       bool safe_to_break_before,
+                       SafeToBreak safe_to_break_before,
                        TextRunLayoutUnit advance)
       : glyph(glyph),
         character_index(character_index),
-        safe_to_break_before(safe_to_break_before),
+        unsafe_to_break_before(static_cast<bool>(safe_to_break_before)),
         advance(advance) {}
+
+  SafeToBreak SafeToBreakBefore() const {
+    return static_cast<SafeToBreak>(unsafe_to_break_before);
+  }
+  bool IsSafeToBreakBefore() const {
+    return blink::IsSafeToBreak(SafeToBreakBefore());
+  }
+  void SetSafeToBreakBefore(SafeToBreak value) {
+    unsafe_to_break_before = static_cast<bool>(value);
+  }
 
   void SetAdvance(TextRunLayoutUnit value) { advance = value; }
   void AddAdvance(TextRunLayoutUnit value) { advance += value; }
@@ -56,7 +73,7 @@ struct HarfBuzzRunGlyphData {
   // |String|, it is the index of UTF16 code unit, and it is always at the
   // HarfBuzz cluster boundary.
   unsigned character_index : kCharacterIndexBits;
-  unsigned safe_to_break_before : 1;
+  unsigned unsafe_to_break_before : 1;
 
   TextRunLayoutUnit advance;
 };
@@ -67,15 +84,40 @@ using GlyphOffset = gfx::Vector2dF;
 // Represents a range of HarfBuzzRunGlyphData. |begin| and |end| follow the
 // iterator pattern; i.e., |begin| is lower or equal to |end| in the address
 // space regardless of LTR/RTL. |begin| is inclusive, |end| is exclusive.
-struct GlyphDataRange {
+class GlyphDataRange {
+ public:
+  GlyphDataRange() = default;
+  GlyphDataRange(const HarfBuzzRunGlyphData* begin,
+                 const HarfBuzzRunGlyphData* end,
+                 const GlyphOffset* offsets)
+      : begin_(begin), end_(end), offsets_(offsets) {}
+
   GlyphDataRange FindGlyphDataRange(bool is_rtl,
                                     unsigned start_character_index,
                                     unsigned end_character_index) const;
-  unsigned size() const { return static_cast<unsigned>(end - begin); }
 
-  const HarfBuzzRunGlyphData* begin = nullptr;
-  const HarfBuzzRunGlyphData* end = nullptr;
-  const GlyphOffset* offsets = nullptr;
+  unsigned size() const { return static_cast<unsigned>(end_ - begin_); }
+  bool IsEmpty() const { return begin_ == end_; }
+
+  base::span<const HarfBuzzRunGlyphData> Glyphs() const {
+    return base::span{begin_, end_};
+  }
+
+  using const_iterator = const HarfBuzzRunGlyphData*;
+  const_iterator begin() const { return begin_; }
+  const_iterator end() const { return end_; }
+
+  bool HasOffsets() const { return offsets_; }
+  base::span<const GlyphOffset> Offsets() const {
+    return HasOffsets() ? base::span{offsets_, size()}
+                        : base::span<const GlyphOffset>{};
+  }
+  const GlyphOffset* Offset() const { return offsets_; }
+
+ private:
+  const HarfBuzzRunGlyphData* begin_ = nullptr;
+  const HarfBuzzRunGlyphData* end_ = nullptr;
+  const GlyphOffset* offsets_ = nullptr;
 };
 
 // Find the range of HarfBuzzRunGlyphData for the specified character index
@@ -90,22 +132,22 @@ inline GlyphDataRange GlyphDataRange::FindGlyphDataRange(
   };
   if (!is_rtl) {
     const HarfBuzzRunGlyphData* start_glyph =
-        std::lower_bound(begin, end, start_character_index, comparer);
-    if (start_glyph == end) [[unlikely]] {
+        std::lower_bound(begin(), end(), start_character_index, comparer);
+    if (start_glyph == end()) [[unlikely]] {
       return GlyphDataRange();
     }
     const HarfBuzzRunGlyphData* end_glyph =
-        std::lower_bound(start_glyph, end, end_character_index, comparer);
-    if (offsets) {
-      return {start_glyph, end_glyph, offsets + (start_glyph - begin)};
+        std::lower_bound(start_glyph, end(), end_character_index, comparer);
+    if (HasOffsets()) {
+      return {start_glyph, end_glyph, Offset() + (start_glyph - begin())};
     }
     return {start_glyph, end_glyph, nullptr};
   }
 
   // RTL needs to use reverse iterators because there maybe multiple glyphs
   // for a character, and we want to find the first one in the logical order.
-  const auto rbegin = std::reverse_iterator<const HarfBuzzRunGlyphData*>(end);
-  const auto rend = std::reverse_iterator<const HarfBuzzRunGlyphData*>(begin);
+  const auto rbegin = std::reverse_iterator<const HarfBuzzRunGlyphData*>(end());
+  const auto rend = std::reverse_iterator<const HarfBuzzRunGlyphData*>(begin());
   const auto start_glyph_it =
       std::lower_bound(rbegin, rend, start_character_index, comparer);
   if (start_glyph_it == rend) [[unlikely]] {
@@ -117,8 +159,8 @@ inline GlyphDataRange GlyphDataRange::FindGlyphDataRange(
   // inclusive and |end| exclusive.
   const HarfBuzzRunGlyphData* start_glyph = &*end_glyph_it + 1;
   const HarfBuzzRunGlyphData* end_glyph = &*start_glyph_it + 1;
-  if (offsets) {
-    return {start_glyph, end_glyph, offsets + (start_glyph - begin)};
+  if (HasOffsets()) {
+    return {start_glyph, end_glyph, Offset() + (start_glyph - begin())};
   }
   return {start_glyph, end_glyph, nullptr};
 }
@@ -126,6 +168,8 @@ inline GlyphDataRange GlyphDataRange::FindGlyphDataRange(
 // A array of glyph offsets. If all offsets are zero, we don't allocate
 // storage for reducing memory usage.
 class GlyphOffsetArray final {
+  DISALLOW_NEW();
+
  public:
   explicit GlyphOffsetArray(unsigned size) : size_(size) {}
 
@@ -183,11 +227,11 @@ class GlyphOffsetArray final {
 
   void CopyFromRange(const GlyphDataRange& range) {
     CHECK_EQ(range.size(), size());
-    if (!range.offsets || range.size() == 0) {
+    if (!range.HasOffsets() || range.IsEmpty()) {
       storage_.reset();
       return;
     }
-    std::copy(range.offsets, range.offsets + range.size(), AllocateStorage());
+    std::ranges::copy(range.Offsets(), AllocateStorage());
   }
 
   GlyphOffset* GetStorage() const { return storage_.get(); }
@@ -269,12 +313,15 @@ struct GlyphOffsetArray::iterator<true> final {
   }
 
   // The constructor for ShapeResultView
-  explicit iterator(const GlyphDataRange& range) : pointer(range.offsets) {
+  explicit iterator(const GlyphDataRange& range) : pointer(range.Offset()) {
     DCHECK(pointer);
   }
 
   GlyphOffset operator*() const { return *pointer; }
   void operator++() { ++pointer; }
+  void operator+=(ptrdiff_t s) { pointer += s; }
+
+  GlyphOffset operator[](size_t i) const { return pointer[i]; }
 
   const GlyphOffset* pointer;
 };
@@ -285,9 +332,31 @@ struct GlyphOffsetArray::iterator<false> final {
   explicit iterator(const GlyphOffsetArray& array) {
     DCHECK(!array.HasStorage());
   }
-  explicit iterator(const GlyphDataRange& range) { DCHECK(!range.offsets); }
+  explicit iterator(const GlyphDataRange& range) {
+    DCHECK(!range.HasOffsets());
+  }
   GlyphOffset operator*() const { return GlyphOffset(); }
   void operator++() {}
+  void operator+=(ptrdiff_t) {}
+  GlyphOffset operator[](size_t) const { return GlyphOffset(); }
+};
+
+struct GlyphIndexResult {
+  STACK_ALLOCATED();
+
+ public:
+  // The total number of characters of runs_[0..run_index - 1].
+  unsigned characters_on_left_runs = 0;
+
+  // Those are the left and right character indexes of the group of glyphs
+  // that were selected by OffsetForPosition.
+  unsigned left_character_index = 0;
+  unsigned right_character_index = 0;
+
+  // The glyph origin of the glyph.
+  float origin_x = 0;
+  // The advance of the glyph.
+  float advance = 0;
 };
 
 }  // namespace blink

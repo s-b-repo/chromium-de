@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/config/chromeos/ui_mode.gni")
+import("//components/supervised_user/buildflags.gni")
 import("//extensions/buildflags/buildflags.gni")
 
 assert(is_win || is_mac || is_linux || is_chromeos || is_android)
@@ -45,6 +45,8 @@ source_set("sync") {
     "sync_service_factory.h",
     "sync_startup_tracker.cc",
     "sync_startup_tracker.h",
+    "sync_ui_util.cc",
+    "sync_ui_util.h",
     "user_event_service_factory.cc",
     "user_event_service_factory.h",
   ]
@@ -55,6 +57,7 @@ source_set("sync") {
     "//chrome/browser:browser_public_dependencies",
     "//chrome/browser/profiles:profile",
     "//components/browser_sync",
+    "//components/collaboration/public",
     "//components/favicon/core",
     "//components/keyed_service/core",
     "//components/prefs",
@@ -115,8 +118,6 @@ source_set("sync") {
     "//components/spellcheck:buildflags",
     "//components/spellcheck/browser",
     "//components/strings:components_strings_grit",
-    "//components/supervised_user/core/browser",
-    "//components/supervised_user/core/common",
     "//components/sync_bookmarks",
     "//components/sync_user_events",
     "//components/user_manager",
@@ -131,6 +132,13 @@ source_set("sync") {
 
   if (enable_extensions) {
     deps += [ "//chrome/browser/web_applications" ]
+  }
+
+  if (enable_supervised_users) {
+    deps += [
+      "//components/supervised_user/core/browser",
+      "//components/supervised_user/core/common",
+    ]
   }
 
   if (is_android) {
@@ -153,14 +161,13 @@ source_set("sync") {
       "glue/extension_setting_data_type_controller.h",
       "sessions/browser_list_router_helper.cc",
       "sessions/browser_list_router_helper.h",
-      "sync_ui_util.cc",
-      "sync_ui_util.h",
     ]
     public_deps += [
       "//chrome/browser/ui:browser_list",
       "//chrome/browser/ui/tabs:tab_strip_model_observer",
     ]
     deps += [
+      "//chrome/browser/accessibility/tree_fixing:prefs",
       "//chrome/browser/themes",
       "//chrome/browser/ui/tabs:tab_strip",
       "//chrome/browser/web_applications",
@@ -175,7 +182,7 @@ source_set("sync") {
       ]
     }
   }
-  if (is_chromeos_ash) {
+  if (is_chromeos) {
     sources += [
       "desk_sync_service_factory.cc",
       "desk_sync_service_factory.h",
@@ -183,7 +190,6 @@ source_set("sync") {
       "wifi_configuration_sync_service_factory.h",
     ]
     deps += [
-      "//ash/components/arc:arc_base_utils",
       "//ash/constants",
       "//ash/public/cpp",
       "//chrome/browser/ash/app_list",
@@ -191,9 +197,8 @@ source_set("sync") {
       "//chrome/browser/ash/arc",
       "//chrome/browser/ash/arc:arc_util",
       "//chrome/browser/ash/arc/tracing",
-      "//chrome/browser/ash/crosapi:browser_util",
       "//chrome/browser/ash/floating_sso",
-      "//chrome/browser/ash/floating_workspace",
+      "//chrome/browser/ash/floating_workspace:utils",
       "//chrome/browser/ash/guest_os",
       "//chrome/browser/ash/login/session",
       "//chrome/browser/ash/printing",
@@ -203,13 +208,13 @@ source_set("sync") {
       "//chromeos/ash/components/network",
       "//chromeos/ash/components/sync_wifi",
       "//chromeos/ash/components/tether",
+      "//chromeos/ash/experiences/arc:arc_base_utils",
       "//components/desks_storage",
       "//ui/events/ash",
     ]
     allow_circular_includes_from = [
       "//chrome/browser/ash/app_list",
       "//chrome/browser/ash/app_list/arc",
-      "//chrome/browser/ash/floating_workspace",
       "//chrome/browser/ash/login/session",
     ]
   }

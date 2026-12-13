@@ -26,6 +26,7 @@
 #include "components/safe_browsing/core/browser/verdict_cache_manager.h"
 #include "components/safe_browsing/core/common/features.h"
 #include "components/safe_browsing/core/common/utils.h"
+#include "components/signin/public/identity_manager/identity_manager.h"
 #include "google_apis/google_api_keys.h"
 #include "net/base/url_util.h"
 
@@ -55,8 +56,7 @@ bool IsSecuritySensitiveVerdict(
     case LoginReputationClientResponse::PHISHING:
       return true;
   }
-  NOTREACHED_IN_MIGRATION() << "Unexpected verdict_type: " << verdict_type;
-  return false;
+  NOTREACHED() << "Unexpected verdict_type: " << verdict_type;
 }
 
 // Log security sensitive event if required.
@@ -310,8 +310,7 @@ PasswordProtectionServiceBase::GetPasswordProtectionReusedPasswordType(
     case PasswordType::PASSWORD_TYPE_COUNT:
       break;
   }
-  NOTREACHED_IN_MIGRATION();
-  return PasswordReuseEvent::REUSED_PASSWORD_TYPE_UNKNOWN;
+  NOTREACHED();
 }
 
 ReusedPasswordAccountType
@@ -360,8 +359,7 @@ PasswordProtectionServiceBase::GetPasswordProtectionReusedPasswordAccountType(
           ReusedPasswordAccountType::UNKNOWN);
       return reused_password_account_type;
   }
-  NOTREACHED_IN_MIGRATION();
-  return reused_password_account_type;
+  NOTREACHED();
 }
 
 // static
@@ -399,8 +397,7 @@ bool PasswordProtectionServiceBase::IsSupportedPasswordTypeForPinging(
     case PasswordType::PASSWORD_TYPE_COUNT:
       return false;
   }
-  NOTREACHED_IN_MIGRATION();
-  return false;
+  NOTREACHED();
 }
 
 bool PasswordProtectionServiceBase::IsSupportedPasswordTypeForModalWarning(

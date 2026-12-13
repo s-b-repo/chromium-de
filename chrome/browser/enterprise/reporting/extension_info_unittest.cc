@@ -134,7 +134,7 @@ TEST_F(ExtensionInfoTest, ExtensionDisabled) {
 
 TEST_F(ExtensionInfoTest, ExtensionTerminated) {
   auto extension = BuildExtension();
-  service()->TerminateExtension(kId);
+  registrar()->TerminateExtension(kId);
 
   em::ChromeUserProfileInfo info;
   AppendExtensionInfoIntoProfileReport(profile(), &info);
@@ -146,7 +146,7 @@ TEST_F(ExtensionInfoTest, ExtensionTerminated) {
 
 TEST_F(ExtensionInfoTest, ExtensionBlocked) {
   auto extension = BuildExtension();
-  service()->BlockAllExtensions();
+  registrar()->BlockAllExtensions();
 
   em::ChromeUserProfileInfo info;
   AppendExtensionInfoIntoProfileReport(profile(), &info);

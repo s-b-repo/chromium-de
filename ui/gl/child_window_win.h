@@ -28,7 +28,7 @@ class GL_EXPORT ChildWindowWin {
 
   ~ChildWindowWin();
 
-  void Initialize();
+  void Initialize(bool remove_redirection_bitmap);
   HWND window() const { return window_; }
 
   void Resize(const gfx::Size& size);
@@ -37,9 +37,6 @@ class GL_EXPORT ChildWindowWin {
 
  private:
   class ChildWindowThread;
-
-  // The window owner thread.
-  scoped_refptr<ChildWindowThread> thread_;
 
   HWND window_ = nullptr;
   // The window is initially created with this parent window. We need to keep it
