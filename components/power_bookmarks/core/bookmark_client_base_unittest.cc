@@ -59,9 +59,11 @@ class TestBookmarkClientImpl : public BookmarkClientBase {
       const std::string& metadata_str,
       const base::RepeatingClosure& schedule_save_closure) override {}
 
-  void DecodeAccountBookmarkSyncMetadata(
+  DecodeAccountBookmarkSyncMetadataResult DecodeAccountBookmarkSyncMetadata(
       const std::string& metadata_str,
-      const base::RepeatingClosure& schedule_save_closure) override {}
+      const base::RepeatingClosure& schedule_save_closure) override {
+    return DecodeAccountBookmarkSyncMetadataResult::kSuccess;
+  }
 
   void OnBookmarkNodeRemovedUndoable(
       const bookmarks::BookmarkNode* parent,
@@ -274,8 +276,8 @@ TEST_F(BookmarkClientBaseTest, SuggestedFolder_ExplicitSave) {
   // Save another bookmark to the suggested folder explicitly, even though the
   // system wouldn't normally suggest it.
   const GURL normal_bookmark_url1 = GURL("http://example.com/normal_1");
-  bookmarks::AddIfNotBookmarked(model(), normal_bookmark_url1, u"bookmark 1",
-                                suggested_folder);
+  model()->AddNewURL(suggested_folder, suggested_folder->children().size(),
+                     u"bookmark 1", normal_bookmark_url1);
   node = model()->GetMostRecentlyAddedUserNodeForURL(normal_bookmark_url1);
   ASSERT_EQ(node->parent(), suggested_folder);
 

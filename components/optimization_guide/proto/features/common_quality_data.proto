@@ -159,6 +159,7 @@ message AXRelativeBounds {
   repeated float transform = 6;
 }
 
+// Next ID: 11
 message PageContext {
   // The URL of the page that the form is on.
   string url = 1;
@@ -176,55 +177,305 @@ message PageContext {
   // The offset of the focused element into the |inner_text|.
   uint64 inner_text_offset = 5;
 
+  // The text passages of the page. Those passages are the result of the
+  // HtmlChunker algorithm implemented in Chrome (used by the History Search
+  // feature). See
+  // https://github.com/google/labs-prototypes/tree/main/seeds/chunker-python
+  repeated string page_passages = 9;
+
   // A base64 encoded PNG of the tab screenshot.
   string tab_screenshot = 6;
+
+  // The base64 encoded PDF representation of the page.
+  string pdf_data = 7;
+
+  // The page content represented as a tree of semantic chunks and (in the
+  // future) annotated with additional information about the page.
+  AnnotatedPageContent annotated_page_content = 8;
 }
 
-message FormData {
-  // The name by which autofill knows this form. This is generally either the
-  // name attribute or the id_attribute value, which-ever is non-empty with
-  // priority given to the name_attribute.
+// The page content represented as a tree of semantic chunks and (in the
+// future) annotated with additional information about the page.
+// Next ID: 6
+message AnnotatedPageContent {
+  AnnotatedPageContentVersion version = 1;
+
+  ContentNode root_node = 2;
+
+  // The data for the main frame of the page.
+  FrameData main_frame_data = 3;
+
+  // The interaction information for the page--the subtree represented by the
+  // AnnotatedPageContent. This is for top-level interactions, such as the mouse
+  // position and focused element, for which there can only be one unique value
+  // for the entire page. Includes interaction information for the main frame
+  // and embedded iframes.
+  PageInteractionInfo page_interaction_info = 4;
+
+  // The rect of the viewport for the tab. i.e., screenshot dimensions.
+  // Dimensions are in captured pixels.
+  BoundingRect viewport_geometry = 5;
+}
+
+// The ContentNode tree is a sparse representation of the DOM tree for a web
+// page, i.e., not every DOM node generates a ContentNode. For example, a `div`
+// used only for styling or layout the subtree will not generate a ContentNode.
+//
+// The ContentNode is roughly 1:1 with a DOM node but there are exceptions:
+//
+// - Some DOM nodes can generate multiple ContentNodes. For example, a
+//   `::before` pseudo-element would have text and image ContentNodes for it's
+//   content specified in CSS.
+//
+// - A form with `<input type="image">` will have ContentNodes for the input
+//   element and it's image.
+//
+// - We currently don't coalesce text content from multiple DOM nodes into a
+//   single ContentNode but that maybe added in the future.
+//
+// Note: The ContentNode tree including content from all embedded iframes.
+// Next ID: 3
+message ContentNode {
+  // Note: CONTENT_ATTRIBUTE_TEXT and CONTENT_ATTRIBUTE_IMAGE are leaf nodes
+  // which don't have any children nodes.
+  repeated ContentNode children_nodes = 1;
+
+  ContentAttributes content_attributes = 2;
+}
+
+// Next ID: 24
+message ContentAttributes {
+  oneof content_data {
+    // Only set if attribute_type is CONTENT_ATTRIBUTE_TEXT.
+    TextInfo text_data = 10;
+
+    // Only set if attribute_type is CONTENT_ATTRIBUTE_IMAGE.
+    ImageInfo image_data = 11;
+
+    // Only set if attribute_type is CONTENT_ATTRIBUTE_SVG.
+    SVGData svg_data = 23;
+
+    // Only set if attribute_type is CONTENT_ATTRIBUTE_ANCHOR.
+    AnchorData anchor_data = 14;
+
+    // Only set if attribute_type is CONTENT_ATTRIBUTE_FORM.
+    FormInfo form_data = 19;
+
+    // Only set if attribute_type is CONTENT_ATTRIBUTE_FORM_CONTROL.
+    FormControlData form_control_data = 20;
+
+    // Only set if attribute_type is CONTENT_ATTRIBUTE_TABLE.
+    TableData table_data = 8;
+
+    // Only set if attribute_type is CONTENT_ATTRIBUTE_IFRAME.
+    IframeData iframe_data = 9;
+
+    // Only set if attribute_type is CONTENT_ATTRIBUTE_TABLE_ROW.
+    TableRowData table_row_data = 13;
+  }
+
+  // If this content node has the content of an entire subtree, this is the ID
+  // of the common ancestor of all the nodes in the subtree.
+  int32 common_ancestor_dom_node_id = 2;
+
+  ContentAttributeType attribute_type = 3;
+
+  // This is the geometry of the common_ancestor_dom_node_id.
+  Geometry geometry = 4;
+
+  // The interaction information for the content node. This information is only
+  // computed for proto version
+  // ANNOTATED_PAGE_CONTENT_VERSION_ONLY_ACTIONABLE_ELEMENTS_1_0.
+  //
+  // Unless otherwise specified, all nodes are selectable.
+  InteractionInfo interaction_info = 21;
+
+  // These can come from the aria role, the html tag, or are assumed from some
+  // properties of the page.
+  repeated AnnotatedRole annotated_roles = 15;
+
+  // A text "label" for the content node, e.g. for a "Submit" button this would
+  // be "Submit".
+  string label = 16;
+
+  reserved 5, 6, 7, 17, 18, 1, 22;
+}
+
+// The geometry of the content, in the page coordinate system.
+// Next ID: 6
+// NOTE: If `visual_bounding_box` is empty, i.e., the content is offscreen and
+// it's in an iframe, the `outer_bounding_box` may be incorrect. See crbug.com/384996050
+// for details.
+message Geometry {
+  // The bounding box of the content node, in the page coordinate system. This
+  // roughly corresponds to the element's local box used for hit testing.
+  BoundingRect outer_bounding_box = 1;
+
+  // Denotes which subset of this node is visible, in the page coordinate
+  // system. If the content is offscreen, this field will be empty.
+  BoundingRect visible_bounding_box = 2;
+
+  // Whether the content node is fixed or sticky position. This may suggest
+  // that the node is a header, footer, or sidebar.
+  bool is_fixed_or_sticky_position = 3;
+
+  reserved 4, 5;
+}
+
+message BoundingRect {
+  int32 x = 1;
+
+  int32 y = 2;
+
+  int32 width = 3;
+
+  int32 height = 4;
+}
+
+// The interaction information for the content node. This indicates whether the
+// node is interactive and what type of interaction it supports.
+// Next ID: 12
+message InteractionInfo {
+  // Whether the content node can scroll in the x direction.
+  bool scrolls_overflow_x = 1;
+
+  // Whether the content node can scroll in the y direction.
+  bool scrolls_overflow_y = 2;
+
+  // Whether the content node is selectable.
+  bool is_selectable = 3;
+
+  // Whether the content node is editable; i.e. whether the user can type into
+  // it. This refers to the text actually being editable, not whether the
+  // content node is a text field.
+  bool is_editable = 4;
+
+  // Whether the content node can be resized. This is relevant for scroll
+  // containers and iframes which have the CSS resize behavior.
+  bool can_resize_horizontal = 5;
+
+  bool can_resize_vertical = 6;
+
+  // Whether the content node is focusable.
+  bool is_focusable = 7;
+
+  // Whether the content node is draggable.
+  bool is_draggable = 9;
+
+  // Whether the content node is clickable. This checks for whether the node is
+  // a clickable control (e.g. form control elements) or has activation
+  // behavior. It also checks for whether the node has a click handler.
+  bool is_clickable = 10;
+
+  // If this is a label node associated with an input node using `for`, provides
+  // the DOM node ID of the input node. This will match the
+  // `common_ancestor_dom_node_id` of the ContentNode of the input node, if it
+  // exists.
+  //
+  // Note: The label may be an ancestor of the input node.
+  int32 for_dom_node_id = 11;
+
+  reserved 8;
+}
+
+// Next ID: 5
+message TextInfo {
+  string text_content = 1;
+
+  TextStyle text_style = 3;
+
+  reserved 2, 4;
+}
+
+// Next ID: 5
+message TextStyle {
+  // A crude approximation of text size. The default is M. An ML model doesn't
+  // need to know the precise size of the text; it just needs to know whether
+  // it's relatively small or large. The default is M.
+  TextSize text_size = 1;
+
+  // Whether the text has inline semantics that denote emphasis. For example:
+  // bold, italics, underline, super/subscript, etc. An ML model doesn't need
+  // to know which specific semantic was used; only that the website author
+  // chose to emphasize the text in some way. The default is false.
+  bool has_emphasis = 2;
+
+  // The color of the text in RGBA format.
+  uint32 color = 3;
+}
+
+// Information about the image. In the future, this may include a pixmap.
+// Next ID: 5
+message ImageInfo {
+  string image_caption = 2;
+
+  // DEPRECATED: Provides the URL for this image if available. For example,
+  // data: URLs for inline images will be skipped.
+  string source_url = 3;
+
+  // Provides the source origin for the image.
+  SecurityOrigin security_origin = 4;
+
+  reserved 1;
+}
+
+// The source origin for the web content in AnnotatedPageContent. This maps to
+// the origin concept in the spec: https://url.spec.whatwg.org/#origin.
+//
+// This is distinct from URLs. There are cases where the URL for a Document,
+// example about:blank, is different from the origin that the Document's data
+// should be attributed to.
+//
+// Next ID: 3
+message SecurityOrigin {
+  // Whether the origin is opaque.
+  bool opaque = 1;
+
+  // The raw value of the origin. It is set to the nonce for opaque origins and
+  // scheme-host-port string for non-opaque origins.
+  string value = 2;
+}
+
+message SVGData {
+  // The inner text for the SVG subtree.
+  string inner_text = 1;
+}
+
+message AnchorData {
+  string url = 1;
+
+  // The relationship between the linked URL and the current document.
+  repeated AnchorRel rel = 2;
+}
+
+message FormInfo {
+  // The of the form.
   string form_name = 1;
-
-  // The fields contained in this form.
-  repeated FormFieldData fields = 2;
 }
 
-message FormFieldData {
+// Next ID: 8
+message FormControlData {
   // The name for the field.
   string field_name = 1;
 
-  // The label for the field.
-  string field_label = 2;
-
   // The value of the field.
-  string field_value = 3;
-
-  // Whether the field is visible.
-  bool is_visible = 4;
-
-  // Whether the field is focusable.
-  bool is_focusable = 5;
+  string field_value = 2;
 
   // The type of control for this form field.
-  FormControlType form_control_type = 6;
+  FormControlType form_control_type = 3;
 
   // The options for a select field, if applicable.
-  repeated SelectOption select_options = 7;
+  repeated SelectOption select_options = 4;
 
-  // The placeholder text for the field.
-  string placeholder = 8;
+  // The placeholder text for the field. This is only applicable to text fields.
+  string placeholder = 5;
 
-  // The AX node ID of the form control for this field.
-  int32 form_control_ax_node_id = 9;
+  // Whether the field is checked. This is only applicable to checkbox and radio
+  // button fields.
+  bool is_checked = 6;
 
-  // Whether the field is eligible for filling and importing. This flag does not
-  // take the value of the field into consideration.
-  bool is_eligible = 10;
-
-  // Uniquely identifies the DOM element that this field represents among the
-  // field DOM elements in the same frame.
-  string global_id = 11;
+  // Whether the field is required.
+  bool is_required = 7;
 }
 
 // Represents an option in a select field. See below for example.
@@ -241,6 +492,233 @@ message SelectOption {
   string value = 1;
 
   string text = 2;
+
+  // Whether the option is selected.
+  // Not set for FormsAI purposes, but used in PCA.
+  bool is_selected = 3;
+}
+
+message TableData {
+  // The name of the table, coming from the caption.
+  string table_name = 1;
+
+  reserved 2, 3, 4;
+}
+
+message IframeData {
+  // DEPRECATED in favor of Security Origin in FrameData.
+  // The URL of the iframe.
+  string url = 1;
+
+  FrameData frame_data = 3;
+
+  // Indicates whether the iframe is likely to be an ad frame. This is set for
+  // both the root ad frame and its descendants.
+  bool likely_ad_frame = 2;
+}
+
+// The data for a frame in the web page. This is the common data structure for
+// both the root frame and embedded iframes.
+// Next ID: 8
+message FrameData {
+  // The security origin of the frame.
+  SecurityOrigin security_origin = 1;
+
+  // Interaction information for the frame.
+  FrameInteractionInfo frame_interaction_info = 2;
+
+  // Identifies the document in a frame.
+  DocumentIdentifier document_identifier = 3;
+
+  // The URL of the frame.
+  string url = 4;
+
+  // The title of the frame.
+  string title = 5;
+
+  // Information about paid content in the frame.  Only set
+  // if paid content was checked.
+  PaidContentMetadata paid_content_metadata = 6;
+
+  // The ordered list of DOM nodes which are eligible for hit testing in the
+  // viewport. This list is ordered back-to-front, i.e., in the given list :
+  // [0, 1], node 1 draws on top of node 0.
+  //
+  // Each frame provides its own list of hit test nodes. Since all content
+  // within a frame is rendered as a single layer, nodes behind the iframe in
+  // the embedder draw behind all nodes inside the iframe (similar for nodes on
+  // top of the iframe node).
+  //
+  // The set of nodes in this list may or may not generate a ContentNode:
+  // 1. If a node is not eligible for hit testing, for example with
+  //    `pointer-events: none`, it won't be in this list but could generate a
+  //    ContentNode.
+  // 2. If a node is eligible for hit testing and is in the viewport, but
+  //    isn't actionable or satisfies any other criteria for generating a
+  //    ContentNode, it will still be in this list.
+  repeated HitTestNode hit_test_nodes = 7;
+}
+
+// The interaction information for the frame. This is for interactions that
+// are specific to the frame, such as the current selection.
+// Next ID: 2
+message FrameInteractionInfo {
+  // The current selection.
+  Selection selection = 1;
+}
+
+// Represents a selection in the page. This is a frame-level concept.
+message Selection {
+  // The content node ID of the start node. Note that this could be the same as
+  // the end node ID. This node is always before or equal to the end node.
+  int32 start_node_id = 1;
+
+  // The character offset of the start of the selection from the start of the
+  // text contained in start node.
+  int32 start_offset = 2;
+
+  // The content node ID of the end node. Note that this could be the same as
+  // the start node ID. This node is always after or equal to the start node.
+  int32 end_node_id = 3;
+
+  // The character offset of the end of the selection from the start of the
+  // text contained in end node.
+  int32 end_offset = 4;
+
+  // The selected text.
+  string selected_text = 5;
+}
+
+// Directs the action to a specific Document in a frame in Chrome.
+// Next ID: 3
+message DocumentIdentifier {
+  // A unique identifier for the frame that is not stable across APC
+  // calls/pages. Caller can map these to a client side frame id.
+  string serialized_token = 1;
+}
+
+// Metadata about paid content in the frame.
+// Next ID: 2
+message PaidContentMetadata {
+  // Whether the frame contains paid content.
+  bool contains_paid_content = 1;
+}
+
+// Represents a DOM node which is eligible for hit testing.
+message HitTestNode {
+  // The ID to uniquely identify this node. If the DOM node generates a
+  // ContentNode, this ID is consisted with the ContentNode's ID.
+  int32 dom_node_id = 1;
+
+  // Denotes which subset of this node is visible, in the page coordinate
+  // system.
+  // Note: We currently provide the smallest axis aligned bounding box that
+  // contains this node's hit testable area. A future improvement could be to
+  // provide a quad.
+  BoundingRect visible_bounding_box = 2;
+}
+
+message TableRowData {
+  TableRowType type = 1;
+}
+
+// Represents the interaction information for the page. This is for top-level
+// interactions, such as the mouse position and focused element, for which
+// there can only be one unique value. Includes interaction information for
+// the main frame and embedded iframes.
+// Next ID: 4
+message PageInteractionInfo {
+  // The content node ID of the content node that is currently focused.
+  int32 focused_node_id = 1;
+
+  // The content node ID of the content node that is currently focused by a
+  // screen reader. If this is set, it means that a screen reader is being used.
+  int32 accessibility_focused_node_id = 2;
+
+  // The last known mouse position, in the page coordinate system.
+  Point mouse_position = 3;
+}
+
+message Point {
+  int32 x = 1;
+
+  int32 y = 2;
+}
+
+// Uniquely identifies a DOM elements across all frames.
+message AutofillGlobalId {
+  string frame_token = 1;
+
+  uint64 renderer_id = 2;
+}
+
+message FormData {
+  // The name by which autofill knows this form. This is generally either the
+  // name attribute or the id_attribute value, which-ever is non-empty with
+  // priority given to the name_attribute.
+  string form_name = 1;
+
+  // The fields contained in this form.
+  repeated FormFieldData fields = 2;
+
+  // Only set during data collection, not in prediction requests.
+  AutofillGlobalId global_id = 3;
+
+  // Autofill's internal identifier for the form. Can change when the form
+  // changes dynamically.
+  // Only set during data collection, not in prediction requests.
+  uint64 form_signature = 4;
+}
+
+// Next ID: 14
+message FormFieldData {
+  // The name for the field.
+  string field_name = 1;
+
+  // The label for the field.
+  string field_label = 2;
+
+  string field_value = 3 [deprecated = true];
+
+  bool is_visible = 4 [deprecated = true];
+
+  // Whether the field is focusable.
+  // Only set during data collection, not in prediction requests.
+  bool is_focusable = 5;
+
+  // The type of control for this form field.
+  FormControlType form_control_type = 6;
+
+  // The options for a select field, if applicable.
+  repeated SelectOption select_options = 7;
+
+  // The placeholder text for the field.
+  string placeholder = 8;
+
+  // The AX node ID of the form control for this field.
+  int32 form_control_ax_node_id = 9;
+
+  bool is_eligible = 10 [deprecated = true];
+
+  // Only set during data collection, not in prediction requests.
+  AutofillGlobalId global_id = 11;
+
+  // Autofill's internal identifier for the field. Can change when the form
+  // changes dynamically.
+  // Only set during data collection, not in prediction requests.
+  uint32 field_signature = 12;
+
+  // The text of the elements denoted by the aria-labelledby attribute of field
+  // or the value of its aria-label attribute, with priority given to the
+  // aria-labelledby attribute.
+  // TODO(crbug.com/389631485): The client doesn't set this for model requests at the
+  // moment. But it can and should be used for inference since it is contained
+  // in the metadata pipeline.
+  string aria_label = 13;
+}
+
+message TableRow {
+  repeated ContentNode cells = 1;
 }
 
 message UserAnnotationsEntry {
@@ -295,43 +773,12 @@ message SiteEngagement {
   repeated SiteEngagementEntry entries = 1;
 }
 
-// All the information collected from the browser along with the user input
-// (for features like Compose).
-message BrowserCollectedInformation {
-  // The page context of the page the model is acting on.
-  PageContext page_context = 1;
+// The coordinates of a point.
+// Next ID: 3
+message Coordinate {
+  int32 x = 1;
 
-  // Deprecated, but still sent by older clients. Use page_context instead.
-  string inner_text = 2;
-
-  // Deprecated, but still sent by older clients. Use page_context instead.
-  uint64 inner_text_offset = 3;
-
-  // Custom text that a prototyper can inject into prompts. If the browser
-  // collected information is not sufficient, an early stage prototype can
-  // build a string in Chrome/colab to be used in the prompt. This allows
-  // separation of prompt definition and call specific data.
-  repeated string custom_data = 4;
-
-  // The form to predict values for. It is expected for the values for each
-  // field to be empty.
-  FormData form_data = 5;
-
-  // The current entries in the user annotations database helpful for filling
-  // out this form.
-  repeated UserAnnotationsEntry entries = 6;
-
-  // The ungrouped tabs that are requested to be organized.
-  repeated Tab tabs = 7;
-
-  // The tab that was active at the time the user requested tab organization.
-  int64 active_tab_id = 8;
-
-  // All pre-existing tab groups.
-  repeated TabGroup pre_existing_tab_groups = 9;
-
-  // The site engagement information for the user.
-  SiteEngagement site_engagement = 10;
+  int32 y = 2;
 }
 
 // Selection text affinity, part of the a11y snapshot.
@@ -775,7 +1222,7 @@ enum AXRole {
 }
 
 // AX String attribute enum.
-// Next ID: 42
+// Next ID: 43
 enum AXStringAttribute {
   AX_SA_NONE = 0;
 
@@ -860,6 +1307,8 @@ enum AXStringAttribute {
   AX_SA_ARIACELLROWINDEXTEXT = 40;
 
   AX_SA_DATETIME = 41;
+
+  AX_SA_HTMLINPUTNAME = 42;
 }
 
 // AX Int attribute enum.
@@ -1075,11 +1524,13 @@ enum AXBoolAttribute {
 }
 
 // AX IntList attribute enum.
-// Next ID: 29
+// Next ID: 30
 enum AXIntListAttribute {
   AX_ILA_NONE = 0;
 
   AX_ILA_INDIRECTCHILDIDS = 1;
+
+  AX_ILA_ACTIONSIDS = 29;
 
   AX_ILA_CONTROLSIDS = 2;
 
@@ -1145,12 +1596,101 @@ enum AXStringListAttribute {
 
   AX_SLA_ARIANOTIFICATIONANNOUNCEMENTS = 2;
 
-  AX_SLA_ARIANOTIFICATIONIDS = 3;
+  AX_SLA_ARIANOTIFICATIONTYPES = 3;
+}
+
+// This will be updated when there is a significant change in the parsing logic.
+// Next ID: 3
+enum AnnotatedPageContentVersion {
+  ANNOTATED_PAGE_CONTENT_VERSION_UNKNOWN = 0;
+
+  ANNOTATED_PAGE_CONTENT_VERSION_1_0 = 1;
+
+  ANNOTATED_PAGE_CONTENT_VERSION_ONLY_ACTIONABLE_ELEMENTS_1_0 = 2;
+}
+
+// Indicates the structure of the ContentNode. Suggests which type of
+// content_data will be found in the ContentNode.
+// When adding new types, please also update AIPageContentAttributeType in
+// third_party/blink/public/mojom/content_extraction/ai_page_content.mojom.
+// See crrev.com/c/6072788 for an example.
+// Next ID: 26;
+enum ContentAttributeType {
+  CONTENT_ATTRIBUTE_UNKNOWN = 0;
+
+  CONTENT_ATTRIBUTE_ROOT = 1;
+
+  CONTENT_ATTRIBUTE_CONTAINER = 2;
+
+  CONTENT_ATTRIBUTE_IFRAME = 3;
+
+  // Text chunks.
+  CONTENT_ATTRIBUTE_PARAGRAPH = 4;
+
+  CONTENT_ATTRIBUTE_HEADING = 5;
+
+  CONTENT_ATTRIBUTE_TEXT = 20;
+
+  CONTENT_ATTRIBUTE_ANCHOR = 22;
+
+  // Image chunks.
+  CONTENT_ATTRIBUTE_IMAGE = 9;
+
+  CONTENT_ATTRIBUTE_SVG = 25;
+
+  // Structured chunks.
+  CONTENT_ATTRIBUTE_ORDERED_LIST = 6;
+
+  CONTENT_ATTRIBUTE_UNORDERED_LIST = 7;
+
+  CONTENT_ATTRIBUTE_LIST_ITEM = 23;
+
+  CONTENT_ATTRIBUTE_FORM = 8;
+
+  CONTENT_ATTRIBUTE_FORM_CONTROL = 24;
+
+  CONTENT_ATTRIBUTE_TABLE = 10;
+
+  CONTENT_ATTRIBUTE_TABLE_ROW = 21;
+
+  CONTENT_ATTRIBUTE_TABLE_CELL = 11;
+
+  reserved 12, 13, 14, 15, 16, 17, 18, 19;
+}
+
+// Next ID: 5
+enum TextSize {
+  TEXT_SIZE_M_DEFAULT = 0;
+
+  TEXT_SIZE_XS = 1;
+
+  TEXT_SIZE_S = 2;
+
+  TEXT_SIZE_L = 3;
+
+  TEXT_SIZE_XL = 4;
+}
+
+// The relationship between the linked URL and the current document.
+// https://html.spec.whatwg.org/multipage/links.html#linkTypes
+enum AnchorRel {
+  ANCHOR_REL_UNKNOWN = 0;
+
+  ANCHOR_REL_NO_REFERRER = 1;
+
+  ANCHOR_REL_NO_OPENER = 2;
+
+  ANCHOR_REL_OPENER = 3;
+
+  ANCHOR_REL_PRIVACY_POLICY = 4;
+
+  ANCHOR_REL_TERMS_OF_SERVICE = 5;
 }
 
 // Matches FormControlType in mojo, but off by one, because this list contains
 // an "UNSPECIFIED" value at 0.
 // https://source.chromium.org/chromium/chromium/src/+/main:components/autofill/core/common/mojom/autofill_types.mojom;l=17;drc=105770df485ace262780d95126bb60b1a16ec340;bpv=1;bpt=1
+// Next ID: 34
 enum FormControlType {
   FORM_CONTROL_TYPE_UNSPECIFIED = 0;
 
@@ -1181,6 +1721,97 @@ enum FormControlType {
   FORM_CONTROL_TYPE_SELECT_MULTIPLE = 13;
 
   FORM_CONTROL_TYPE_TEXT_AREA = 15;
+
+  FORM_CONTROL_TYPE_BUTTON_BUTTON = 16;
+
+  FORM_CONTROL_TYPE_BUTTON_SUBMIT = 17;
+
+  FORM_CONTROL_TYPE_BUTTON_RESET = 18;
+
+  FORM_CONTROL_TYPE_BUTTON_POPOVER = 19;
+
+  FORM_CONTROL_TYPE_FIELDSET = 20;
+
+  FORM_CONTROL_TYPE_INPUT_BUTTON = 21;
+
+  FORM_CONTROL_TYPE_INPUT_COLOR = 22;
+
+  FORM_CONTROL_TYPE_INPUT_DATE = 23;
+
+  FORM_CONTROL_TYPE_INPUT_DATETIME_LOCAL = 24;
+
+  FORM_CONTROL_TYPE_INPUT_FILE = 25;
+
+  FORM_CONTROL_TYPE_INPUT_HIDDEN = 26;
+
+  FORM_CONTROL_TYPE_INPUT_IMAGE = 27;
+
+  FORM_CONTROL_TYPE_INPUT_RANGE = 28;
+
+  FORM_CONTROL_TYPE_INPUT_RESET = 29;
+
+  FORM_CONTROL_TYPE_INPUT_SUBMIT = 30;
+
+  FORM_CONTROL_TYPE_INPUT_TIME = 31;
+
+  FORM_CONTROL_TYPE_INPUT_WEEK = 32;
+
+  FORM_CONTROL_TYPE_OUTPUT = 33;
+}
+
+enum TableRowType {
+  TABLE_ROW_TYPE_UNKNOWN = 0;
+
+  TABLE_ROW_TYPE_HEADER = 1;
+
+  TABLE_ROW_TYPE_BODY = 2;
+
+  TABLE_ROW_TYPE_FOOTER = 3;
+}
+
+// Indicates the semantic role of the content. These can come from the aria
+// role, the html tag, or are assumed from some properties of the page.
+// When adding new roles, please also update AIPageContentAnnotatedRole in
+// third_party/blink/public/mojom/content_extraction/ai_page_content.mojom.
+// Next ID: 15
+enum AnnotatedRole {
+  ANNOTATED_ROLE_UNKNOWN = 0;
+
+  // Landmark/section chunks.
+  ANNOTATED_ROLE_HEADER = 5;
+
+  ANNOTATED_ROLE_NAV = 6;
+
+  ANNOTATED_ROLE_SEARCH = 7;
+
+  ANNOTATED_ROLE_MAIN = 8;
+
+  ANNOTATED_ROLE_ARTICLE = 9;
+
+  ANNOTATED_ROLE_SECTION = 10;
+
+  ANNOTATED_ROLE_ASIDE = 11;
+
+  ANNOTATED_ROLE_FOOTER = 12;
+
+  // Indicates that the subtree for this ContentNode is hidden from the user but
+  // accessible via features like find-in-page. See `hidden=until-found` in
+  // https://developer.mozilla.org/en-US/docs/Wecrbug.com/HTML/Global_attributes/hidden
+  // for details.
+  //
+  // Note: This is different from Geometry.visible_bounding_box being empty
+  // which indicates whether the content is offscreen. The visible_bounding_box
+  // for nodes in a hidden subtree may be non-empty, depending on whether the
+  // content would be in the viewport if the user searched for it.
+  ANNOTATED_ROLE_CONTENT_HIDDEN = 13;
+
+  // Indicates that the subtree for this ContentNode contains content marked as
+  // isAccessibleForFree=false by a schema.org CreativeWork declaration, as
+  // described at
+  // https://developers.google.com/search/docs/appearance/structured-data/paywalled-content.
+  ANNOTATED_ROLE_PAID_CONTENT = 14;
+
+  reserved 1 to 4;
 }
 
 // Whether or not status of the model's output is a success (i.e "is good") or

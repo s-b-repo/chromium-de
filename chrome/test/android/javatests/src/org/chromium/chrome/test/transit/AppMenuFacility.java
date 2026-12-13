@@ -10,10 +10,13 @@ import static androidx.test.espresso.matcher.ViewMatchers.withId;
 import static androidx.test.espresso.matcher.ViewMatchers.withText;
 
 import static org.hamcrest.CoreMatchers.allOf;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
 
 import static org.chromium.base.test.transit.ViewSpec.viewSpec;
 
 import android.view.View;
+import android.widget.ListView;
 
 import androidx.annotation.CallSuper;
 import androidx.annotation.IdRes;
@@ -29,15 +32,21 @@ import org.chromium.base.test.transit.Elements;
 import org.chromium.base.test.transit.Facility;
 import org.chromium.base.test.transit.ScrollableFacility;
 import org.chromium.base.test.transit.Station;
-import org.chromium.base.test.transit.ViewSpec;
+import org.chromium.base.test.transit.Transition;
+import org.chromium.base.test.transit.ViewElement;
 import org.chromium.chrome.R;
+import org.chromium.chrome.browser.settings.MainSettings;
+import org.chromium.chrome.browser.ui.appmenu.AppMenuCoordinator;
 import org.chromium.chrome.browser.ui.appmenu.AppMenuItemProperties;
+import org.chromium.chrome.browser.ui.appmenu.AppMenuTestSupport;
 import org.chromium.chrome.test.transit.ntp.IncognitoNewTabPageStation;
 import org.chromium.chrome.test.transit.ntp.RegularNewTabPageStation;
+import org.chromium.chrome.test.transit.quick_delete.QuickDeleteDialogFacility;
 import org.chromium.chrome.test.transit.settings.SettingsStation;
 import org.chromium.ui.modelutil.MVCListAdapter;
 import org.chromium.ui.modelutil.MVCListAdapter.ListItem;
 
+import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.function.Function;
 
@@ -48,6 +57,8 @@ import java.util.function.Function;
  */
 public abstract class AppMenuFacility<HostStationT extends Station<?>>
         extends ScrollableFacility<HostStationT> {
+
+    public ViewElement<ListView> menuListElement;
 
     /** Create a new app menu item stub which throws UnsupportedOperationException if selected. */
     protected Item<Void> declareStubMenuItem(ItemsBuilder items, @IdRes int id) {
@@ -113,7 +124,6 @@ public abstract class AppMenuFacility<HostStationT extends Station<?>>
     }
 
     public static final Matcher<View> MENU_LIST_MATCHER = withId(R.id.app_menu_list);
-    public static final ViewSpec MENU_LIST = viewSpec(MENU_LIST_MATCHER);
 
     public static final @IdRes int NEW_TAB_ID = R.id.new_tab_menu_id;
     public static final @IdRes int NEW_INCOGNITO_TAB_ID = R.id.new_incognito_tab_menu_id;
@@ -125,8 +135,7 @@ public abstract class AppMenuFacility<HostStationT extends Station<?>>
     public static final @IdRes int SHARE_ID = R.id.share_menu_id;
     public static final @IdRes int FIND_IN_PAGE_ID = R.id.find_in_page_id;
     public static final @IdRes int TRANSLATE_ID = R.id.translate_id;
-    public static final @IdRes int ADD_TO_HOME_SCREEN__UNIVERSAL_INSTALL__ID =
-            R.id.universal_install;
+    public static final @IdRes int ADD_TO_HOME_SCREEN_UNIVERSAL_INSTALL_ID = R.id.universal_install;
     public static final @IdRes int OPEN_WEBAPK_ID = R.id.open_webapk_id;
     public static final @IdRes int DESKTOP_SITE_ID = R.id.request_desktop_site_id;
     public static final @IdRes int SETTINGS_ID = R.id.preferences_id;
@@ -135,7 +144,7 @@ public abstract class AppMenuFacility<HostStationT extends Station<?>>
     @CallSuper
     @Override
     public void declareElements(Elements.Builder elements) {
-        elements.declareView(MENU_LIST);
+        menuListElement = elements.declareView(viewSpec(ListView.class, MENU_LIST_MATCHER));
 
         super.declareElements(elements);
     }
@@ -163,9 +172,14 @@ public abstract class AppMenuFacility<HostStationT extends Station<?>>
                 .build();
     }
 
+    /** Default behavior for "Delete browsing data". */
+    protected QuickDeleteDialogFacility createQuickDeleteDialogFacility() {
+        return new QuickDeleteDialogFacility();
+    }
+
     /** Default behavior for "Settings". */
-    protected SettingsStation createSettingsStation() {
-        return new SettingsStation();
+    protected SettingsStation<MainSettings> createSettingsStation() {
+        return new SettingsStation<>(MainSettings.class);
     }
 
     protected static Matcher<View> itemViewMatcher(@IdRes int id) {
@@ -212,4 +226,32 @@ public abstract class AppMenuFacility<HostStationT extends Station<?>>
         mHostStation.exitFacilitySync(
                 this, () -> onView(MENU_LIST_MATCHER).perform(clickBetweenViewAndLeftEdge));
     }
+
+    /** Close the menu programmatically. */
+    public void closeProgrammatically() {
+        mHostStation.exitFacilitySync(
+                this,
+                Transition.runTriggerOnUiThreadOption(),
+                () -> getAppMenuCoordinator().getAppMenuHandler().hideAppMenu());
+    }
+
+    /** Verify that the menu model has the expected menu item ids and nothing beyond them. */
+    public void verifyModelItems(List<Integer> expectedPresentItemIds) {
+        AppMenuCoordinator appMenuCoordinator = getAppMenuCoordinator();
+        for (Integer itemId : expectedPresentItemIds) {
+            assertNotNull(
+                    "Expected item with id "
+                            + mHostStation.getActivity().getResources().getResourceName(itemId),
+                    AppMenuTestSupport.getMenuItemPropertyModel(appMenuCoordinator, itemId));
+        }
+
+        MVCListAdapter.ModelList menuItemsModelList =
+                AppMenuTestSupport.getMenuModelList(appMenuCoordinator);
+        assertEquals(
+                "Menu model has more items than expected",
+                expectedPresentItemIds.size(),
+                menuItemsModelList.size());
+    }
+
+    public abstract AppMenuCoordinator getAppMenuCoordinator();
 }

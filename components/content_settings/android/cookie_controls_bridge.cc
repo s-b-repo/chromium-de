@@ -24,16 +24,18 @@ CookieControlsBridge::CookieControlsBridge(
     JNIEnv* env,
     const JavaParamRef<jobject>& obj,
     const JavaParamRef<jobject>& jweb_contents_android,
-    const JavaParamRef<jobject>& joriginal_browser_context_handle)
+    const JavaParamRef<jobject>& joriginal_browser_context_handle,
+    bool is_incognito_branded)
     : jobject_(obj) {
   UpdateWebContents(env, jweb_contents_android,
-                    joriginal_browser_context_handle);
+                    joriginal_browser_context_handle, is_incognito_branded);
 }
 
 void CookieControlsBridge::UpdateWebContents(
     JNIEnv* env,
     const JavaParamRef<jobject>& jweb_contents_android,
-    const JavaParamRef<jobject>& joriginal_browser_context_handle) {
+    const JavaParamRef<jobject>& joriginal_browser_context_handle,
+    bool is_incognito_branded) {
   content::WebContents* web_contents =
       content::WebContents::FromJavaWebContents(jweb_contents_android);
 
@@ -50,7 +52,8 @@ void CookieControlsBridge::UpdateWebContents(
       original_context ? permissions_client->GetCookieSettings(original_context)
                        : nullptr,
       permissions_client->GetSettingsMap(context),
-      permissions_client->GetTrackingProtectionSettings(context));
+      permissions_client->GetTrackingProtectionSettings(context),
+      is_incognito_branded);
 
   observation_.Observe(controller_.get());
   controller_->Update(web_contents);
@@ -75,16 +78,11 @@ void CookieControlsBridge::OnStatusChanged(
   expiration_ = expiration;
   JNIEnv* env = base::android::AttachCurrentThread();
 
-  ScopedJavaLocalRef<jobject> jfeatures = CreateTpFeaturesList(env);
-  for (auto& feature : features) {
-    CreateTpFeatureAndAddToList(env, jfeatures, feature);
-  }
-
   Java_CookieControlsBridge_onStatusChanged(
       env, jobject_, static_cast<bool>(controls_visible),
       static_cast<bool>(protections_on), static_cast<int>(enforcement_),
       static_cast<int>(blocking_status),
-      expiration.InMillisecondsSinceUnixEpoch(), jfeatures);
+      expiration.InMillisecondsSinceUnixEpoch());
 }
 
 void CookieControlsBridge::OnCookieControlsIconStatusChanged(
@@ -120,22 +118,6 @@ void CookieControlsBridge::OnEntryPointAnimated(JNIEnv* env) {
   controller_->OnEntryPointAnimated();
 }
 
-// static
-ScopedJavaLocalRef<jobject> CookieControlsBridge::CreateTpFeaturesList(
-    JNIEnv* env) {
-  return Java_CookieControlsBridge_createTpFeatureList(env);
-}
-
-// static
-void CookieControlsBridge::CreateTpFeatureAndAddToList(
-    JNIEnv* env,
-    base::android::ScopedJavaLocalRef<jobject> jfeatures,
-    TrackingProtectionFeature feature) {
-  Java_CookieControlsBridge_createTpFeatureAndAddToList(
-      env, jfeatures, static_cast<int>(feature.feature_type),
-      static_cast<int>(feature.enforcement), static_cast<int>(feature.status));
-}
-
 CookieControlsBridge::~CookieControlsBridge() = default;
 
 void CookieControlsBridge::Destroy(JNIEnv* env,
@@ -157,9 +139,11 @@ static jlong JNI_CookieControlsBridge_Init(
     JNIEnv* env,
     const JavaParamRef<jobject>& obj,
     const JavaParamRef<jobject>& jweb_contents_android,
-    const JavaParamRef<jobject>& joriginal_browser_context_handle) {
+    const JavaParamRef<jobject>& joriginal_browser_context_handle,
+    jboolean is_incognito_branded) {
   return reinterpret_cast<intptr_t>(new CookieControlsBridge(
-      env, obj, jweb_contents_android, joriginal_browser_context_handle));
+      env, obj, jweb_contents_android, joriginal_browser_context_handle,
+      is_incognito_branded));
 }
 
 }  // namespace content_settings

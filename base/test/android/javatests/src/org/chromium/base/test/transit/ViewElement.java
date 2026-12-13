@@ -4,25 +4,36 @@
 
 package org.chromium.base.test.transit;
 
+import static org.hamcrest.core.Is.is;
+
 import android.view.View;
 
-import androidx.annotation.Nullable;
+import androidx.test.espresso.Espresso;
+import androidx.test.espresso.ViewAction;
+import androidx.test.espresso.ViewInteraction;
+import androidx.test.espresso.action.ViewActions;
 
 import org.hamcrest.Matcher;
 
 import org.chromium.base.test.transit.ViewConditions.DisplayedCondition;
 import org.chromium.base.test.transit.ViewConditions.NotDisplayedAnymoreCondition;
+import org.chromium.base.test.util.ForgivingClickAction;
+import org.chromium.build.annotations.NullMarked;
+import org.chromium.build.annotations.Nullable;
 
 /**
  * Represents a {@link ViewSpec} added to a {@link ConditionalState}.
  *
- * <p>{@link ViewSpec}s should be declared as constants, while {@link ViewElement}s are
- * created by calling {@link Elements.Builder#declareView(ViewSpec)}.
+ * <p>{@link ViewSpec}s should be declared as constants, while {@link ViewElement}s are created by
+ * calling {@link Elements.Builder#declareView(ViewSpec)}.
  *
  * <p>Generates ENTER and EXIT Conditions for the ConditionalState to ensure the ViewElement is in
  * the right state.
+ *
+ * @param <ViewT> the type of the View.
  */
-public class ViewElement extends Element<View> {
+@NullMarked
+public class ViewElement<ViewT extends View> extends Element<ViewT> {
 
     /**
      * Minimum percentage of the View that needs to be displayed for a ViewElement's enter
@@ -32,10 +43,10 @@ public class ViewElement extends Element<View> {
      */
     public static final int MIN_DISPLAYED_PERCENT = 90;
 
-    private final ViewSpec mViewSpec;
+    private final ViewSpec<ViewT> mViewSpec;
     private final Options mOptions;
 
-    ViewElement(ViewSpec viewSpec, Options options) {
+    ViewElement(ViewSpec<ViewT> viewSpec, Options options) {
         super(
                 "VE/"
                         + (options.mElementId != null
@@ -53,14 +64,32 @@ public class ViewElement extends Element<View> {
     }
 
     @Override
-    public ConditionWithResult<View> createEnterCondition() {
+    public ConditionWithResult<ViewT> createEnterCondition() {
         Matcher<View> viewMatcher = mViewSpec.getViewMatcher();
         DisplayedCondition.Options conditionOptions =
                 DisplayedCondition.newOptions()
                         .withExpectEnabled(mOptions.mExpectEnabled)
+                        .withExpectDisabled(mOptions.mExpectDisabled)
                         .withDisplayingAtLeast(mOptions.mDisplayedPercentageRequired)
+                        .withSettleTimeMs(mOptions.mInitialSettleTimeMs)
                         .build();
-        return new DisplayedCondition(viewMatcher, conditionOptions);
+        return new DisplayedCondition<>(viewMatcher, mViewSpec.getViewClass(), conditionOptions);
+    }
+
+    /**
+     * Create a {@link DisplayedCondition} like the enter Condition, but also waiting for the View
+     * to settle (no changes to its rect coordinates) for 1 second.
+     */
+    public ConditionWithResult<ViewT> createSettleCondition() {
+        Matcher<View> viewMatcher = mViewSpec.getViewMatcher();
+        DisplayedCondition.Options conditionOptions =
+                DisplayedCondition.newOptions()
+                        .withExpectEnabled(mOptions.mExpectEnabled)
+                        .withExpectDisabled(mOptions.mExpectDisabled)
+                        .withDisplayingAtLeast(mOptions.mDisplayedPercentageRequired)
+                        .withSettleTimeMs(1000)
+                        .build();
+        return new DisplayedCondition<>(viewMatcher, mViewSpec.getViewClass(), conditionOptions);
     }
 
     @Override
@@ -72,13 +101,56 @@ public class ViewElement extends Element<View> {
         }
     }
 
+    /** Start an Espresso interaction with this View. */
+    private ViewInteraction onView() {
+        View view = get();
+        return Espresso.onView(is(view));
+    }
+
+    /** Trigger an Espresso action on this View. */
+    public Transition.Trigger performTrigger(ViewAction action) {
+        return () -> onView().perform(action);
+    }
+
+    /**
+     * Trigger an Espresso click on this View.
+     *
+     * <p>Requires it to be >90% displayed.
+     */
+    public Transition.Trigger clickTrigger() {
+        return performTrigger(ViewActions.click());
+    }
+
+    /**
+     * Trigger an Espresso click on this View.
+     *
+     * <p>Does not require the View to be > 90% displayed like {@link #clickTrigger()}.
+     *
+     * <p>TODO(crbug.com/411140394): Rename clickTrigger() to strictClickTrigger() and rename this
+     * to clickTrigger().
+     */
+    public Transition.Trigger forgivingClickTrigger() {
+        return performTrigger(ForgivingClickAction.forgivingClick());
+    }
+
+    /**
+     * Trigger an Espresso long click on this View.
+     *
+     * <p>Requires it to be >90% displayed.
+     */
+    public Transition.Trigger longClickTrigger() {
+        return performTrigger(ViewActions.longClick());
+    }
+
     /** Extra options for declaring ViewElements. */
     public static class Options {
         static final Options DEFAULT = new Options();
         protected boolean mScoped = true;
         protected boolean mExpectEnabled = true;
-        protected String mElementId;
-        protected Integer mDisplayedPercentageRequired = ViewElement.MIN_DISPLAYED_PERCENT;
+        protected boolean mExpectDisabled;
+        protected @Nullable String mElementId;
+        protected int mDisplayedPercentageRequired = ViewElement.MIN_DISPLAYED_PERCENT;
+        protected int mInitialSettleTimeMs;
 
         protected Options() {}
 
@@ -110,6 +182,14 @@ public class ViewElement extends Element<View> {
              */
             public Builder expectDisabled() {
                 mExpectEnabled = false;
+                mExpectDisabled = true;
+                return this;
+            }
+
+            /** Do not expect the View to be necessarily disabled or enabled. */
+            public Builder allowDisabled() {
+                mExpectEnabled = false;
+                mExpectDisabled = false;
                 return this;
             }
 
@@ -120,6 +200,12 @@ public class ViewElement extends Element<View> {
              */
             public Builder displayingAtLeast(int percentage) {
                 mDisplayedPercentageRequired = percentage;
+                return this;
+            }
+
+            /** Waits for the View's rect to stop moving. */
+            public Builder initialSettleTime(int settleTimeMs) {
+                mInitialSettleTimeMs = settleTimeMs;
                 return this;
             }
         }
@@ -138,6 +224,11 @@ public class ViewElement extends Element<View> {
     /** Convenience {@link Options} setting expectDisabled(). */
     public static Options expectDisabledOption() {
         return newOptions().expectDisabled().build();
+    }
+
+    /** Convenience {@link Options} setting allowDisabled(). */
+    public static Options allowDisabledOption() {
+        return newOptions().allowDisabled().build();
     }
 
     /** Convenience {@link Options} setting displayingAtLeast(). */

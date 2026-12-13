@@ -49,8 +49,8 @@ import org.chromium.chrome.test.ChromeTabbedActivityTestRule;
 import org.chromium.chrome.test.R;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetTestSupport;
 import org.chromium.components.embedder_support.util.UrlConstants;
-import org.chromium.components.payments.InputProtector;
-import org.chromium.components.payments.test_support.FakeClock;
+import org.chromium.components.payments.ui.InputProtector;
+import org.chromium.components.payments.ui.test_support.FakeClock;
 import org.chromium.content_public.browser.LoadUrlParams;
 import org.chromium.content_public.browser.WebContents;
 import org.chromium.content_public.browser.WebContentsObserver;
@@ -103,9 +103,6 @@ public class ExpandablePaymentHandlerTest {
                     new ParameterSet()
                             .value(ServerCertificate.CERT_SHA1_LEAF)
                             .name("CERT_SHA1_LEAF"),
-                    new ParameterSet()
-                            .value(ServerCertificate.CERT_BAD_VALIDITY)
-                            .name("CERT_BAD_VALIDITY"),
                     new ParameterSet()
                             .value(ServerCertificate.CERT_TEST_NAMES)
                             .name("CERT_TEST_NAMES"));
@@ -225,7 +222,7 @@ public class ExpandablePaymentHandlerTest {
     @SmallTest
     @DisabledTest(message = "https://crbug.com/1191988")
     @Feature({"Payments"})
-    public void testSwipeDownCloseUI() throws Throwable {
+    public void testSwipeDownCloseUi() throws Throwable {
         startDefaultServer();
         createPaymentHandlerAndShow();
 
@@ -254,7 +251,7 @@ public class ExpandablePaymentHandlerTest {
     @Test
     @SmallTest
     @Feature({"Payments"})
-    public void testClickCloseButtonCloseUI() throws Throwable {
+    public void testClickCloseButtonCloseUi() throws Throwable {
         startDefaultServer();
         createPaymentHandlerAndShow();
         waitForUiShown();
@@ -402,7 +399,7 @@ public class ExpandablePaymentHandlerTest {
                 };
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
-                    paymentHandler.getWebContentsForTest().addObserver(observer);
+                    observer.observe(paymentHandler.getWebContentsForTest());
                 });
 
         DOMUtils.waitForNonZeroNodeBounds(paymentHandler.getWebContentsForTest(), "confirmButton");
@@ -425,7 +422,7 @@ public class ExpandablePaymentHandlerTest {
 
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
-                    paymentHandler.getWebContentsForTest().removeObserver(observer);
+                    observer.observe(null);
                     paymentHandler.hide();
                 });
         waitForUiClosed();

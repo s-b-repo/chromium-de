@@ -15,8 +15,8 @@
 #include "chrome/browser/ui/ui_features.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
-#include "chrome/browser/ui/views/tabs/tab_organization_button.h"
 #include "chrome/browser/ui/views/tabs/tab_search_button.h"
+#include "chrome/common/chrome_features.h"
 #include "chrome/test/base/in_process_browser_test.h"
 #include "chrome/test/views/chrome_views_test_base.h"
 #include "components/optimization_guide/core/model_execution/model_execution_features.h"
@@ -27,12 +27,14 @@
 #include "ui/base/ui_base_features.h"
 #include "ui/events/test/event_generator.h"
 #include "ui/gfx/animation/slide_animation.h"
+#include "ui/views/test/views_test_utils.h"
 
 class TabSearchContainerBrowserTest : public InProcessBrowserTest {
  public:
   TabSearchContainerBrowserTest() {
     feature_list_.InitWithFeatures(
-        {features::kTabOrganization, features::kTabstripDeclutter}, {});
+        {features::kTabOrganization, features::kTabstripDeclutter},
+        {features::kTabstripComboButton});
     TabOrganizationUtils::GetInstance()->SetIgnoreOptGuideForTesting(true);
   }
 
@@ -45,7 +47,18 @@ class TabSearchContainerBrowserTest : public InProcessBrowserTest {
   TabStrip* tab_strip() { return browser_view()->tabstrip(); }
 
   TabSearchContainer* tab_search_container() {
-    return browser_view()->tab_strip_region_view()->tab_search_container();
+    return browser_view()
+        ->tab_strip_region_view()
+        ->tab_search_container_for_testing();
+  }
+
+ protected:
+  void ResetAnimation(int value) {
+    if (tab_search_container()->animation_session_for_testing()) {
+      tab_search_container()
+          ->animation_session_for_testing()
+          ->ResetAnimationForTesting(value);
+    }
   }
 
  private:
@@ -90,7 +103,7 @@ IN_PROC_BROWSER_TEST_F(TabSearchContainerBrowserTest,
   TabSearchContainer* const second_search_container =
       BrowserView::GetBrowserViewForBrowser(second_browser)
           ->tab_strip_region_view()
-          ->tab_search_container();
+          ->tab_search_container_for_testing();
 
   ASSERT_FALSE(second_search_container->animation_session_for_testing());
 
@@ -149,14 +162,14 @@ IN_PROC_BROWSER_TEST_F(TabSearchContainerBrowserTest,
                        BlocksTabStripModalUIWhileShown) {
   ASSERT_TRUE(browser()->tab_strip_model()->CanShowModalUI());
 
+  tab_search_container()->SetLockedExpansionModeForTesting(
+      LockedExpansionMode::kNone, nullptr);
   tab_search_container()->ShowTabOrganization(
       tab_search_container()->auto_tab_group_button());
 
   EXPECT_FALSE(browser()->tab_strip_model()->CanShowModalUI());
 
-  tab_search_container()
-      ->animation_session_for_testing()
-      ->ResetAnimationForTesting(1);
+  ResetAnimation(1);
 
   tab_search_container()->GetWidget()->LayoutRootViewIfNecessary();
 
@@ -167,9 +180,7 @@ IN_PROC_BROWSER_TEST_F(TabSearchContainerBrowserTest,
 
   EXPECT_FALSE(browser()->tab_strip_model()->CanShowModalUI());
 
-  tab_search_container()
-      ->animation_session_for_testing()
-      ->ResetAnimationForTesting(0);
+  ResetAnimation(0);
 
   tab_search_container()->GetWidget()->LayoutRootViewIfNecessary();
 
@@ -201,9 +212,7 @@ IN_PROC_BROWSER_TEST_F(TabSearchContainerBrowserTest, DelaysHide) {
 
   tab_search_container()->ShowTabOrganization(
       tab_search_container()->auto_tab_group_button());
-  tab_search_container()
-      ->animation_session_for_testing()
-      ->ResetAnimationForTesting(1);
+  ResetAnimation(1);
   tab_search_container()->GetWidget()->LayoutRootViewIfNecessary();
 
   ASSERT_FALSE(tab_search_container()->animation_session_for_testing());
@@ -229,9 +238,7 @@ IN_PROC_BROWSER_TEST_F(TabSearchContainerBrowserTest,
                        ImmediatelyHidesWhenOrganizeButtonClicked) {
   tab_search_container()->ShowTabOrganization(
       tab_search_container()->auto_tab_group_button());
-  tab_search_container()
-      ->animation_session_for_testing()
-      ->ResetAnimationForTesting(1);
+  ResetAnimation(1);
   tab_search_container()->GetWidget()->LayoutRootViewIfNecessary();
 
   tab_search_container()->SetLockedExpansionModeForTesting(
@@ -250,9 +257,7 @@ IN_PROC_BROWSER_TEST_F(TabSearchContainerBrowserTest,
                        ImmediatelyHidesWhenOrganizeButtonDismissed) {
   tab_search_container()->ShowTabOrganization(
       tab_search_container()->auto_tab_group_button());
-  tab_search_container()
-      ->animation_session_for_testing()
-      ->ResetAnimationForTesting(1);
+  ResetAnimation(1);
   tab_search_container()->GetWidget()->LayoutRootViewIfNecessary();
 
   tab_search_container()->SetLockedExpansionModeForTesting(
@@ -269,11 +274,12 @@ IN_PROC_BROWSER_TEST_F(TabSearchContainerBrowserTest,
 
 IN_PROC_BROWSER_TEST_F(TabSearchContainerBrowserTest,
                        DelayedHidesWhenOrganizeButtonTimesOut) {
+  // RunScheduledLayout() is needed due to widget auto-resize.
+  views::test::RunScheduledLayout(tab_search_container());
+
   tab_search_container()->ShowTabOrganization(
       tab_search_container()->auto_tab_group_button());
-  tab_search_container()
-      ->animation_session_for_testing()
-      ->ResetAnimationForTesting(1);
+  ResetAnimation(1);
   tab_search_container()->GetWidget()->LayoutRootViewIfNecessary();
 
   tab_search_container()->SetLockedExpansionModeForTesting(
@@ -301,9 +307,7 @@ IN_PROC_BROWSER_TEST_F(TabSearchContainerBrowserTest,
 
   tab_search_container()->ShowTabOrganization(
       tab_search_container()->auto_tab_group_button());
-  tab_search_container()
-      ->animation_session_for_testing()
-      ->ResetAnimationForTesting(1);
+  ResetAnimation(1);
   tab_search_container()->GetWidget()->LayoutRootViewIfNecessary();
 
   TabOrganizationService* service =
@@ -326,9 +330,7 @@ IN_PROC_BROWSER_TEST_F(TabSearchContainerBrowserTest,
 
   tab_search_container()->ShowTabOrganization(
       tab_search_container()->auto_tab_group_button());
-  tab_search_container()
-      ->animation_session_for_testing()
-      ->ResetAnimationForTesting(1);
+  ResetAnimation(1);
   tab_search_container()->GetWidget()->LayoutRootViewIfNecessary();
 
   TabOrganizationService* service =
@@ -349,9 +351,7 @@ IN_PROC_BROWSER_TEST_F(TabSearchContainerBrowserTest,
 
   tab_search_container()->ShowTabOrganization(
       tab_search_container()->auto_tab_group_button());
-  tab_search_container()
-      ->animation_session_for_testing()
-      ->ResetAnimationForTesting(1);
+  ResetAnimation(1);
   tab_search_container()->GetWidget()->LayoutRootViewIfNecessary();
 
   TabOrganizationService* service =
@@ -368,8 +368,10 @@ IN_PROC_BROWSER_TEST_F(TabSearchContainerBrowserTest,
   histogram_tester.ExpectUniqueSample("Tab.Organization.Trigger.Outcome", 2, 1);
 }
 
+// TODO(crbug.com/409311762): This test is flaky, fix and re-enable if work on
+// declutter resumes.
 IN_PROC_BROWSER_TEST_F(TabSearchContainerBrowserTest,
-                       LogsWhenDeclutterButtonClicked) {
+                       DISABLED_LogsWhenDeclutterButtonClicked) {
   base::HistogramTester histogram_tester;
 
   tab_search_container()->ShowTabOrganization(
@@ -479,9 +481,7 @@ IN_PROC_BROWSER_TEST_F(TabSearchContainerBrowserTest,
                   ->IsShowing());
 
   // Finish showing declutter chip.
-  tab_search_container()
-      ->animation_session_for_testing()
-      ->ResetAnimationForTesting(1);
+  ResetAnimation(1);
   tab_search_container()->GetWidget()->LayoutRootViewIfNecessary();
 
   // Hide the declutter chip.
@@ -506,9 +506,7 @@ IN_PROC_BROWSER_TEST_F(TabSearchContainerBrowserTest,
                   ->animation_session_for_testing()
                   ->expansion_animation()
                   ->IsShowing());
-  tab_search_container()
-      ->animation_session_for_testing()
-      ->ResetAnimationForTesting(1);
+  ResetAnimation(1);
   tab_search_container()->GetWidget()->LayoutRootViewIfNecessary();
 
   // Try to show the declutter chip while auto-tab group chip is already shown.

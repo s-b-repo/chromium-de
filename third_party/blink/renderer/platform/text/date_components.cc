@@ -28,11 +28,6 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/351564777): Remove this and convert code to safer constructs.
-#pragma allow_unsafe_buffers
-#endif
-
 #include "third_party/blink/renderer/platform/text/date_components.h"
 
 #include <limits.h>
@@ -61,7 +56,7 @@ static const int kDaysInMonth[12] = {31, 28, 31, 30, 31, 30,
 // 'month' is 0-based.
 static int MaxDayOfMonth(int year, int month) {
   if (month != 1)  // February?
-    return kDaysInMonth[month];
+    return UNSAFE_TODO(kDaysInMonth[month]);
   return IsLeapYear(year) ? 29 : 28;
 }
 
@@ -510,8 +505,7 @@ double DateComponents::MillisecondsSinceEpoch() const {
     case kInvalid:
       break;
   }
-  NOTREACHED_IN_MIGRATION();
-  return InvalidMilliseconds();
+  NOTREACHED();
 }
 
 double DateComponents::MonthsSinceEpoch() const {
@@ -528,9 +522,6 @@ String DateComponents::ToStringForTime(SecondFormat format) const {
     effective_format = SecondFormat::kSecond;
 
   switch (effective_format) {
-    default:
-      NOTREACHED_IN_MIGRATION();
-      [[fallthrough]];
     case SecondFormat::kNone:
       return String::Format("%02d:%02d", hour_, minute_);
     case SecondFormat::kSecond:
@@ -538,6 +529,8 @@ String DateComponents::ToStringForTime(SecondFormat format) const {
     case SecondFormat::kMillisecond:
       return String::Format("%02d:%02d:%02d.%03d", hour_, minute_, second_,
                             millisecond_);
+    default:
+      NOTREACHED();
   }
 }
 
@@ -557,8 +550,7 @@ String DateComponents::ToString(SecondFormat format) const {
     case kInvalid:
       break;
   }
-  NOTREACHED_IN_MIGRATION();
-  return String("(Invalid DateComponents)");
+  NOTREACHED();
 }
 
 }  // namespace blink

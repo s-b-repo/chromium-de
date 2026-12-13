@@ -5,6 +5,7 @@
 #ifndef CHROME_BROWSER_UI_LENS_LENS_OVERLAY_URL_BUILDER_H_
 #define CHROME_BROWSER_UI_LENS_LENS_OVERLAY_URL_BUILDER_H_
 
+#include <map>
 #include <optional>
 #include <string>
 
@@ -19,6 +20,10 @@ namespace lens {
 void AppendTranslateParamsToMap(std::map<std::string, std::string>& params,
                                 const std::string& query,
                                 const std::string& content_language);
+
+void AppendStickinessSignalForFormula(
+    std::map<std::string, std::string>& params,
+    const std::string& formula);
 
 GURL AppendCommonSearchParametersToURL(const GURL& url_to_modify,
                                        bool use_dark_mode);
@@ -59,6 +64,12 @@ const std::string GetTextQueryParameterValue(const GURL& url);
 // URL if any. Empty string otherwise.
 const std::string GetLensModeParameterValue(const GURL& url);
 
+// Returns true if the two URLs have the same base url, and the same query
+// parameters. This differs from comparing two GURLs using == since this method
+// will ensure equivalence even if there are empty query params, viewport
+// params, or different query param ordering.
+bool AreSearchUrlsEquivalent(const GURL& a, const GURL& b);
+
 // Returns whether the given |url| contains all the common search query
 // parameters required to properly enable the lens overlay results in the side
 // panel. This does not check the value of these query parameters.
@@ -68,6 +79,11 @@ bool HasCommonSearchQueryParameters(const GURL& url);
 // could differ from values in common APIs since the search URL is set via a
 // finch configured flag.
 bool IsValidSearchResultsUrl(const GURL& url);
+
+// Returns whether the `url` is a valid lens overlay search URL but contains
+// parameters known not to be supported in the side panel and thus should be
+// opened in a new tab.
+bool ShouldOpenSearchURLInNewTab(const GURL& url);
 
 // Returns whether the given |url| is a valid lens overlay search redirect URL.
 // This could differ from values in common APIs since the search URL is set via
@@ -81,10 +97,29 @@ GURL GetSearchResultsUrlFromRedirectUrl(const GURL& url);
 // results.
 GURL RemoveIgnoredSearchURLParameters(const GURL& url);
 
+// Remove parameters that cause the SRP to be rendered for the side panel. Used
+// when opening the SRP in a new tab.
+GURL RemoveSidePanelURLParameters(const GURL& url);
+
+// Returns the URL to open in a new tab by adding a unique vsrid to the side
+// panel new tab URL. If the given URL is empty, or is a URL for a contextual
+// query, returns an empty URL since they cannot be opened in a new tab.
+GURL GetSidePanelNewTabUrl(const GURL& side_panel_url, std::string vsrid);
+
+// Builds the appropriate translate service URL for fetching supported
+// languages.
+GURL BuildTranslateLanguagesURL(std::string country, std::string language);
+
 // Returns whether |lens_selection_type| should be considered as a text-only
 // selection type.
 bool IsLensTextSelectionType(
     lens::LensOverlaySelectionType lens_selection_type);
+
+// Returns whether `first_url` is equal to `second_url` when the text fragment
+// is stripped from the ref if it exists at all. This fragment is stripped from
+// both URLs.
+bool URLsMatchWithoutTextFragment(const GURL& first_url,
+                                  const GURL& second_url);
 
 }  // namespace lens
 

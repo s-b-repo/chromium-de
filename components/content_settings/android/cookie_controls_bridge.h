@@ -25,7 +25,8 @@ class CookieControlsBridge : public CookieControlsObserver {
       const base::android::JavaParamRef<jobject>& obj,
       const base::android::JavaParamRef<jobject>& jweb_contents_android,
       const base::android::JavaParamRef<jobject>&
-          joriginal_browser_context_handle);
+          joriginal_browser_context_handle,
+      bool is_incognito_branded);
 
   CookieControlsBridge(const CookieControlsBridge&) = delete;
   CookieControlsBridge& operator=(const CookieControlsBridge&) = delete;
@@ -36,7 +37,8 @@ class CookieControlsBridge : public CookieControlsObserver {
       JNIEnv* env,
       const base::android::JavaParamRef<jobject>& jweb_contents_android,
       const base::android::JavaParamRef<jobject>&
-          joriginal_browser_context_handle);
+          joriginal_browser_context_handle,
+      bool is_incognito_branded);
 
   // Destroys the CookieControlsBridge object. This needs to be called on the
   // java side when the object is not in use anymore.
@@ -48,14 +50,6 @@ class CookieControlsBridge : public CookieControlsObserver {
   void OnUiClosing(JNIEnv* env);
 
   void OnEntryPointAnimated(JNIEnv* env);
-
-  static base::android::ScopedJavaLocalRef<jobject> CreateTpFeaturesList(
-      JNIEnv* env);
-
-  static void CreateTpFeatureAndAddToList(
-      JNIEnv* env,
-      base::android::ScopedJavaLocalRef<jobject> jfeatures,
-      TrackingProtectionFeature feature);
 
   // CookieControlsObserver:
   void OnStatusChanged(

@@ -46,16 +46,22 @@ void BookmarksSidePanelCoordinator::CreateAndRegisterEntry(
 }
 
 std::unique_ptr<views::View>
-BookmarksSidePanelCoordinator::CreateBookmarksWebView() {
+BookmarksSidePanelCoordinator::CreateBookmarksWebView(
+    SidePanelEntryScope& scope) {
   auto bookmarks_web_view =
       std::make_unique<SidePanelWebUIViewT<BookmarksSidePanelUI>>(
-          base::RepeatingClosure(), base::RepeatingClosure(),
+          scope, base::RepeatingClosure(), base::RepeatingClosure(),
           std::make_unique<WebUIContentsWrapperT<BookmarksSidePanelUI>>(
               GURL(chrome::kChromeUIBookmarksSidePanelURL),
               GetBrowser().profile(), IDS_BOOKMARK_MANAGER_TITLE,
               /*esc_closes_ui=*/false));
   bookmarks_web_view->SetProperty(views::kElementIdentifierKey,
                                   kBookmarkSidePanelWebViewElementId);
+  bookmarks_web_view->GetWebContents()
+      ->GetWebUI()
+      ->GetController()
+      ->GetAs<BookmarksSidePanelUI>()
+      ->Initialize(scope.GetBrowserWindowInterface());
   extensions::BookmarkManagerPrivateDragEventRouter::CreateForWebContents(
       bookmarks_web_view.get()->contents_wrapper()->web_contents());
   return bookmarks_web_view;

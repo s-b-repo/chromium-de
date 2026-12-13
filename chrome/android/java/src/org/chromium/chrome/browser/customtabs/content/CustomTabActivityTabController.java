@@ -4,8 +4,6 @@
 
 package org.chromium.chrome.browser.customtabs.content;
 
-import static org.chromium.chrome.browser.dependency_injection.ChromeCommonQualifiers.SAVED_INSTANCE_SUPPLIER;
-
 import android.content.Intent;
 import android.graphics.Color;
 import android.os.Bundle;
@@ -14,9 +12,6 @@ import android.text.TextUtils;
 import androidx.annotation.IntDef;
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AppCompatActivity;
-import androidx.browser.customtabs.CustomTabsSessionToken;
-
-import dagger.Lazy;
 
 import org.chromium.base.Callback;
 import org.chromium.base.lifetime.Destroyable;
@@ -30,13 +25,14 @@ import org.chromium.chrome.browser.ServiceTabLauncher;
 import org.chromium.chrome.browser.WarmupManager;
 import org.chromium.chrome.browser.app.tab_activity_glue.ReparentingDelegateFactory;
 import org.chromium.chrome.browser.app.tab_activity_glue.ReparentingTask;
+import org.chromium.chrome.browser.app.tabmodel.AsyncTabParamsManagerSingleton;
 import org.chromium.chrome.browser.app.tabmodel.TabModelOrchestrator;
 import org.chromium.chrome.browser.browserservices.intents.BrowserServicesIntentDataProvider;
+import org.chromium.chrome.browser.browserservices.intents.SessionHolder;
 import org.chromium.chrome.browser.compositor.CompositorViewHolder;
 import org.chromium.chrome.browser.content.WebContentsFactory;
 import org.chromium.chrome.browser.cookies.CookiesFetcher;
 import org.chromium.chrome.browser.crypto.CipherFactory;
-import org.chromium.chrome.browser.customtabs.BaseCustomTabActivity;
 import org.chromium.chrome.browser.customtabs.CustomTabCookiesFetcher;
 import org.chromium.chrome.browser.customtabs.CustomTabDelegateFactory;
 import org.chromium.chrome.browser.customtabs.CustomTabIntentDataProvider;
@@ -47,8 +43,8 @@ import org.chromium.chrome.browser.customtabs.CustomTabsConnection;
 import org.chromium.chrome.browser.customtabs.FirstMeaningfulPaintObserver;
 import org.chromium.chrome.browser.customtabs.HiddenTabHolder.HiddenTab;
 import org.chromium.chrome.browser.customtabs.PageLoadMetricsObserver;
-import org.chromium.chrome.browser.customtabs.ReparentingTaskProvider;
-import org.chromium.chrome.browser.dependency_injection.ActivityScope;
+import org.chromium.chrome.browser.customtabs.TwaOfflineDataProvider;
+import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.lifecycle.ActivityLifecycleDispatcher;
 import org.chromium.chrome.browser.lifecycle.PauseResumeWithNativeObserver;
 import org.chromium.chrome.browser.profiles.Profile;
@@ -69,18 +65,13 @@ import org.chromium.chrome.browser.tabmodel.TabModelSelector;
 import org.chromium.chrome.browser.tabmodel.TabModelSelectorBase;
 import org.chromium.chrome.browser.tabmodel.TabReparentingParams;
 import org.chromium.chrome.browser.translate.TranslateBridge;
-import org.chromium.content_public.browser.Visibility;
 import org.chromium.content_public.browser.WebContents;
 import org.chromium.ui.base.ActivityWindowAndroid;
 
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 
-import javax.inject.Inject;
-import javax.inject.Named;
-
 /** Creates a new Tab or retrieves an existing Tab for the CustomTabActivity, and initializes it. */
-@ActivityScope
 public class CustomTabActivityTabController implements PauseResumeWithNativeObserver, Destroyable {
     // For CustomTabs.WebContentsStateOnLaunch, see histograms.xml. Append only.
     @IntDef({
@@ -100,68 +91,56 @@ public class CustomTabActivityTabController implements PauseResumeWithNativeObse
     }
 
     private final OneshotSupplier<ProfileProvider> mProfileProviderSupplier;
-    private final Lazy<CustomTabDelegateFactory> mCustomTabDelegateFactory;
+    private final CustomTabDelegateFactory mCustomTabDelegateFactory;
     private final AppCompatActivity mActivity;
-    private final CustomTabsConnection mConnection;
     private final BrowserServicesIntentDataProvider mIntentDataProvider;
     private final TabObserverRegistrar mTabObserverRegistrar;
-    private final Lazy<CompositorViewHolder> mCompositorViewHolder;
-    private final WarmupManager mWarmupManager;
+    private final Supplier<CompositorViewHolder> mCompositorViewHolder;
     private final CustomTabTabPersistencePolicy mTabPersistencePolicy;
     private final CustomTabActivityTabFactory mTabFactory;
     private final CustomTabObserver mCustomTabObserver;
-    private final WebContentsFactory mWebContentsFactory;
     private final CustomTabNavigationEventObserver mTabNavigationEventObserver;
     private final ActivityTabProvider mActivityTabProvider;
     private final CustomTabActivityTabProvider mTabProvider;
-    private final ReparentingTaskProvider mReparentingTaskProvider;
-    private final Lazy<AsyncTabParamsManager> mAsyncTabParamsManager;
     private final Supplier<Bundle> mSavedInstanceStateSupplier;
     private final ActivityWindowAndroid mWindowAndroid;
     private final TabModelInitializer mTabModelInitializer;
     private final CipherFactory mCipherFactory;
 
-    @Nullable private final CustomTabsSessionToken mSession;
+    @Nullable private final SessionHolder<?> mSession;
     private final Intent mIntent;
     private CookiesFetcher mCookiesFetcher;
 
-    @Inject
     public CustomTabActivityTabController(
-            BaseCustomTabActivity activity,
+            AppCompatActivity activity,
             OneshotSupplier<ProfileProvider> profileProviderSupplier,
-            Lazy<CustomTabDelegateFactory> customTabDelegateFactory,
-            CustomTabsConnection connection,
+            CustomTabDelegateFactory customTabDelegateFactory,
             BrowserServicesIntentDataProvider intentDataProvider,
-            ActivityTabProvider activityTabProvider,
-            Lazy<CompositorViewHolder> compositorViewHolder,
-            ActivityLifecycleDispatcher lifecycleDispatcher,
-            WarmupManager warmupManager,
-            CustomTabTabPersistencePolicy persistencePolicy,
+            TabObserverRegistrar tabObserverRegistrar,
+            Supplier<CompositorViewHolder> compositorViewHolder,
+            CustomTabTabPersistencePolicy tabPersistencePolicy,
             CustomTabActivityTabFactory tabFactory,
-            WebContentsFactory webContentsFactory,
-            ReparentingTaskProvider reparentingTaskProvider,
-            Lazy<AsyncTabParamsManager> asyncTabParamsManager,
-            @Named(SAVED_INSTANCE_SUPPLIER) Supplier<Bundle> savedInstanceStateSupplier,
+            CustomTabObserver customTabObserver,
+            CustomTabNavigationEventObserver tabNavigationEventObserver,
+            ActivityTabProvider activityTabProvider,
+            CustomTabActivityTabProvider tabProvider,
+            Supplier<Bundle> savedInstanceStateSupplier,
             ActivityWindowAndroid windowAndroid,
             TabModelInitializer tabModelInitializer,
-            CipherFactory cipherFactory) {
+            CipherFactory cipherFactory,
+            ActivityLifecycleDispatcher lifecycleDispatcher) {
+        mActivity = activity;
         mProfileProviderSupplier = profileProviderSupplier;
         mCustomTabDelegateFactory = customTabDelegateFactory;
-        mActivity = activity;
-        mConnection = connection;
         mIntentDataProvider = intentDataProvider;
-        mTabObserverRegistrar = activity.getTabObserverRegistrar();
+        mTabObserverRegistrar = tabObserverRegistrar;
         mCompositorViewHolder = compositorViewHolder;
-        mWarmupManager = warmupManager;
-        mTabPersistencePolicy = persistencePolicy;
+        mTabPersistencePolicy = tabPersistencePolicy;
         mTabFactory = tabFactory;
-        mCustomTabObserver = activity.getCustomTabObserver();
-        mWebContentsFactory = webContentsFactory;
-        mTabNavigationEventObserver = activity.getCustomTabNavigationEventObserver();
+        mCustomTabObserver = customTabObserver;
+        mTabNavigationEventObserver = tabNavigationEventObserver;
         mActivityTabProvider = activityTabProvider;
-        mTabProvider = activity.getCustomTabActivityTabProvider();
-        mReparentingTaskProvider = reparentingTaskProvider;
-        mAsyncTabParamsManager = asyncTabParamsManager;
+        mTabProvider = tabProvider;
         mSavedInstanceStateSupplier = savedInstanceStateSupplier;
         mWindowAndroid = windowAndroid;
         mTabModelInitializer = tabModelInitializer;
@@ -182,7 +161,7 @@ public class CustomTabActivityTabController implements PauseResumeWithNativeObse
         return mode != TabCreationMode.EARLY
                 && mode != TabCreationMode.HIDDEN
                 && !hasSpeculated
-                && !mWarmupManager.hasSpareWebContents();
+                && !WarmupManager.getInstance().hasSpareWebContents();
     }
 
     public void detachAndStartReparenting(
@@ -197,20 +176,21 @@ public class CustomTabActivityTabController implements PauseResumeWithNativeObse
             mTabProvider.removeTab();
         }
 
-        mReparentingTaskProvider
-                .get(tab)
-                .begin(mActivity, intent, startActivityOptions, finishCallback);
+        ReparentingTask.from(tab).begin(mActivity, intent, startActivityOptions, finishCallback);
     }
 
     /**
-     * Closes the current tab. This doesn't necessarily lead to closing the entire activity, in
-     * case links with target="_blank" were followed. See the comment to
-     * {@link CustomTabActivityTabProvider.Observer#onAllTabsClosed}.
+     * Closes the current tab. This doesn't necessarily lead to closing the entire activity, in case
+     * links with target="_blank" were followed. See the comment to {@link
+     * CustomTabActivityTabProvider.Observer#onAllTabsClosed}.
      */
     public void closeTab() {
         TabModel model = mTabFactory.getTabModelSelector().getCurrentModel();
         Tab currentTab = mTabProvider.getTab();
-        model.closeTabs(TabClosureParams.closeTab(currentTab).allowUndo(false).build());
+        model.getTabRemover()
+                .closeTabs(
+                        TabClosureParams.closeTab(currentTab).allowUndo(false).build(),
+                        /* allowDialog= */ false);
     }
 
     public boolean onlyOneTabRemaining() {
@@ -236,7 +216,10 @@ public class CustomTabActivityTabController implements PauseResumeWithNativeObse
     }
 
     public void closeAndForgetTab() {
-        mTabFactory.getTabModelSelector().closeAllTabs(true);
+        TabClosureParams params = TabClosureParams.closeAllTabs().uponExit(true).build();
+        TabModelSelector selector = mTabFactory.getTabModelSelector();
+        selector.getModel(false).getTabRemover().closeTabs(params, /* allowDialog= */ false);
+        selector.getModel(true).getTabRemover().closeTabs(params, /* allowDialog= */ false);
         mTabPersistencePolicy.deleteMetadataStateFileAsync();
     }
 
@@ -249,7 +232,9 @@ public class CustomTabActivityTabController implements PauseResumeWithNativeObse
     }
 
     public void setUpInitialTab(Tab hiddenTab) {
-        if (mSavedInstanceStateSupplier.get() == null && mConnection.hasWarmUpBeenFinished()) {
+        if ((mSavedInstanceStateSupplier.get() == null
+                        && CustomTabsConnection.getInstance().hasWarmUpBeenFinished())
+                || checkIfTabReparentingParamsExistForIntent(mIntent)) {
             mTabModelInitializer.initializeTabModels();
 
             if (hiddenTab == null) {
@@ -294,7 +279,7 @@ public class CustomTabActivityTabController implements PauseResumeWithNativeObse
         // If extra headers have been passed, cancel any current speculation, as
         // speculation doesn't support extra headers.
         if (IntentHandler.getExtraHeadersFromIntent(mIntent) != null) {
-            mConnection.cancelSpeculation(mSession);
+            CustomTabsConnection.getInstance().cancelSpeculation(mSession);
         }
 
         // Ensure OTR cookies are restored before attempting to restore / create the initial tab.
@@ -367,16 +352,17 @@ public class CustomTabActivityTabController implements PauseResumeWithNativeObse
 
         // This cannot be done before because we want to do the reparenting only
         // when we have compositor related controllers.
-        if (mode == TabCreationMode.HIDDEN) {
+        if (!ChromeFeatureList.isEnabled(ChromeFeatureList.CCT_EARLY_NAV)
+                && mode == TabCreationMode.HIDDEN) {
             TabReparentingParams params =
-                    (TabReparentingParams) mAsyncTabParamsManager.get().remove(tab.getId());
-            mReparentingTaskProvider
-                    .get(tab)
+                    (TabReparentingParams)
+                            AsyncTabParamsManagerSingleton.getInstance().remove(tab.getId());
+            ReparentingTask.from(tab)
                     .finish(
                             ReparentingDelegateFactory.createReparentingTaskDelegate(
                                     mCompositorViewHolder.get(),
                                     mWindowAndroid,
-                                    mCustomTabDelegateFactory.get()),
+                                    mCustomTabDelegateFactory),
                             (params == null ? null : params.getFinalizeCallback()));
         }
 
@@ -409,7 +395,7 @@ public class CustomTabActivityTabController implements PauseResumeWithNativeObse
         String url = intentDataProvider.getUrlToLoad();
         String referrerUrl =
                 IntentHandler.getReferrerUrlIncludingExtraHeaders(intentDataProvider.getIntent());
-        CustomTabsSessionToken token = intentDataProvider.getSession();
+        SessionHolder<?> token = intentDataProvider.getSession();
         HiddenTab hiddenTab =
                 CustomTabsConnection.getInstance().takeHiddenTab(token, url, referrerUrl);
         if (hiddenTab == null) return null;
@@ -429,25 +415,37 @@ public class CustomTabActivityTabController implements PauseResumeWithNativeObse
                 ProfileProvider.getOrCreateProfile(
                         mProfileProviderSupplier.get(), mIntentDataProvider.isOffTheRecord());
         Tab tab = null;
-        if (WarmupManager.getInstance().isCctPrewarmTabFeatureEnabled(true)
-                && warmupManager.hasSpareTab(profile, mIntentDataProvider.hasTargetNetwork())) {
-            tab = warmupManager.takeSpareTab(profile, TabLaunchType.FROM_EXTERNAL_APP);
-            TabAssociatedApp.from(tab)
-                    .setAppId(mConnection.getClientPackageNameForSession(mSession));
+        if (checkIfTabReparentingParamsExistForIntent(mIntent)) {
+            int reparentingTabIdFromIntent = IntentHandler.getTabId(mIntent);
+            AsyncTabParams params =
+                    AsyncTabParamsManagerSingleton.getInstance().remove(reparentingTabIdFromIntent);
+            tab = params.getTabToReparent();
             ReparentingTask.from(tab)
                     .finish(
                             ReparentingDelegateFactory.createReparentingTaskDelegate(
-                                    null, mWindowAndroid, mCustomTabDelegateFactory.get()),
+                                    null, mWindowAndroid, mCustomTabDelegateFactory),
                             null);
-
-            tab.getWebContents().updateWebContentsVisibility(Visibility.VISIBLE);
+        } else if (WarmupManager.getInstance().isCctPrewarmTabFeatureEnabled(true)
+                && warmupManager.hasSpareTab(profile, mIntentDataProvider.hasTargetNetwork())) {
+            tab = warmupManager.takeSpareTab(profile, false, TabLaunchType.FROM_EXTERNAL_APP);
+            TabAssociatedApp.from(tab)
+                    .setAppId(
+                            CustomTabsConnection.getInstance()
+                                    .getClientPackageNameForSession(mSession));
+            ReparentingTask.from(tab)
+                    .finish(
+                            ReparentingDelegateFactory.createReparentingTaskDelegate(
+                                    null, mWindowAndroid, mCustomTabDelegateFactory),
+                            null);
         } else {
             WebContents webContents = takeWebContents();
             Callback<Tab> tabCallback =
                     preInitTab ->
                             TabAssociatedApp.from(preInitTab)
-                                    .setAppId(mConnection.getClientPackageNameForSession(mSession));
-            tab = mTabFactory.createTab(webContents, mCustomTabDelegateFactory.get(), tabCallback);
+                                    .setAppId(
+                                            CustomTabsConnection.getInstance()
+                                                    .getClientPackageNameForSession(mSession));
+            tab = mTabFactory.createTab(webContents, mCustomTabDelegateFactory, tabCallback);
         }
 
         initializeTab(tab, false);
@@ -478,17 +476,18 @@ public class CustomTabActivityTabController implements PauseResumeWithNativeObse
         }
 
         webContents =
-                mWarmupManager.takeSpareWebContents(
-                        mIntentDataProvider.isOffTheRecord(),
-                        /* initiallyHidden= */ false,
-                        mIntentDataProvider.hasTargetNetwork());
+                WarmupManager.getInstance()
+                        .takeSpareWebContents(
+                                mIntentDataProvider.isOffTheRecord(),
+                                /* initiallyHidden= */ false,
+                                mIntentDataProvider.hasTargetNetwork());
         if (webContents != null) {
             recordWebContentsStateOnLaunch(WebContentsState.SPARE_WEBCONTENTS);
             return webContents;
         }
 
         recordWebContentsStateOnLaunch(WebContentsState.NO_WEBCONTENTS);
-        return mWebContentsFactory.createWebContentsWithWarmRenderer(
+        return WebContentsFactory.createWebContentsWithWarmRenderer(
                 ProfileProvider.getOrCreateProfile(
                         mProfileProviderSupplier.get(), mIntentDataProvider.isOffTheRecord()),
                 /* initiallyHidden= */ false,
@@ -505,7 +504,8 @@ public class CustomTabActivityTabController implements PauseResumeWithNativeObse
         // WebContentsImpl::CreateWithOpener for more info).
         if (mIntentDataProvider.hasTargetNetwork()) return null;
         int assignedTabId = IntentHandler.getTabId(mIntent);
-        AsyncTabParams asyncParams = mAsyncTabParamsManager.get().remove(assignedTabId);
+        AsyncTabParams asyncParams =
+                AsyncTabParamsManagerSingleton.getInstance().remove(assignedTabId);
         if (asyncParams == null) return null;
         return asyncParams.getWebContents();
     }
@@ -517,14 +517,24 @@ public class CustomTabActivityTabController implements PauseResumeWithNativeObse
             tab.getView().requestFocus();
         }
 
+        if (mIntentDataProvider.isTrustedWebActivity()
+                && TwaOfflineDataProvider.from(tab) == null) {
+            TwaOfflineDataProvider.createFor(
+                    tab,
+                    mIntentDataProvider.getUrlToLoad(),
+                    mIntentDataProvider.getTrustedWebActivityAdditionalOrigins(),
+                    mIntentDataProvider.getClientPackageName());
+        }
+
         if (!tab.isOffTheRecord()) {
             TabObserver observer =
                     new EmptyTabObserver() {
                         @Override
                         public void onContentChanged(Tab tab) {
                             if (tab.getWebContents() != null) {
-                                mConnection.setClientDataHeaderForNewTab(
-                                        mSession, tab.getWebContents());
+                                CustomTabsConnection.getInstance()
+                                        .setClientDataHeaderForNewTab(
+                                                mSession, tab.getWebContents());
                             }
                         }
                     };
@@ -532,7 +542,16 @@ public class CustomTabActivityTabController implements PauseResumeWithNativeObse
             observer.onContentChanged(tab);
         }
 
-        if (!isHiddenTab) {
+        if (ChromeFeatureList.isEnabled(ChromeFeatureList.CCT_EARLY_NAV) && isHiddenTab) {
+            TabReparentingParams params =
+                    (TabReparentingParams)
+                            AsyncTabParamsManagerSingleton.getInstance().remove(tab.getId());
+            ReparentingTask.from(tab)
+                    .finish(
+                            ReparentingDelegateFactory.createReparentingTaskDelegate(
+                                    null, mWindowAndroid, mCustomTabDelegateFactory),
+                            (params == null ? null : params.getFinalizeCallback()));
+        } else {
             addTabNavigationObservers(
                     mTabObserverRegistrar,
                     mCustomTabObserver,
@@ -550,11 +569,10 @@ public class CustomTabActivityTabController implements PauseResumeWithNativeObse
             CustomTabObserver customTabObserver,
             CustomTabNavigationEventObserver customTabNavigationEventObserver,
             Tab tab,
-            CustomTabsSessionToken token) {
+            SessionHolder<?> token) {
         registrar.registerTabObserver(customTabObserver);
         registrar.registerTabObserver(customTabNavigationEventObserver);
-        registrar.registerPageLoadMetricsObserver(
-                new PageLoadMetricsObserver(CustomTabsConnection.getInstance(), token, tab));
+        registrar.registerPageLoadMetricsObserver(new PageLoadMetricsObserver(token, tab));
         registrar.registerPageLoadMetricsObserver(
                 new FirstMeaningfulPaintObserver(customTabObserver, tab));
 
@@ -605,8 +623,22 @@ public class CustomTabActivityTabController implements PauseResumeWithNativeObse
     }
 
     public void updateEngagementSignalsHandler() {
-        var handler = mConnection.getEngagementSignalsHandler(mSession);
+        var handler = CustomTabsConnection.getInstance().getEngagementSignalsHandler(mSession);
         if (handler == null) return;
         handler.setTabObserverRegistrar(mTabObserverRegistrar);
+    }
+
+    private boolean checkIfTabReparentingParamsExistForIntent(Intent intent) {
+        int tabId = IntentHandler.getTabId(intent);
+        AsyncTabParamsManager paramsManager = AsyncTabParamsManagerSingleton.getInstance();
+
+        if (!paramsManager.hasParamsForTabId(tabId)) {
+            return false;
+        }
+
+        AsyncTabParams params = paramsManager.remove(tabId);
+        paramsManager.add(tabId, params);
+
+        return params.getTabToReparent() != null;
     }
 }
