@@ -2,17 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/40285824): Remove this and convert code to safer constructs.
-#pragma allow_unsafe_buffers
-#endif
-
 #include "chrome/browser/web_applications/test/web_app_test_utils.h"
 
 #include <stddef.h>
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -23,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "base/base64.h"
@@ -37,7 +34,6 @@
 #include "base/location.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/numerics/clamped_math.h"
-#include "base/ranges/algorithm.h"
 #include "base/run_loop.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
@@ -61,7 +57,6 @@
 #include "chrome/browser/web_applications/proto/web_app.pb.h"
 #include "chrome/browser/web_applications/proto/web_app_isolation_data.pb.h"
 #include "chrome/browser/web_applications/proto/web_app_os_integration_state.pb.h"
-#include "chrome/browser/web_applications/proto/web_app_proto_package.pb.h"
 #include "chrome/browser/web_applications/scope_extension_info.h"
 #include "chrome/browser/web_applications/test/web_app_test_observers.h"
 #include "chrome/browser/web_applications/web_app.h"
@@ -71,6 +66,7 @@
 #include "chrome/browser/web_applications/web_app_helpers.h"
 #include "chrome/browser/web_applications/web_app_install_info.h"
 #include "chrome/browser/web_applications/web_app_install_utils.h"
+#include "chrome/browser/web_applications/web_app_management_type.h"
 #include "chrome/browser/web_applications/web_app_proto_utils.h"
 #include "chrome/browser/web_applications/web_app_provider.h"
 #include "chrome/browser/web_applications/web_app_registry_update.h"
@@ -84,18 +80,16 @@
 #include "components/services/app_service/public/cpp/icon_info.h"
 #include "components/services/app_service/public/cpp/protocol_handler_info.h"
 #include "components/services/app_service/public/cpp/share_target.h"
-#include "components/services/app_service/public/cpp/url_handler_info.h"
 #include "components/sync/base/time.h"
 #include "components/sync/model/string_ordinal.h"
 #include "components/sync/protocol/web_app_specifics.pb.h"
 #include "components/webapps/browser/installable/installable_metrics.h"
 #include "content/public/browser/service_worker_context.h"
 #include "content/public/browser/storage_partition.h"
+#include "services/network/public/cpp/permissions_policy/origin_with_possible_wildcards.h"
+#include "services/network/public/cpp/permissions_policy/permissions_policy_declaration.h"
 #include "testing/gtest/include/gtest/gtest.h"
-#include "third_party/abseil-cpp/absl/types/variant.h"
 #include "third_party/blink/public/common/manifest/manifest.h"
-#include "third_party/blink/public/common/permissions_policy/origin_with_possible_wildcards.h"
-#include "third_party/blink/public/common/permissions_policy/permissions_policy_declaration.h"
 #include "third_party/blink/public/common/permissions_policy/policy_helper_public.h"
 #include "third_party/blink/public/common/safe_url_pattern.h"
 #include "third_party/blink/public/common/storage_key/storage_key.h"
@@ -128,8 +122,7 @@ constexpr std::string_view kEcdsaP256SHA256SignatureHex =
 
 }  // namespace
 
-namespace web_app {
-namespace test {
+namespace web_app::test {
 
 namespace {
 
@@ -148,9 +141,15 @@ class RandomHelper {
 
   // Return an unsigned int between 0 (inclusive) and bound (exclusive).
   uint32_t next_uint(uint32_t bound) {
-    return bound <= 1 ? 0
-                      : std::max(next_uint() % bound,
-                                 static_cast<uint32_t>(non_zero_));
+    if (bound <= 1) {
+      return 0;
+    }
+    uint32_t value = next_uint() % bound;
+    if (value == 0 && non_zero_) {
+      value = 1;
+    }
+    CHECK_LT(value, bound);
+    return value;
   }
 
   bool next_bool() { return non_zero_ || next_uint() & 1u; }
@@ -161,12 +160,14 @@ class RandomHelper {
 
   int64_t next_proto_time() { return syncer::TimeToProtoTime(next_time()); }
 
+  // max is inclusive.
   template <typename T, auto min = T::kMinValue, auto max = T::kMaxValue>
   T next_enum() {
     constexpr uint32_t min_u32 = static_cast<uint32_t>(min);
-    constexpr uint32_t max_u32 = static_cast<uint32_t>(max);
-    static_assert(min_u32 <= max_u32, "min cannot be greater than max");
-    return static_cast<T>(min_u32 + next_uint(max_u32 - min_u32));
+    constexpr uint32_t max_u32_exclusive = static_cast<uint32_t>(max) + 1;
+    static_assert(min_u32 < max_u32_exclusive,
+                  "min cannot be greater than max");
+    return static_cast<T>(min_u32 + next_uint(max_u32_exclusive - min_u32));
   }
 
  private:
@@ -223,12 +224,15 @@ apps::ShareTarget CreateRandomShareTarget(uint32_t suffix) {
                              ? apps::ShareTarget::Enctype::kMultipartFormData
                              : apps::ShareTarget::Enctype::kFormUrlEncoded;
 
-  if (suffix % 3 != 0)
+  if (suffix % 3 != 0) {
     share_target.params.title = "title" + base::NumberToString(suffix);
-  if (suffix % 3 != 1)
+  }
+  if (suffix % 3 != 1) {
     share_target.params.text = "text" + base::NumberToString(suffix);
-  if (suffix % 3 != 2)
+  }
+  if (suffix % 3 != 2) {
     share_target.params.url = "url" + base::NumberToString(suffix);
+  }
 
   for (uint32_t index = 0; index < suffix % 5; ++index) {
     apps::ShareTarget::Files files;
@@ -241,7 +245,7 @@ apps::ShareTarget CreateRandomShareTarget(uint32_t suffix) {
   return share_target;
 }
 
-blink::ParsedPermissionsPolicy CreateRandomPermissionsPolicy(
+network::ParsedPermissionsPolicy CreateRandomPermissionsPolicy(
     RandomHelper& random) {
   const int num_permissions_policy_declarations =
       random.next_uint(test_features.size());
@@ -252,7 +256,7 @@ blink::ParsedPermissionsPolicy CreateRandomPermissionsPolicy(
   std::default_random_engine rng;
   std::shuffle(available_features.begin(), available_features.end(), rng);
 
-  blink::ParsedPermissionsPolicy permissions_policy(
+  network::ParsedPermissionsPolicy permissions_policy(
       num_permissions_policy_declarations);
   const auto& feature_name_map = blink::GetPermissionsPolicyNameToFeatureMap();
   for (int i = 0; i < num_permissions_policy_declarations; ++i) {
@@ -264,7 +268,7 @@ blink::ParsedPermissionsPolicy CreateRandomPermissionsPolicy(
       const auto origin =
           url::Origin::Create(GURL("https://app-" + suffix_str + ".com/"));
       permissions_policy[i].allowed_origins.emplace_back(
-          *blink::OriginWithPossibleWildcards::FromOrigin(origin));
+          *network::OriginWithPossibleWildcards::FromOrigin(origin));
     }
   }
   return permissions_policy;
@@ -288,23 +292,6 @@ std::vector<apps::ProtocolHandlerInfo> CreateRandomProtocolHandlers(
   return protocol_handlers;
 }
 
-std::vector<apps::UrlHandlerInfo> CreateRandomUrlHandlers(uint32_t suffix) {
-  std::vector<apps::UrlHandlerInfo> url_handlers;
-
-  for (unsigned int i = 0; i < 3; ++i) {
-    std::string suffix_str =
-        base::NumberToString(suffix) + base::NumberToString(i);
-
-    apps::UrlHandlerInfo url_handler;
-    url_handler.origin =
-        url::Origin::Create(GURL("https://app-" + suffix_str + ".com/"));
-    url_handler.has_origin_wildcard = true;
-    url_handlers.push_back(std::move(url_handler));
-  }
-
-  return url_handlers;
-}
-
 ScopeExtensions CreateRandomScopeExtensions(uint32_t suffix,
                                             RandomHelper& random) {
   ScopeExtensions scope_extensions;
@@ -312,11 +299,18 @@ ScopeExtensions CreateRandomScopeExtensions(uint32_t suffix,
     std::string suffix_str =
         base::NumberToString(suffix) + base::NumberToString(i);
 
-    ScopeExtensionInfo scope_extension;
-    scope_extension.origin =
-        url::Origin::Create(GURL("https://app-" + suffix_str + ".com/"));
-    scope_extension.has_origin_wildcard = random.next_bool();
-    scope_extensions.insert(std::move(scope_extension));
+    if (random.next_bool()) {
+      auto scope_extension = ScopeExtensionInfo::CreateForOrigin(
+          url::Origin::Create(GURL("https://app-" + suffix_str + ".com/")),
+          /*has_origin_wildcard*/ random.next_bool());
+      scope_extensions.insert(std::move(scope_extension));
+    } else {
+      std::string random_scope = base::NumberToString(random.next_uint());
+      auto scope_extension = ScopeExtensionInfo::CreateForScope(
+          GURL("https://app-" + suffix_str + ".com/" + random_scope),
+          /*has_origin_wildcard*/ random.next_bool());
+      scope_extensions.insert(std::move(scope_extension));
+    }
   }
 
   return scope_extensions;
@@ -486,10 +480,10 @@ std::vector<blink::SafeUrlPattern> CreateRandomScopePatterns(
   return scope_patterns;
 }
 
-proto::WebAppOsIntegrationState GenerateRandomWebAppOsIntegrationState(
+proto::os_state::WebAppOsIntegration GenerateRandomWebAppOsIntegration(
     RandomHelper& random,
     WebApp& app) {
-  proto::WebAppOsIntegrationState state;
+  proto::os_state::WebAppOsIntegration state;
 
   // Randomly fill shortcuts data.
   auto* shortcuts = state.mutable_shortcut();
@@ -510,9 +504,12 @@ proto::WebAppOsIntegrationState GenerateRandomWebAppOsIntegrationState(
   }
 
   // Randomly fill run_on_os_login.
-  const proto::RunOnOsLoginMode run_on_os_login_modes[3] = {
-      proto::RunOnOsLoginMode::NOT_RUN, proto::RunOnOsLoginMode::WINDOWED,
-      proto::RunOnOsLoginMode::MINIMIZED};
+  const std::array<proto::os_state::RunOnOsLogin::Mode, 3>
+      run_on_os_login_modes = {
+          proto::os_state::RunOnOsLogin::MODE_NOT_RUN,
+          proto::os_state::RunOnOsLogin::MODE_WINDOWED,
+          proto::os_state::RunOnOsLogin::MODE_MINIMIZED,
+      };
   state.mutable_run_on_os_login()->set_run_on_os_login_mode(
       run_on_os_login_modes[random.next_uint(/*bound=*/3)]);
 
@@ -578,12 +575,37 @@ std::optional<IsolatedWebAppIntegrityBlockData> CreateIntegrityBlockData(
   auto signatures = CreateSignatures();
 
   std::mt19937 rng(random.next_uint());
-  base::ranges::shuffle(signatures, rng);
+  std::ranges::shuffle(signatures, rng);
 
   size_t signatures_count = random.next_uint(signatures.size()) + 1;
   signatures.erase(signatures.begin() + signatures_count, signatures.end());
 
   return IsolatedWebAppIntegrityBlockData(std::move(signatures));
+}
+
+std::vector<blink::Manifest::RelatedApplication>
+CreateRandomRelatedApplications(RandomHelper& random) {
+  std::vector<blink::Manifest::RelatedApplication> related_applications;
+  const std::array<std::string, 7> platforms = {
+      "chrome_web_store", "play",    "chromeos_play", "webapp",
+      "windows",          "f-droid", "amazon"};
+  for (int i = random.next_uint(4) + 1; i >= 0; --i) {
+    blink::Manifest::RelatedApplication related_application;
+    related_application.platform =
+        base::UTF8ToUTF16(platforms[random.next_uint(platforms.size())]);
+    bool set_url = random.next_bool();
+    bool set_id = !set_url || random.next_bool();
+    if (set_url) {
+      related_application.url =
+          GURL("https://example.com/" + base::NumberToString(i));
+    }
+    if (set_id) {
+      related_application.id =
+          base::UTF8ToUTF16("id" + base::NumberToString(i));
+    }
+    related_applications.push_back(std::move(related_application));
+  }
+  return related_applications;
 }
 
 }  // namespace
@@ -595,7 +617,9 @@ std::unique_ptr<WebApp> CreateWebApp(const GURL& start_url,
 
   auto web_app = std::make_unique<WebApp>(app_id);
   web_app->SetStartUrl(start_url);
+  web_app->SetScope(start_url.GetWithoutFilename());
   web_app->AddSource(source_type);
+  web_app->SetDisplayMode(blink::mojom::DisplayMode::kStandalone);
   web_app->SetUserDisplayMode(mojom::UserDisplayMode::kStandalone);
   web_app->SetName("Name");
   // Adding OS integration to this app introduces too many edge cases in tests.
@@ -603,7 +627,7 @@ std::unique_ptr<WebApp> CreateWebApp(const GURL& start_url,
   // correct OS integration state to match that.
   web_app->SetInstallState(
       proto::InstallState::INSTALLED_WITHOUT_OS_INTEGRATION);
-  proto::WebAppOsIntegrationState os_state;
+  proto::os_state::WebAppOsIntegration os_state;
   web_app->SetCurrentOsIntegrationStates(os_state);
 
   return web_app;
@@ -706,14 +730,8 @@ std::unique_ptr<WebApp> CreateRandomWebApp(CreateRandomWebAppParams params) {
 
   // Must always be at least one source.
   if (!app->HasAnySources()) {
-    if (base::FeatureList::IsEnabled(
-            features::kWebAppDontAddExistingAppsToSync)) {
-      app->AddSource(WebAppManagement::kUserInstalled);
-      management_types.push_back(WebAppManagement::kUserInstalled);
-    } else {
-      app->AddSource(WebAppManagement::kSync);
-      management_types.push_back(WebAppManagement::kSync);
-    }
+    app->AddSource(WebAppManagement::kUserInstalled);
+    management_types.push_back(WebAppManagement::kUserInstalled);
   }
 
   if (random.next_bool()) {
@@ -737,31 +755,31 @@ std::unique_ptr<WebApp> CreateRandomWebApp(CreateRandomWebAppParams params) {
   app->SetDarkModeThemeColor(dark_mode_theme_color);
   app->SetBackgroundColor(background_color);
   app->SetDarkModeBackgroundColor(dark_mode_background_color);
+
   app->SetInstallState(random.next_enum<proto::InstallState,
                                         /*min=*/proto::InstallState_MIN,
                                         /*max=*/
                                         proto::InstallState_MAX>());
   app->SetIsFromSyncAndPendingInstallation(random.next_bool());
 
-  const sync_pb::WebAppSpecifics::UserDisplayMode user_display_modes[3] = {
-      sync_pb::WebAppSpecifics_UserDisplayMode_BROWSER,
-      sync_pb::WebAppSpecifics_UserDisplayMode_STANDALONE,
-      sync_pb::WebAppSpecifics_UserDisplayMode_TABBED};
+  const std::array<sync_pb::WebAppSpecifics::UserDisplayMode, 3>
+      user_display_modes = {
+          sync_pb::WebAppSpecifics_UserDisplayMode_BROWSER,
+          sync_pb::WebAppSpecifics_UserDisplayMode_STANDALONE,
+          sync_pb::WebAppSpecifics_UserDisplayMode_TABBED,
+      };
   // Explicitly set a UserDisplayMode for each platform (instead of calling
-  // `SetUserDisplayMode` which sets the current platform's value only) so the
-  // test expectations are consistent across platforms.
+  // `SetUserDisplayMode/SetPlatformSpecificUserDisplayMode` which sets the
+  // current platform's value only) so the test expectations are consistent
+  // across platforms.
   {
     // Copy proto, retaining existing fields (including unknown fields).
     sync_pb::WebAppSpecifics sync_proto = app->sync_proto();
-    if (random.next_bool()) {
-      sync_proto.set_user_display_mode_default(
-          user_display_modes[random.next_uint(3)]);
-    }
-    // Must have at least one platform's UserDisplayMode set.
-    if (!sync_proto.has_user_display_mode_default() || random.next_bool()) {
-      sync_proto.set_user_display_mode_cros(
-          user_display_modes[random.next_uint(3)]);
-    }
+    sync_proto.set_user_display_mode_default(
+        user_display_modes[random.next_uint(3)]);
+    sync_proto.set_user_display_mode_cros(
+        user_display_modes[random.next_uint(3)]);
+    CHECK(HasCurrentPlatformUserDisplayMode(sync_proto));
 
     if (random.next_bool()) {
       sync_proto.set_user_launch_ordinal(
@@ -782,21 +800,26 @@ std::unique_ptr<WebApp> CreateRandomWebApp(CreateRandomWebAppParams params) {
 
   app->SetFirstInstallTime(random.next_time());
 
-  const DisplayMode display_modes[4] = {
-      DisplayMode::kBrowser, DisplayMode::kMinimalUi, DisplayMode::kStandalone,
-      DisplayMode::kFullscreen};
+  const std::array<DisplayMode, 4> display_modes = {
+      DisplayMode::kBrowser,
+      DisplayMode::kMinimalUi,
+      DisplayMode::kStandalone,
+      DisplayMode::kFullscreen,
+  };
   app->SetDisplayMode(display_modes[random.next_uint(4)]);
 
   // Add only unique display modes.
   std::set<DisplayMode> display_mode_override;
   int num_display_mode_override_tries = random.next_uint(5);
-  for (int i = 0; i < num_display_mode_override_tries; i++)
+  for (int i = 0; i < num_display_mode_override_tries; i++) {
     display_mode_override.insert(display_modes[random.next_uint(4)]);
+  }
   app->SetDisplayModeOverride(std::vector<DisplayMode>(
       display_mode_override.begin(), display_mode_override.end()));
 
-  if (random.next_bool())
+  if (random.next_bool()) {
     app->SetLaunchQueryParams(base::NumberToString(random.next_uint()));
+  }
 
   app->SetRunOnOsLoginMode(random.next_enum<RunOnOsLoginMode>());
 
@@ -807,45 +830,60 @@ std::unique_ptr<WebApp> CreateRandomWebApp(CreateRandomWebAppParams params) {
     apps::IconInfo icon;
     icon.url = params.base_url.Resolve(
         "/icon" + base::NumberToString(random.next_uint()));
-    if (random.next_bool())
+    if (random.next_bool()) {
       icon.square_size_px = size;
+    }
 
     int purpose = random.next_uint(4);
-    if (purpose == 0)
+    if (purpose == 0) {
       icon.purpose = apps::IconInfo::Purpose::kAny;
-    if (purpose == 1)
+    }
+    if (purpose == 1) {
       icon.purpose = apps::IconInfo::Purpose::kMaskable;
-    if (purpose == 2)
+    }
+    if (purpose == 2) {
       icon.purpose = apps::IconInfo::Purpose::kMonochrome;
+    }
     // if (purpose == 3), leave purpose unset. Should default to ANY.
 
     manifest_icons[i] = icon;
   }
   app->SetManifestIcons(manifest_icons);
-  if (random.next_bool())
+  if (random.next_bool()) {
     app->SetDownloadedIconSizes(IconPurpose::ANY, {size});
-  if (random.next_bool())
+  }
+  if (random.next_bool()) {
     app->SetDownloadedIconSizes(IconPurpose::MASKABLE, {size});
-  if (random.next_bool())
+  }
+  if (random.next_bool()) {
     app->SetDownloadedIconSizes(IconPurpose::MONOCHROME, {size});
+  }
   app->SetIsGeneratedIcon(random.next_bool());
 
   app->SetFileHandlers(CreateRandomFileHandlers(random.next_uint()));
-  if (random.next_bool())
+  if (random.next_bool()) {
     app->SetShareTarget(CreateRandomShareTarget(random.next_uint()));
+  }
+
+  webapps::WebappInstallSource install_source =
+      random.next_enum<webapps::WebappInstallSource, 0>();
+  app->SetLatestInstallSource(install_source);
+
   app->SetProtocolHandlers(CreateRandomProtocolHandlers(random.next_uint()));
-  app->SetUrlHandlers(CreateRandomUrlHandlers(random.next_uint()));
   app->SetScopeExtensions(
       CreateRandomScopeExtensions(random.next_uint(), random));
 
   ScopeExtensions validated_scope_extensions;
-  base::ranges::copy_if(app->scope_extensions(),
-                        std::inserter(validated_scope_extensions,
-                                      validated_scope_extensions.begin()),
-                        [&random](const ScopeExtensionInfo& extension) {
-                          return random.next_bool();
-                        });
+  std::ranges::copy_if(app->scope_extensions(),
+                       std::inserter(validated_scope_extensions,
+                                     validated_scope_extensions.begin()),
+                       [&random](const ScopeExtensionInfo& extension) {
+                         return random.next_bool();
+                       });
   app->SetValidatedScopeExtensions(validated_scope_extensions);
+
+  app->SetIsDiyApp(random.next_bool());
+  app->SetWasShortcutApp(random.next_bool());
 
   if (random.next_bool()) {
     app->SetLockScreenStartUrl(scope.Resolve(
@@ -921,16 +959,13 @@ std::unique_ptr<WebApp> CreateRandomWebApp(CreateRandomWebAppParams params) {
 
   app->SetManifestUpdateTime(random.next_time());
 
-  if (random.next_bool())
+  if (random.next_bool()) {
     app->SetParentAppId(base::NumberToString(random.next_uint()));
+  }
 
-  if (random.next_bool())
+  if (random.next_bool()) {
     app->SetPermissionsPolicy(CreateRandomPermissionsPolicy(random));
-
-  uint32_t install_source =
-      random.next_uint(static_cast<int>(webapps::WebappInstallSource::COUNT));
-  app->SetLatestInstallSource(
-      static_cast<webapps::WebappInstallSource>(install_source));
+  }
 
   if (IsChromeOsDataMandatory()) {
     // Use a separate random generator for CrOS so the result is deterministic
@@ -1014,12 +1049,17 @@ std::unique_ptr<WebApp> CreateRandomWebApp(CreateRandomWebAppParams params) {
 
   app->SetAlwaysShowToolbarInFullscreen(random.next_bool());
 
+  // Note: Even though OS integration sometimes should be guaranteed to be not
+  // there or there based on the install state or
+  // is_from_sync_and_pending_installation, Because
+  // current_os_integration_states is set in a two-phase-commit style, it is
+  // possible & normal for it to be out of sync with what is desired. So allow
+  // it to be set to any value.
   app->SetCurrentOsIntegrationStates(
-      GenerateRandomWebAppOsIntegrationState(random, *app));
+      GenerateRandomWebAppOsIntegration(random, *app));
 
   if (random.next_bool()) {
     bool dev_mode = random.next_bool();
-
     auto get_location_type = [&seed_str, &random,
                               &dev_mode]() -> IsolatedWebAppStorageLocation {
       if (!dev_mode) {
@@ -1029,7 +1069,7 @@ std::unique_ptr<WebApp> CreateRandomWebApp(CreateRandomWebAppParams params) {
             /*dev_mode=*/false};
       } else {
         constexpr size_t kNumLocationTypes =
-            absl::variant_size<IsolatedWebAppStorageLocation::Variant>::value;
+            std::variant_size<IsolatedWebAppStorageLocation::Variant>::value;
         std::array<IsolatedWebAppStorageLocation, kNumLocationTypes>
             location_types = {
                 IwaStorageOwnedBundle{
@@ -1047,7 +1087,7 @@ std::unique_ptr<WebApp> CreateRandomWebApp(CreateRandomWebAppParams params) {
     };
 
     base::Version version = base::Version({
-        random.next_uint(),
+        random.next_uint(UINT32_MAX - 1U),
         random.next_uint(),
         random.next_uint(),
     });
@@ -1063,11 +1103,21 @@ std::unique_ptr<WebApp> CreateRandomWebApp(CreateRandomWebAppParams params) {
       idb.SetControlledFramePartitions({"partition_name"});
     }
     if (random.next_bool()) {
-      base::Version pending_version = base::Version({
-          random.next_uint(),
-          random.next_uint(),
-          random.next_uint(),
-      });
+      base::Version pending_version = [&] {
+        if (random.next_bool()) {
+          // Case where `pending_version == version`. Useful for validating key
+          // rotation scenarios.
+          return version;
+        }
+        // Otherwise, create `pending_version > version`.
+        uint32_t major_version = version.components()[0];
+        CHECK_LT(major_version, UINT32_MAX - 1U);
+        uint32_t delta = random.next_uint(UINT32_MAX - 1U - major_version) + 1;
+        // `major_version` + `delta` < UINT32_MAX.
+        return base::Version(
+            {major_version + delta, random.next_uint(), random.next_uint()});
+      }();
+      CHECK_GE(pending_version, version);
       IsolationData::PendingUpdateInfo pending_update_info(
           get_location_type(), pending_version, integrity_block_data);
       idb.SetPendingUpdateInfo(std::move(pending_update_info));
@@ -1083,11 +1133,10 @@ std::unique_ptr<WebApp> CreateRandomWebApp(CreateRandomWebAppParams params) {
       random, proto::LinkCapturingUserPreference, /*skip_zero=*/false));
 
   app->SetLatestInstallTime(random.next_time());
-
   if (random.next_bool()) {
-    GeneratedIconFix generated_icon_fix;
-    generated_icon_fix.set_source(
-        NEXT_PROTO_ENUM(random, GeneratedIconFixSource, /*skip_zero=*/true));
+    proto::GeneratedIconFix generated_icon_fix;
+    generated_icon_fix.set_source(NEXT_PROTO_ENUM(
+        random, proto::GeneratedIconFixSource, /*skip_zero=*/true));
     generated_icon_fix.set_window_start_time(random.next_proto_time());
     if (random.next_bool()) {
       generated_icon_fix.set_last_attempt_time(random.next_proto_time());
@@ -1098,12 +1147,18 @@ std::unique_ptr<WebApp> CreateRandomWebApp(CreateRandomWebAppParams params) {
 
   app->SetSupportedLinksOfferIgnoreCount(random.next_uint());
   app->SetSupportedLinksOfferDismissCount(random.next_uint());
+  app->SetRelatedApplications(CreateRandomRelatedApplications(random));
+  app->SetDiyAppIconsMaskedOnMac(random.next_bool());
 
-  app->SetIsDiyApp(random.next_bool());
+  if (random.next_bool()) {
+    app->SetUpdateToken(base::NumberToString(random.next_uint()));
+  }
+
   return app;
 }
 
 void TestAcceptDialogCallback(
+    base::WeakPtr<WebAppScreenshotFetcher>,
     content::WebContents* initiator_web_contents,
     std::unique_ptr<WebAppInstallInfo> web_app_info,
     WebAppInstallationAcceptanceCallback acceptance_callback) {
@@ -1113,6 +1168,7 @@ void TestAcceptDialogCallback(
 }
 
 void TestDeclineDialogCallback(
+    base::WeakPtr<WebAppScreenshotFetcher>,
     content::WebContents* initiator_web_contents,
     std::unique_ptr<WebAppInstallInfo> web_app_info,
     WebAppInstallationAcceptanceCallback acceptance_callback) {
@@ -1231,16 +1287,4 @@ std::vector<web_package::SignedWebBundleSignatureInfo> CreateSignatures() {
   return signatures;
 }
 
-#if BUILDFLAG(IS_CHROMEOS_LACROS)
-ScopedSkipMainProfileCheck::ScopedSkipMainProfileCheck() {
-  EXPECT_FALSE(IsMainProfileCheckSkippedForTesting());
-  SetSkipMainProfileCheckForTesting(/*skip_check=*/true);
-}
-
-ScopedSkipMainProfileCheck::~ScopedSkipMainProfileCheck() {
-  SetSkipMainProfileCheckForTesting(/*skip_check=*/false);
-}
-#endif
-
-}  // namespace test
-}  // namespace web_app
+}  // namespace web_app::test

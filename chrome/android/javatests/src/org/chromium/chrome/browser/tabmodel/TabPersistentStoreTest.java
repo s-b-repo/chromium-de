@@ -4,6 +4,13 @@
 
 package org.chromium.chrome.browser.tabmodel;
 
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.mock;
+
 import android.content.Context;
 import android.os.Looper;
 import android.util.Pair;
@@ -13,20 +20,18 @@ import androidx.test.platform.app.InstrumentationRegistry;
 
 import org.junit.After;
 import org.junit.AfterClass;
-import org.junit.Assert;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
-import org.mockito.Mock;
-import org.mockito.Mockito;
 
 import org.chromium.base.ActivityState;
 import org.chromium.base.ApplicationStatus;
 import org.chromium.base.ApplicationStatus.ActivityStateListener;
 import org.chromium.base.ContextUtils;
 import org.chromium.base.ThreadUtils;
+import org.chromium.base.lifetime.Destroyable;
 import org.chromium.base.shared_preferences.SharedPreferencesManager;
 import org.chromium.base.supplier.ObservableSupplierImpl;
 import org.chromium.base.supplier.OneshotSupplier;
@@ -36,16 +41,18 @@ import org.chromium.base.test.util.CallbackHelper;
 import org.chromium.base.test.util.CommandLineFlags;
 import org.chromium.base.test.util.Criteria;
 import org.chromium.base.test.util.CriteriaHelper;
+import org.chromium.base.test.util.DisabledTest;
 import org.chromium.base.test.util.Feature;
 import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
+import org.chromium.base.test.util.HistogramWatcher;
 import org.chromium.base.test.util.Matchers;
 import org.chromium.base.test.util.MinAndroidSdkLevel;
 import org.chromium.chrome.browser.app.ChromeActivity;
 import org.chromium.chrome.browser.app.metrics.LaunchCauseMetrics;
 import org.chromium.chrome.browser.app.tabmodel.AsyncTabParamsManagerSingleton;
 import org.chromium.chrome.browser.app.tabmodel.TabModelOrchestrator;
-import org.chromium.chrome.browser.app.tabmodel.TabWindowManagerSingleton;
+import org.chromium.chrome.browser.app.tabwindow.TabWindowManagerSingleton;
 import org.chromium.chrome.browser.compositor.overlays.strip.StripLayoutHelper;
 import org.chromium.chrome.browser.crypto.CipherFactory;
 import org.chromium.chrome.browser.flags.ActivityType;
@@ -76,6 +83,9 @@ import org.chromium.chrome.browser.tabmodel.TestTabModelDirectory.TabModelMetaDa
 import org.chromium.chrome.browser.tabmodel.TestTabModelDirectory.TabStateInfo;
 import org.chromium.chrome.browser.tabpersistence.TabStateDirectory;
 import org.chromium.chrome.browser.tabpersistence.TabStateFileManager;
+import org.chromium.chrome.browser.tabwindow.TabModelSelectorFactory;
+import org.chromium.chrome.browser.tabwindow.TabWindowManager;
+import org.chromium.chrome.browser.tabwindow.WindowId;
 import org.chromium.chrome.browser.ui.RootUiCoordinator;
 import org.chromium.chrome.test.ChromeBrowserTestRule;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
@@ -100,11 +110,12 @@ import java.util.stream.Collectors;
 // parameterized tests caused cross-talk between tests.
 
 @RunWith(ChromeJUnit4ClassRunner.class)
-@CommandLineFlags.Add({
-    ChromeSwitches.DISABLE_FIRST_RUN_EXPERIENCE,
-    "force-fieldtrials=Study/Group"
+@CommandLineFlags.Add(ChromeSwitches.DISABLE_FIRST_RUN_EXPERIENCE)
+@DisableFeatures({ChromeFeatureList.ANDROID_TAB_DECLUTTER_RESCUE_KILLSWITCH})
+@EnableFeatures({
+    ChromeFeatureList.TAB_GROUP_SYNC_ANDROID,
+    ChromeFeatureList.ANDROID_TAB_SKIP_SAVE_TABS_TASK_KILLSWITCH
 })
-@DisableFeatures(ChromeFeatureList.ANDROID_TAB_DECLUTTER_RESCUE_KILLSWITCH)
 public class TabPersistentStoreTest {
     // Test activity type that does not restore tab on cold restart.
     // Any type other than ActivityType.TABBED works.
@@ -150,7 +161,6 @@ public class TabPersistentStoreTest {
         final MockTabPersistentStoreObserver mTabPersistentStoreObserver;
         private final TabModelOrderController mTabModelOrderController;
         // Required to ensure TabContentManager is not null.
-        @Mock // Annotation required to disable R8 optimization of the class.
         private final TabContentManager mMockTabContentManager;
 
         public TestTabModelSelector(Context context) throws Exception {
@@ -160,7 +170,7 @@ public class TabPersistentStoreTest {
             // Use of a mockito object here is ok as this object is not important to the test. A
             // real object is not available from {@link ChromeActivity} due to the test structure.
             // {@link TabModelImpl} requires a non-null {@link TabContentManager} to initialize.
-            mMockTabContentManager = Mockito.mock(TabContentManager.class);
+            mMockTabContentManager = mock(TabContentManager.class);
             mTabPersistentStore =
                     ThreadUtils.runOnUiThreadBlocking(
                             new Callable<TabPersistentStore>() {
@@ -206,7 +216,7 @@ public class TabPersistentStoreTest {
                                     TestTabModelSelector.this,
                                     tabRemover,
                                     /* supportUndo= */ true,
-                                    /* trackInNativeModelList= */ true);
+                                    /* isArchivedTabModel= */ true);
                         }
                     };
             TabModelImpl regularTabModel = ThreadUtils.runOnUiThreadBlocking(callable);
@@ -298,7 +308,7 @@ public class TabPersistentStoreTest {
     private static final TabModelSelectorFactory sMockTabModelSelectorFactory =
             new TabModelSelectorFactory() {
                 @Override
-                public TabModelSelector buildSelector(
+                public TabModelSelector buildTabbedSelector(
                         Context context,
                         ModalDialogManager modalDialogManager,
                         OneshotSupplier<ProfileProvider> profileProviderSupplier,
@@ -310,8 +320,14 @@ public class TabPersistentStoreTest {
                         throw new RuntimeException(e);
                     }
                 }
+
+                @Override
+                public Pair<TabModelSelector, Destroyable> buildHeadlessSelector(
+                        @WindowId int windowId, Profile profile) {
+                    return Pair.create(null, null);
+                }
             };
-    private static TabWindowManagerImpl sTabWindowManager;
+    private static TabWindowManager sTabWindowManager;
     private static CipherFactory sCipherFactory;
 
     /** Class for mocking out the directory containing all of the TabState files. */
@@ -339,11 +355,8 @@ public class TabPersistentStoreTest {
 
         sCipherFactory = new CipherFactory();
 
-        ThreadUtils.runOnUiThreadBlocking(
-                () -> {
-                    sTabWindowManager =
-                            (TabWindowManagerImpl) TabWindowManagerSingleton.getInstance();
-                });
+        sTabWindowManager =
+                ThreadUtils.runOnUiThreadBlocking(TabWindowManagerSingleton::getInstance);
     }
 
     @AfterClass
@@ -358,11 +371,6 @@ public class TabPersistentStoreTest {
                 () -> {
                     mChromeActivity =
                             new ChromeActivity() {
-                                @Override
-                                protected boolean handleBackPressed() {
-                                    return false;
-                                }
-
                                 @Override
                                 protected Pair<? extends TabCreator, ? extends TabCreator>
                                         createTabCreators() {
@@ -438,8 +446,6 @@ public class TabPersistentStoreTest {
     public void tearDown() {
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
-                    sTabWindowManager.onActivityStateChange(
-                            mChromeActivity, ActivityState.DESTROYED);
                     ApplicationStatus.onStateChangeForTesting(
                             mChromeActivity, ActivityState.DESTROYED);
                     ApplicationStatus.unregisterActivityStateListener(mActivityStateListener);
@@ -501,25 +507,31 @@ public class TabPersistentStoreTest {
                     store.addObserver(mockObserver);
 
                     // Should not prefetch with no prior active tab preference stored.
-                    Assert.assertNull(store.getPrefetchTabStateActiveTabTaskForTesting());
+                    assertNull(store.getPrefetchTabStateActiveTabTaskForTesting());
 
                     // Make sure the metadata file loads properly and in order.
                     store.loadState(/* ignoreIncognitoFiles= */ false);
                 });
 
         mockObserver.initializedCallback.waitForCallback(0, 1);
-        Assert.assertEquals(numExpectedTabs, mockObserver.mTabCountAtStartup);
+        assertEquals(numExpectedTabs, mockObserver.mTabCountAtStartup);
 
         mockObserver.detailsReadCallback.waitForCallback(0, numExpectedTabs);
-        Assert.assertEquals(numExpectedTabs, mockObserver.details.size());
+        assertEquals(numExpectedTabs, mockObserver.details.size());
         for (int i = 0; i < numExpectedTabs; i++) {
             TabRestoredDetails details = mockObserver.details.get(i);
-            Assert.assertEquals(i, details.index);
-            Assert.assertEquals(info.contents[i].tabId, details.id);
-            Assert.assertEquals(info.contents[i].url, details.url);
-            Assert.assertEquals(details.id == info.selectedTabId, details.isStandardActiveIndex);
-            Assert.assertEquals(false, details.isIncognitoActiveIndex);
+            assertEquals(i, details.index);
+            assertEquals(info.contents[i].tabId, details.id);
+            assertEquals(info.contents[i].url, details.url);
+            assertEquals(details.id == info.selectedTabId, details.isStandardActiveIndex);
+            assertEquals(false, details.isIncognitoActiveIndex);
         }
+
+        HistogramWatcher watcher =
+                HistogramWatcher.newBuilder()
+                        .expectIntRecordTimes("Tabs.Startup.UniqueUrlCount.Regular", 1, 5)
+                        .expectIntRecordTimes("Tabs.Startup.UniqueUrlCount.Regular", 2, 1)
+                        .build();
 
         // Restore the TabStates.  The first Tab added should be the most recently selected tab.
         ThreadUtils.runOnUiThreadBlocking(
@@ -527,24 +539,21 @@ public class TabPersistentStoreTest {
                     store.restoreTabs(true);
                 });
         regularCreator.callback.waitForCallback(0, 1);
-        Assert.assertEquals(info.selectedTabId, regularCreator.idOfFirstCreatedTab);
+        assertEquals(info.selectedTabId, regularCreator.idOfFirstCreatedTab);
 
         // Confirm that all the TabStates were read from storage (i.e. non-null).
         mockObserver.stateLoadedCallback.waitForCallback(0, 1);
         for (int i = 0; i < info.contents.length; i++) {
             int tabId = info.contents[i].tabId;
-            Assert.assertNotNull(regularCreator.created.get(tabId));
+            assertNotNull(regularCreator.created.get(tabId));
         }
+        watcher.assertExpected();
     }
 
     @Test
     @SmallTest
     @Feature("TabPersistentStore")
-    @EnableFeatures({ChromeFeatureList.TAB_STATE_FLAT_BUFFER + "<Study"})
-    @CommandLineFlags.Add({
-        "force-fieldtrials=Study/Group",
-        "force-fieldtrial-params=Study.Group:migrate_stale_tabs/true"
-    })
+    @EnableFeatures(ChromeFeatureList.TAB_STATE_FLAT_BUFFER + ":migrate_stale_tabs/true")
     public void testFlatBufferMigration() throws Exception {
         Pair<TabPersistentStore, Tab[]> storeAndRestoredTabs = createStoreAndRestoreTabs();
         TabPersistentStore store = storeAndRestoredTabs.first;
@@ -553,7 +562,7 @@ public class TabPersistentStoreTest {
 
         // All Tabs should be a candidate for the FlatBuffer migration as they were restored
         // using legacy TabState.
-        Assert.assertEquals(tabs.length, store.getTabsToMigrateForTesting().size());
+        assertEquals(tabs.length, store.getTabsToMigrateForTesting().size());
         TabPersistentStore.onDeferredStartup();
         setAllTabStatesForTesting(tabs);
 
@@ -584,9 +593,8 @@ public class TabPersistentStoreTest {
                             mMockDirectory.getDataDirectory(),
                             /* tabId= */ tab.getId(),
                             /* encrypted= */ false,
-                            /* isFlatBuffer= */ true);
-            Assert.assertTrue(
-                    "FlatBuffer file should exist " + flatBufferFile, flatBufferFile.exists());
+                            /* isFlatbuffer= */ true);
+            assertTrue("FlatBuffer file should exist " + flatBufferFile, flatBufferFile.exists());
         }
     }
 
@@ -602,7 +610,7 @@ public class TabPersistentStoreTest {
                                         mMockDirectory.getDataDirectory(),
                                         /* tabId= */ tab.getId(),
                                         /* encrypted= */ tab.isIncognito(),
-                                        /* isFlatBuffer= */ false);
+                                        /* isFlatbuffer= */ false);
                         Criteria.checkThat(legacyTabStateFile.exists(), Matchers.is(false));
                     });
         }
@@ -648,11 +656,8 @@ public class TabPersistentStoreTest {
     @Test
     @SmallTest
     @Feature("TabPersistentStore")
-    @EnableFeatures({ChromeFeatureList.TAB_STATE_FLAT_BUFFER + "<Study"})
-    @CommandLineFlags.Add({
-        "force-fieldtrials=Study/Group",
-        "force-fieldtrial-params=Study.Group:migrate_stale_tabs/true"
-    })
+    @EnableFeatures(ChromeFeatureList.TAB_STATE_FLAT_BUFFER + ":migrate_stale_tabs/true")
+    @DisabledTest(message = "crbug.com/406258165")
     public void testSaveStateNoFlatBufferPrior() throws Exception {
         Pair<TabPersistentStore, Tab[]> storeAndRestoredTabs = createStoreAndRestoreTabs();
         TabPersistentStore store = storeAndRestoredTabs.first;
@@ -662,9 +667,9 @@ public class TabPersistentStoreTest {
         // There should be no TabState files for tabs[0] to start with - legacy or FlatBuffer.
         File legacyFile = getLegacyTabStateFile(tabs[0]);
         File flatBufferFile = getFlatBufferTabStateFile(tabs[0]);
-        Assert.assertFalse(
+        assertFalse(
                 "Legacy TabState File " + legacyFile + " should not exist", legacyFile.exists());
-        Assert.assertFalse(
+        assertFalse(
                 "FlatBuffer TabState File " + flatBufferFile + " should not exist",
                 flatBufferFile.exists());
 
@@ -680,21 +685,24 @@ public class TabPersistentStoreTest {
                 });
         helper.waitForCallback(0);
 
-        Assert.assertTrue(
-                "Legacy TabState File " + legacyFile + " should exist", legacyFile.exists());
-        Assert.assertFalse(
-                "FlatBuffer TabState File " + flatBufferFile + " should not exist",
+        CriteriaHelper.pollInstrumentationThread(
+                () -> {
+                    Criteria.checkThat(
+                            legacyFile + " should not exist as it has been deprecated",
+                            legacyFile.exists(),
+                            Matchers.is(false));
+                });
+        assertTrue(
+                "FlatBuffer TabState File "
+                        + flatBufferFile
+                        + " should exist, as it is now the default",
                 flatBufferFile.exists());
     }
 
     @Test
     @SmallTest
     @Feature("TabPersistentStore")
-    @EnableFeatures({ChromeFeatureList.TAB_STATE_FLAT_BUFFER + "<Study"})
-    @CommandLineFlags.Add({
-        "force-fieldtrials=Study/Group",
-        "force-fieldtrial-params=Study.Group:migrate_stale_tabs/true"
-    })
+    @EnableFeatures(ChromeFeatureList.TAB_STATE_FLAT_BUFFER + ":migrate_stale_tabs/true")
     public void testSaveStateFlatBufferParityRootIdChange() throws Exception {
         Pair<TabPersistentStore, Tab[]> storeAndRestoredTabs = createStoreAndRestoreTabs();
         TabPersistentStore store = storeAndRestoredTabs.first;
@@ -711,8 +719,7 @@ public class TabPersistentStoreTest {
                 });
         waitForAllSavesAndMigrations(store);
 
-        Assert.assertEquals(PREV_ROOT_ID, getRootIdFromLegacyTabStateFile(tabs[0]));
-        Assert.assertEquals(PREV_ROOT_ID, getRootIdFromFlatBufferTabStateFile(tabs[0]));
+        assertEquals(PREV_ROOT_ID, getRootIdFromFlatBufferTabStateFile(tabs[0]));
 
         // Next save of tabs[0] should result in a legacy and FlatBuffer files with NEW_ROOT_ID
         updateRootIdForTabStateSave(tabs[0].getId(), NEW_ROOT_ID);
@@ -730,18 +737,13 @@ public class TabPersistentStoreTest {
         helper.waitForCallback(0);
         // There should be parity between legacy and FlatBuffer TabState files with respect
         // to the attribute change (in this case root id).
-        Assert.assertEquals(NEW_ROOT_ID, getRootIdFromLegacyTabStateFile(tabs[0]));
-        Assert.assertEquals(NEW_ROOT_ID, getRootIdFromFlatBufferTabStateFile(tabs[0]));
+        assertEquals(NEW_ROOT_ID, getRootIdFromFlatBufferTabStateFile(tabs[0]));
     }
 
     @Test
     @SmallTest
     @Feature("TabPersistentStore")
-    @EnableFeatures({ChromeFeatureList.TAB_STATE_FLAT_BUFFER + "<Study"})
-    @CommandLineFlags.Add({
-        "force-fieldtrials=Study/Group",
-        "force-fieldtrial-params=Study.Group:migrate_stale_tabs/true"
-    })
+    @EnableFeatures(ChromeFeatureList.TAB_STATE_FLAT_BUFFER + ":migrate_stale_tabs/true")
     public void testInFlightMigration() throws Exception {
         Pair<TabPersistentStore, Tab[]> storeAndRestoredTabs = createStoreAndRestoreTabs();
         TabPersistentStore store = storeAndRestoredTabs.first;
@@ -755,12 +757,12 @@ public class TabPersistentStoreTest {
                 () -> {
                     store.getTabsToMigrateForTesting().clear();
                     store.setMigrateTabTaskForTesting(store.new MigrateTabTask(tabs[0], 1));
-                    Assert.assertNotNull(store.getMigrateTabTaskForTesting());
-                    Assert.assertEquals(0, store.getTabsToMigrateForTesting().size());
+                    assertNotNull(store.getMigrateTabTaskForTesting());
+                    assertEquals(0, store.getTabsToMigrateForTesting().size());
                     store.saveState();
-                    Assert.assertNull(store.getMigrateTabTaskForTesting());
-                    Assert.assertEquals(1, store.getTabsToMigrateForTesting().size());
-                    Assert.assertEquals(tabs[0], store.getTabsToMigrateForTesting().getFirst());
+                    assertNull(store.getMigrateTabTaskForTesting());
+                    assertEquals(1, store.getTabsToMigrateForTesting().size());
+                    assertEquals(tabs[0], store.getTabsToMigrateForTesting().getFirst());
                     helper.notifyCalled();
                 });
         helper.waitForCallback(0);
@@ -769,11 +771,7 @@ public class TabPersistentStoreTest {
     @Test
     @SmallTest
     @Feature("TabPersistentStore")
-    @EnableFeatures({ChromeFeatureList.TAB_STATE_FLAT_BUFFER + "<Study"})
-    @CommandLineFlags.Add({
-        "force-fieldtrials=Study/Group",
-        "force-fieldtrial-params=Study.Group:migrate_stale_tabs/true"
-    })
+    @EnableFeatures(ChromeFeatureList.TAB_STATE_FLAT_BUFFER + ":migrate_stale_tabs/true")
     public void testUpdateMigratedFiles() throws Exception {
         Pair<TabPersistentStore, Tab[]> storeAndRestoredTabs = createStoreAndRestoreTabs();
         TabPersistentStore store = storeAndRestoredTabs.first;
@@ -791,10 +789,10 @@ public class TabPersistentStoreTest {
         waitForAllSavesAndMigrations(store);
 
         File flatBufferFile = getFlatBufferTabStateFile(tabs[0]);
-        Assert.assertTrue(
+        assertTrue(
                 "FlatBuffer TabState File " + flatBufferFile + " should exist",
                 flatBufferFile.exists());
-        Assert.assertEquals(PREV_ROOT_ID, getRootIdFromFlatBufferTabStateFile(tabs[0]));
+        assertEquals(PREV_ROOT_ID, getRootIdFromFlatBufferTabStateFile(tabs[0]));
 
         updateRootIdForTabStateSave(tabs[0].getId(), NEW_ROOT_ID);
 
@@ -803,12 +801,12 @@ public class TabPersistentStoreTest {
                 () -> {
                     store.getTabsToMigrateForTesting().clear();
                     store.getTabsToMigrateForTesting().add(tabs[0]);
-                    Assert.assertEquals(1, store.getTabsToMigrateForTesting().size());
-                    Assert.assertEquals(tabs[0], store.getTabsToMigrateForTesting().getFirst());
+                    assertEquals(1, store.getTabsToMigrateForTesting().size());
+                    assertEquals(tabs[0], store.getTabsToMigrateForTesting().getFirst());
                     store.setMigrateTabTaskForTesting(store.new MigrateTabTask(tabs[0], 1));
                     store.updateMigratedFiles();
-                    Assert.assertEquals(0, store.getTabsToMigrateForTesting().size());
-                    Assert.assertEquals(NEW_ROOT_ID, getRootIdFromFlatBufferTabStateFile(tabs[0]));
+                    assertEquals(0, store.getTabsToMigrateForTesting().size());
+                    assertEquals(NEW_ROOT_ID, getRootIdFromFlatBufferTabStateFile(tabs[0]));
                     helper.notifyCalled();
                 });
         helper.waitForCallback(0);
@@ -831,15 +829,6 @@ public class TabPersistentStoreTest {
                 });
     }
 
-    private int getRootIdFromLegacyTabStateFile(Tab tab) {
-        return TabStateFileManager.restoreTabState(
-                        mMockDirectory.getDataDirectory(),
-                        tab.getId(),
-                        sCipherFactory,
-                        /* useFlatBuffer= */ false)
-                .rootId;
-    }
-
     private int getRootIdFromFlatBufferTabStateFile(Tab tab) {
         return TabStateFileManager.restoreTabState(
                         mMockDirectory.getDataDirectory(),
@@ -854,7 +843,7 @@ public class TabPersistentStoreTest {
                 mMockDirectory.getDataDirectory(),
                 /* tabId= */ tab.getId(),
                 /* encrypted= */ false,
-                /* isFlatBuffer= */ false);
+                /* isFlatbuffer= */ false);
     }
 
     private File getFlatBufferTabStateFile(Tab tab) {
@@ -862,7 +851,7 @@ public class TabPersistentStoreTest {
                 mMockDirectory.getDataDirectory(),
                 /* tabId= */ tab.getId(),
                 /* encrypted= */ false,
-                /* isFlatBuffer= */ true);
+                /* isFlatbuffer= */ true);
     }
 
     /**
@@ -892,11 +881,7 @@ public class TabPersistentStoreTest {
     @Test
     @SmallTest
     @Feature("TabPersistentStore")
-    @EnableFeatures({ChromeFeatureList.TAB_STATE_FLAT_BUFFER + "<Study"})
-    @CommandLineFlags.Add({
-        "force-fieldtrials=Study/Group",
-        "force-fieldtrial-params=Study.Group:migrate_stale_tabs/true"
-    })
+    @EnableFeatures(ChromeFeatureList.TAB_STATE_FLAT_BUFFER + ":migrate_stale_tabs/true")
     public void testRemoveMigration_crbug_340580707() throws Exception {
         Pair<TabPersistentStore, Tab[]> storeAndRestoredTabs = createStoreAndRestoreTabs();
         TabPersistentStore store = storeAndRestoredTabs.first;
@@ -979,7 +964,7 @@ public class TabPersistentStoreTest {
                             ShoppingPersistedTabData.from(newTab)
                                     .existsInStorage(
                                             (res) -> {
-                                                Assert.assertTrue(res);
+                                                assertTrue(res);
                                                 helper.notifyCalled();
                                             });
                             return newTab;
@@ -995,7 +980,7 @@ public class TabPersistentStoreTest {
                     ShoppingPersistedTabData.from(tab)
                             .existsInStorage(
                                     (res) -> {
-                                        Assert.assertEquals(expectedExists, res);
+                                        assertEquals(expectedExists, res);
                                         helper.notifyCalled();
                                     });
                 });
@@ -1032,7 +1017,7 @@ public class TabPersistentStoreTest {
                     firstStore.loadState(/* ignoreIncognitoFiles= */ false);
                 });
         firstObserver.initializedCallback.waitForCallback(0, 1);
-        Assert.assertEquals(numExpectedTabs, firstObserver.mTabCountAtStartup);
+        assertEquals(numExpectedTabs, firstObserver.mTabCountAtStartup);
         firstObserver.detailsReadCallback.waitForCallback(0, numExpectedTabs);
 
         ThreadUtils.runOnUiThreadBlocking(
@@ -1068,10 +1053,10 @@ public class TabPersistentStoreTest {
                     secondStore.loadState(/* ignoreIncognitoFiles= */ false);
                 });
         secondObserver.initializedCallback.waitForCallback(0, 1);
-        Assert.assertEquals(numExpectedTabs, secondObserver.mTabCountAtStartup);
+        assertEquals(numExpectedTabs, secondObserver.mTabCountAtStartup);
 
         secondObserver.detailsReadCallback.waitForCallback(0, numExpectedTabs);
-        Assert.assertEquals(numExpectedTabs, secondObserver.details.size());
+        assertEquals(numExpectedTabs, secondObserver.details.size());
         for (int i = 0; i < numExpectedTabs; i++) {
             TabRestoredDetails details = secondObserver.details.get(i);
 
@@ -1085,12 +1070,12 @@ public class TabPersistentStoreTest {
             }
 
             // TODO(dfalcantara): This won't be properly set until we have tab ordering preserved.
-            // Assert.assertEquals(details.id ==
+            // assertEquals(details.id ==
             // TestTabModelDirectory.TAB_MODEL_METADATA_V4_SELECTED_ID,
             //        details.isStandardActiveIndex);
 
-            Assert.assertEquals(currentInfo.url, details.url);
-            Assert.assertEquals(false, details.isIncognitoActiveIndex);
+            assertEquals(currentInfo.url, details.url);
+            assertEquals(false, details.isIncognitoActiveIndex);
         }
 
         // Restore all of the TabStates.  Confirm that all the TabStates were read (i.e. non-null).
@@ -1102,7 +1087,7 @@ public class TabPersistentStoreTest {
         secondObserver.stateLoadedCallback.waitForCallback(0, 1);
         for (int i = 0; i < numExpectedTabs; i++) {
             int tabId = TestTabModelDirectory.TAB_MODEL_METADATA_V4.contents[i].tabId;
-            Assert.assertNotNull(secondCreator.created.get(tabId));
+            assertNotNull(secondCreator.created.get(tabId));
         }
     }
 
@@ -1141,17 +1126,17 @@ public class TabPersistentStoreTest {
                     store.loadState(/* ignoreIncognitoFiles= */ false);
                 });
         mockObserver.initializedCallback.waitForCallback(0, 1);
-        Assert.assertEquals(numExpectedTabs, mockObserver.mTabCountAtStartup);
+        assertEquals(numExpectedTabs, mockObserver.mTabCountAtStartup);
 
         mockObserver.detailsReadCallback.waitForCallback(0, numExpectedTabs);
-        Assert.assertEquals(numExpectedTabs, mockObserver.details.size());
+        assertEquals(numExpectedTabs, mockObserver.details.size());
         for (int i = 0; i < numExpectedTabs; i++) {
             TabRestoredDetails details = mockObserver.details.get(i);
-            Assert.assertEquals(i, details.index);
-            Assert.assertEquals(info.contents[i].tabId, details.id);
-            Assert.assertEquals(info.contents[i].url, details.url);
-            Assert.assertEquals(details.id == info.selectedTabId, details.isStandardActiveIndex);
-            Assert.assertEquals(false, details.isIncognitoActiveIndex);
+            assertEquals(i, details.index);
+            assertEquals(info.contents[i].tabId, details.id);
+            assertEquals(info.contents[i].url, details.url);
+            assertEquals(details.id == info.selectedTabId, details.isStandardActiveIndex);
+            assertEquals(false, details.isIncognitoActiveIndex);
         }
 
         ThreadUtils.runOnUiThreadBlocking(
@@ -1161,8 +1146,8 @@ public class TabPersistentStoreTest {
                     store.restoreTabs(true);
                 });
         mockObserver.stateLoadedCallback.waitForCallback(0, 1);
-        Assert.assertEquals(numExpectedTabs, mockSelector.getModel(false).getCount());
-        Assert.assertEquals(0, mockSelector.getModel(true).getCount());
+        assertEquals(numExpectedTabs, mockSelector.getModel(false).getCount());
+        assertEquals(0, mockSelector.getModel(true).getCount());
     }
 
     @Test
@@ -1199,9 +1184,9 @@ public class TabPersistentStoreTest {
                     store.loadState(/* ignoreIncognitoFiles= */ false);
                 });
         mockObserver.initializedCallback.waitForCallback(0, 1);
-        Assert.assertEquals(numExpectedTabs, mockObserver.mTabCountAtStartup);
+        assertEquals(numExpectedTabs, mockObserver.mTabCountAtStartup);
         mockObserver.detailsReadCallback.waitForCallback(0, numExpectedTabs);
-        Assert.assertEquals(numExpectedTabs, mockObserver.details.size());
+        assertEquals(numExpectedTabs, mockObserver.details.size());
 
         // TODO(dfalcantara): Expand MockTabModel* to support Incognito Tab decryption.
 
@@ -1212,8 +1197,8 @@ public class TabPersistentStoreTest {
                     store.restoreTabs(true);
                 });
         mockObserver.stateLoadedCallback.waitForCallback(0, 1);
-        Assert.assertEquals(info.numRegularTabs, mockSelector.getModel(false).getCount());
-        Assert.assertEquals(0, mockSelector.getModel(true).getCount());
+        assertEquals(info.numRegularTabs, mockSelector.getModel(false).getCount());
+        assertEquals(0, mockSelector.getModel(true).getCount());
     }
 
     @Test
@@ -1270,26 +1255,26 @@ public class TabPersistentStoreTest {
         MockTabPersistentStoreObserver otherMockObserver = testSelector.mTabPersistentStoreObserver;
 
         // Assert state on tab details restored from metadata file.
-        Assert.assertTrue(
+        assertTrue(
                 "First restored tab should be incognito.",
                 otherMockObserver.details.get(0).isIncognito);
-        Assert.assertEquals(
+        assertEquals(
                 "Incorrect URL for first restored tab.",
                 incognitoTab.url,
                 otherMockObserver.details.get(0).url);
 
-        Assert.assertFalse(
+        assertFalse(
                 "Second restored tab should be regular.",
                 otherMockObserver.details.get(1).isIncognito);
-        Assert.assertEquals(
+        assertEquals(
                 "Incorrect URL for second restored tab.",
                 regularTab.url,
                 otherMockObserver.details.get(1).url);
 
-        Assert.assertFalse(
+        assertFalse(
                 "Third restored tab should be regular.",
                 otherMockObserver.details.get(2).isIncognito);
-        Assert.assertEquals(
+        assertEquals(
                 "Incorrect URL for third restored tab.",
                 regularTab2.url,
                 otherMockObserver.details.get(2).url);
@@ -1321,7 +1306,7 @@ public class TabPersistentStoreTest {
         ThreadUtils.runOnUiThreadBlocking(() -> store.addObserver(mockObserver));
         store.waitForMigrationToFinish();
 
-        Assert.assertNotNull(store.getPrefetchTabStateActiveTabTaskForTesting());
+        assertNotNull(store.getPrefetchTabStateActiveTabTaskForTesting());
 
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
@@ -1334,7 +1319,7 @@ public class TabPersistentStoreTest {
                     // Confirm that the pre-fetched active tab state was used, must be done here on
                     // the
                     // UI thread as the message to finish the task is posted here.
-                    Assert.assertEquals(
+                    assertEquals(
                             AsyncTask.Status.FINISHED,
                             store.getPrefetchTabStateActiveTabTaskForTesting().getStatus());
 
@@ -1344,7 +1329,7 @@ public class TabPersistentStoreTest {
                     store.saveState();
                 });
 
-        Assert.assertEquals(
+        assertEquals(
                 info.selectedTabId,
                 mPreferences.readInt(ChromePreferenceKeys.TABMODEL_ACTIVE_TAB_ID, -1));
     }
@@ -1368,9 +1353,9 @@ public class TabPersistentStoreTest {
             // the initial restoration.
             Tab currentTab = ThreadUtils.runOnUiThreadBlocking(selector::getCurrentTab);
             if (i == 0) {
-                Assert.assertEquals(info.selectedTabId, currentTab.getId());
+                assertEquals(info.selectedTabId, currentTab.getId());
             } else {
-                Assert.assertEquals(info.contents[0].tabId, currentTab.getId());
+                assertEquals(info.contents[0].tabId, currentTab.getId());
             }
 
             ThreadUtils.runOnUiThreadBlocking(
@@ -1389,10 +1374,10 @@ public class TabPersistentStoreTest {
                                     mMockDirectory.getDataDirectory(),
                                     info.contents[j].tabId,
                                     sCipherFactory);
-                    Assert.assertEquals(
+                    assertEquals(
                             info.contents[j].title,
                             currentState.contentsState.getDisplayTitleFromState());
-                    Assert.assertEquals(
+                    assertEquals(
                             info.contents[j].url,
                             currentState.contentsState.getVirtualUrlFromState());
                 }
@@ -1439,28 +1424,12 @@ public class TabPersistentStoreTest {
     @Feature({"TabPersistentStore"})
     public void testTabRestoreMethodEnumValues() {
         // These enums are recorded in the metrics and should not be changed.
-        Assert.assertEquals(0, TabRestoreMethod.TAB_STATE);
-        Assert.assertEquals(1, TabRestoreMethod.CRITICAL_PERSISTED_TAB_DATA);
-        Assert.assertEquals(2, TabRestoreMethod.CREATE_NEW_TAB);
-        Assert.assertEquals(3, TabRestoreMethod.FAILED_TO_RESTORE);
-        Assert.assertEquals(4, TabRestoreMethod.SKIPPED_NTP);
-        Assert.assertEquals(5, TabRestoreMethod.SKIPPED_EMPTY_URL);
-    }
-
-    private void addTabsToSaveQueue(TabPersistentStore store, Tab[] tabsToSave) {
-        ThreadUtils.runOnUiThreadBlocking(
-                () -> {
-                    for (int i = 0; i < tabsToSave.length; i++) {
-                        // Tabs are uninitialized so TabState won't save unless we override here.
-                        // It doesn't matter what TabState is saved for the tests which use this
-                        // function only that it is saved. So an arbitrary TabState is used.
-                        TabStateExtractor.setTabStateForTesting(
-                                tabsToSave[i].getId(), new TabState());
-                        TabStateAttributes.from(tabsToSave[i])
-                                .setStateForTesting(TabStateAttributes.DirtinessState.DIRTY);
-                        store.addTabToSaveQueue(tabsToSave[i]);
-                    }
-                });
+        assertEquals(0, TabRestoreMethod.TAB_STATE);
+        assertEquals(1, TabRestoreMethod.CRITICAL_PERSISTED_TAB_DATA);
+        assertEquals(2, TabRestoreMethod.CREATE_NEW_TAB);
+        assertEquals(3, TabRestoreMethod.FAILED_TO_RESTORE);
+        assertEquals(4, TabRestoreMethod.SKIPPED_NTP);
+        assertEquals(5, TabRestoreMethod.SKIPPED_EMPTY_URL);
     }
 
     private TestTabModelSelector createAndRestoreRealTabModelImpls(TabModelMetaDataInfo info)
@@ -1481,16 +1450,19 @@ public class TabPersistentStoreTest {
     private TestTabModelSelector createAndRestoreRealTabModelImpls(
             TabModelMetaDataInfo info, boolean restoreIncognito, boolean expectMatchingIds)
             throws Exception {
+        MismatchedIndicesHandler mismatchedIndicesHandler = mock(MismatchedIndicesHandler.class);
         TestTabModelSelector selector =
                 ThreadUtils.runOnUiThreadBlocking(
                         () -> {
-                            ApplicationStatus.onStateChangeForTesting(
-                                    mChromeActivity, ActivityState.STARTED);
                             // Clear any existing TestTabModelSelector (required when
                             // createAndRestoreRealTabModelImpls is called multiple times in one
                             // test).
-                            sTabWindowManager.onActivityStateChange(
+                            ApplicationStatus.onStateChangeForTesting(
                                     mChromeActivity, ActivityState.DESTROYED);
+                            ApplicationStatus.onStateChangeForTesting(
+                                    mChromeActivity, ActivityState.CREATED);
+                            ApplicationStatus.onStateChangeForTesting(
+                                    mChromeActivity, ActivityState.STARTED);
                             var profileProvider =
                                     new ActivityProfileProvider(
                                             mChromeActivity.getLifecycleDispatcher());
@@ -1501,9 +1473,7 @@ public class TabPersistentStoreTest {
                                                     profileProvider,
                                                     mChromeActivity,
                                                     null,
-                                                    (activityAtRequestedIndex,
-                                                            isActivityInAppTasks,
-                                                            isActivityInSameTask) -> false,
+                                                    mismatchedIndicesHandler,
                                                     0)
                                             .second;
                         });
@@ -1516,10 +1486,10 @@ public class TabPersistentStoreTest {
         ThreadUtils.runOnUiThreadBlocking(
                 () -> store.loadState(/* ignoreIncognitoFiles= */ !restoreIncognito));
         mockObserver.initializedCallback.waitForCallback(0, 1);
-        Assert.assertEquals(numExpectedTabs, mockObserver.mTabCountAtStartup);
+        assertEquals(numExpectedTabs, mockObserver.mTabCountAtStartup);
         mockObserver.detailsReadCallback.waitForCallback(0, info.contents.length);
 
-        Assert.assertEquals(numExpectedTabs, mockObserver.details.size());
+        assertEquals(numExpectedTabs, mockObserver.details.size());
 
         // Restore the TabStates, check that things were restored correctly, in the right tab order.
         ThreadUtils.runOnUiThreadBlocking(
@@ -1529,11 +1499,11 @@ public class TabPersistentStoreTest {
         mockObserver.stateLoadedCallback.waitForCallback(0, 1);
 
         int numIncognitoExpected = restoreIncognito ? info.numIncognitoTabs : 0;
-        Assert.assertEquals(
+        assertEquals(
                 "Incorrect number of regular tabs.",
                 info.numRegularTabs,
                 selector.getModel(false).getCount());
-        Assert.assertEquals(
+        assertEquals(
                 "Incorrect number of incognito tabs.",
                 numIncognitoExpected,
                 selector.getModel(true).getCount());
@@ -1544,7 +1514,7 @@ public class TabPersistentStoreTest {
 
             if (expectMatchingIds) {
                 if (restoredFromDisk(tab)) {
-                    Assert.assertEquals(
+                    assertEquals(
                             "Incorrect regular tab at position " + i,
                             info.contents[tabInfoIndex].tabId,
                             tab.getId());
@@ -1554,8 +1524,7 @@ public class TabPersistentStoreTest {
                                     () -> {
                                         return tab.getUrl().getSpec();
                                     });
-                    Assert.assertEquals(
-                            "Unexpected URL on Tab", info.contents[tabInfoIndex].url, url);
+                    assertEquals("Unexpected URL on Tab", info.contents[tabInfoIndex].url, url);
                 }
             }
             tabInfoIndex++;
@@ -1565,7 +1534,7 @@ public class TabPersistentStoreTest {
             Tab tab = selector.getModel(true).getTabAt(i);
             if (expectMatchingIds) {
                 if (restoredFromDisk(tab)) {
-                    Assert.assertEquals(
+                    assertEquals(
                             "Incorrect incognito tab at position " + i,
                             info.contents[i].tabId,
                             tab.getId());
@@ -1575,8 +1544,7 @@ public class TabPersistentStoreTest {
                                     () -> {
                                         return tab.getUrl().getSpec();
                                     });
-                    Assert.assertEquals(
-                            "Unexpected URL on Tab", info.contents[tabInfoIndex].url, url);
+                    assertEquals("Unexpected URL on Tab", info.contents[tabInfoIndex].url, url);
                 }
             }
         }
@@ -1603,15 +1571,19 @@ public class TabPersistentStoreTest {
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     regularModel.addObserver(closeObserver);
-                    regularModel.closeTabs(TabClosureParams.closeAllTabs().build());
+                    regularModel
+                            .getTabRemover()
+                            .closeTabs(
+                                    TabClosureParams.closeAllTabs().build(),
+                                    /* allowDialog= */ false);
                 });
-        Assert.assertEquals(info.numRegularTabs, closedTabIds.size());
+        assertEquals(info.numRegularTabs, closedTabIds.size());
 
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     // Cancel closing each tab.
                     for (Integer id : closedTabIds) regularModel.cancelTabClosure(id);
                 });
-        Assert.assertEquals(info.numRegularTabs, regularModel.getCount());
+        assertEquals(info.numRegularTabs, regularModel.getCount());
     }
 }

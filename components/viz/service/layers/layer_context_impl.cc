@@ -22,13 +22,16 @@
 #include "cc/animation/keyframe_effect.h"
 #include "cc/debug/rendering_stats_instrumentation.h"
 #include "cc/layers/layer_impl.h"
+#include "cc/layers/mirror_layer_impl.h"
 #include "cc/layers/solid_color_layer_impl.h"
+#include "cc/layers/surface_layer_impl.h"
 #include "cc/layers/tile_display_layer_impl.h"
 #include "cc/trees/layer_tree_host_impl.h"
 #include "cc/trees/layer_tree_impl.h"
 #include "cc/trees/layer_tree_settings.h"
 #include "cc/trees/property_tree.h"
 #include "cc/trees/task_runner_provider.h"
+#include "components/viz/client/client_resource_provider.h"
 #include "components/viz/common/frame_sinks/begin_frame_args.h"
 #include "components/viz/common/quads/compositor_frame.h"
 #include "components/viz/service/frame_sinks/compositor_frame_sink_support.h"
@@ -58,6 +61,14 @@ std::unique_ptr<cc::LayerImpl> CreateLayer(LayerContextImpl& context,
   switch (type) {
     case cc::mojom::LayerType::kLayer:
       return cc::LayerImpl::Create(&tree, id);
+
+    case cc::mojom::LayerType::kMirror:
+      return cc::MirrorLayerImpl::Create(&tree, id);
+
+    case cc::mojom::LayerType::kSurface:
+      // The callback is triggered in the renderer side during WillDraw(),
+      // and there is no need to do it in viz.
+      return cc::SurfaceLayerImpl::Create(&tree, id, base::NullCallback());
 
     case cc::mojom::LayerType::kPicture:
       return std::make_unique<cc::TileDisplayLayerImpl>(context, tree, id);
@@ -93,12 +104,14 @@ base::expected<void, std::string> UpdatePropertyTreeNode(
     tree.SetElementIdForNodeId(node.id, node.element_id);
   }
   if (node.local != wire.local || node.origin != wire.origin ||
-      node.scroll_offset != wire.scroll_offset) {
+      node.scroll_offset() != wire.scroll_offset) {
     node.needs_local_transform_update = true;
   }
   node.local = wire.local;
   node.origin = wire.origin;
-  node.scroll_offset = wire.scroll_offset;
+  node.post_translation = wire.post_translation;
+  node.set_to_parent(wire.to_parent);
+  node.SetScrollOffset(wire.scroll_offset, cc::DamageReason::kUntracked);
   node.snap_amount = wire.snap_amount;
 
   if (!wire.sticky_position_constraint_id) {
@@ -135,7 +148,11 @@ base::expected<void, std::string> UpdatePropertyTreeNode(
   node.will_change_transform = wire.will_change_transform;
 
   node.visible_frame_element_id = wire.visible_frame_element_id;
-  node.transform_changed = true;
+  node.SetTransformChanged(cc::DamageReason::kUntracked);
+  if (!node.SetDamageReasonsForDeserialization(
+          cc::DamageReasonSet::FromEnumBitmask(wire.damage_reasons_bit_mask))) {
+    return base::unexpected("Invalid damage_reasons_bit_mask");
+  }
   return base::ok();
 }
 
@@ -185,11 +202,36 @@ base::expected<void, std::string> UpdatePropertyTreeNode(
   }
 
   node.surface_contents_scale = wire.surface_contents_scale;
+  node.subtree_capture_id = wire.subtree_capture_id;
+  node.subtree_size = wire.subtree_size;
+
   if (wire.blend_mode > static_cast<uint32_t>(SkBlendMode::kLastMode)) {
     return base::unexpected("Invalid blend_mode for effect node");
   }
   node.blend_mode = static_cast<SkBlendMode>(wire.blend_mode);
   node.target_id = wire.target_id;
+  node.view_transition_element_resource_id =
+      wire.view_transition_element_resource_id;
+  node.filters = wire.filters;
+  node.backdrop_filters = wire.backdrop_filters;
+  node.backdrop_filter_bounds = wire.backdrop_filter_bounds;
+  node.backdrop_filter_quality = wire.backdrop_filter_quality;
+  node.backdrop_mask_element_id = wire.backdrop_mask_element_id;
+  node.mask_filter_info = wire.mask_filter_info;
+
+  node.cache_render_surface = wire.cache_render_surface;
+  node.double_sided = wire.double_sided;
+  node.trilinear_filtering = wire.trilinear_filtering;
+  node.subtree_hidden = wire.subtree_hidden;
+  node.has_potential_filter_animation = wire.has_potential_filter_animation;
+  node.has_potential_backdrop_filter_animation =
+      wire.has_potential_backdrop_filter_animation;
+  node.has_potential_opacity_animation = wire.has_potential_opacity_animation;
+  node.subtree_has_copy_request = wire.subtree_has_copy_request;
+  node.is_fast_rounded_corner = wire.is_fast_rounded_corner;
+  node.may_have_backdrop_effect = wire.may_have_backdrop_effect;
+  node.has_2d_scale_transform = wire.has_2d_scale_transform;
+
   return base::ok();
 }
 
@@ -340,6 +382,24 @@ base::expected<void, std::string> UpdateTransformTreeProperties(
   return base::ok();
 }
 
+void UpdateMirrorLayerExtra(const mojom::MirrorLayerExtraPtr& extra,
+                            cc::MirrorLayerImpl& layer) {
+  layer.SetMirroredLayerId(extra->mirrored_layer_id);
+}
+
+void UpdateSurfaceLayerExtra(const mojom::SurfaceLayerExtraPtr& extra,
+                             cc::SurfaceLayerImpl& layer) {
+  layer.SetRange(extra->surface_range, extra->deadline_in_frames);
+  layer.SetStretchContentToFillBounds(extra->stretch_content_to_fill_bounds);
+  layer.SetSurfaceHitTestable(extra->surface_hit_testable);
+  layer.SetHasPointerEventsNone(extra->has_pointer_events_none);
+  layer.SetIsReflection(extra->is_reflection);
+  if (extra->will_draw_needs_reset) {
+    layer.ResetStateForUpdateSubmissionStateCallback();
+  }
+  layer.SetOverrideChildPaintFlags(extra->override_child_paint_flags);
+}
+
 base::expected<void, std::string> UpdateLayer(const mojom::Layer& wire,
                                               cc::LayerImpl& layer) {
   layer.SetBounds(wire.bounds);
@@ -348,9 +408,17 @@ base::expected<void, std::string> UpdateLayer(const mojom::Layer& wire,
   layer.SetDrawsContent(wire.is_drawable);
   layer.SetBackgroundColor(wire.background_color);
   layer.SetSafeOpaqueBackgroundColor(wire.safe_opaque_background_color);
+  layer.SetHitTestOpaqueness(wire.hit_test_opaqueness);
   layer.SetElementId(wire.element_id);
   layer.UnionUpdateRect(wire.update_rect);
   layer.SetOffsetToTransformParent(wire.offset_to_transform_parent);
+  layer.SetShouldCheckBackfaceVisibility(wire.should_check_backface_visibility);
+
+  if (layer.GetLayerType() == cc::mojom::LayerType::kTileDisplay) {
+    auto& tile_display_layer = static_cast<cc::TileDisplayLayerImpl&>(layer);
+    tile_display_layer.SetSolidColor(wire.solid_color);
+    tile_display_layer.SetIsBackdropFilterMask(wire.is_backdrop_filter_mask);
+  }
 
   const cc::PropertyTrees& property_trees =
       *layer.layer_tree_impl()->property_trees();
@@ -386,6 +454,20 @@ base::expected<void, std::string> UpdateLayer(const mojom::Layer& wire,
   layer.SetClipTreeIndex(wire.clip_tree_index);
   layer.SetEffectTreeIndex(wire.effect_tree_index);
   layer.SetScrollTreeIndex(wire.scroll_tree_index);
+
+  switch (wire.type) {
+    case cc::mojom::LayerType::kMirror:
+      UpdateMirrorLayerExtra(wire.layer_extra->get_mirror_layer_extra(),
+                             static_cast<cc::MirrorLayerImpl&>(layer));
+      break;
+    case cc::mojom::LayerType::kSurface:
+      UpdateSurfaceLayerExtra(wire.layer_extra->get_surface_layer_extra(),
+                              static_cast<cc::SurfaceLayerImpl&>(layer));
+      break;
+    default:
+      // TODO(zmo): handle other types of LayerImpl.
+      break;
+  }
   return base::ok();
 }
 
@@ -475,8 +557,9 @@ DeserializeTileResource(mojom::TileResource& wire) {
   if (wire.resource.id == kInvalidResourceId) {
     return base::unexpected("Invalid tile resource");
   }
-  return cc::TileDisplayLayerImpl::TileResource(
-      wire.resource, wire.is_premultiplied, wire.is_checkered);
+
+  return cc::TileDisplayLayerImpl::TileResource(wire.resource,
+                                                wire.is_checkered);
 }
 
 base::expected<cc::TileDisplayLayerImpl::TileContents, std::string>
@@ -496,7 +579,8 @@ DeserializeTileContents(mojom::TileContents& wire) {
 
 base::expected<void, std::string> DeserializeTiling(
     cc::TileDisplayLayerImpl& layer,
-    mojom::Tiling& wire) {
+    mojom::Tiling& wire,
+    bool is_incremental_update) {
   const float scale_key =
       std::max(wire.raster_scale.x(), wire.raster_scale.y());
   auto& tiling = layer.GetOrCreateTilingFromScaleKey(scale_key);
@@ -510,9 +594,39 @@ base::expected<void, std::string> DeserializeTiling(
     tiling.SetTileContents(
         cc::TileIndex{base::saturated_cast<int>(wire_tile->column_index),
                       base::saturated_cast<int>(wire_tile->row_index)},
-        std::move(contents));
+        std::move(contents), is_incremental_update);
   }
   return base::ok();
+}
+
+void DeserializeViewTransitionRequests(
+    cc::LayerTreeImpl& layers,
+    std::vector<mojom::ViewTransitionRequestPtr>& wire_data) {
+  for (auto& wire : wire_data) {
+    std::unique_ptr<cc::ViewTransitionRequest> request;
+    switch (wire->type) {
+      case mojom::CompositorFrameTransitionDirectiveType::kSave:
+        // Callback is not used at all in
+        // ViewTransitionRequest::ConstructDirective, therefore it's not
+        // wired in mojom::ViewTransitionRequest to viz, and here we just use
+        // a placeholder.
+        request = cc::ViewTransitionRequest::CreateCapture(
+            wire->transition_token, wire->maybe_cross_frame_sink,
+            wire->capture_resource_ids,
+            cc::ViewTransitionRequest::ViewTransitionCaptureCallback());
+        break;
+      case mojom::CompositorFrameTransitionDirectiveType::kAnimateRenderer:
+        request = cc::ViewTransitionRequest::CreateAnimateRenderer(
+            wire->transition_token, wire->maybe_cross_frame_sink);
+        break;
+      case mojom::CompositorFrameTransitionDirectiveType::kRelease:
+        request = cc::ViewTransitionRequest::CreateRelease(
+            wire->transition_token, wire->maybe_cross_frame_sink);
+        break;
+    }
+    request->set_sequence_id(wire->sequence_id);
+    layers.AddViewTransitionRequest(std::move(request));
+  }
 }
 
 gfx::StepsTimingFunction::StepPosition DeserializeTimingStepPosition(
@@ -835,31 +949,40 @@ LayerContextImpl::LayerContextImpl(CompositorFrameSinkSupport* compositor_sink,
 
 LayerContextImpl::~LayerContextImpl() {
   host_impl_->ReleaseLayerTreeFrameSink();
+  DoReturnResources(std::move(resources_to_return_));
 }
 
 void LayerContextImpl::BeginFrame(const BeginFrameArgs& args) {
-  // TODO(rockot): Manage these flags properly.
-  const bool has_damage = true;
-  compositor_sink_->SetLayerContextWantsBeginFrames(false);
-  if (!host_impl_->CanDraw()) {
-    return;
+  if (base::FeatureList::IsEnabled(features::kTreeAnimationsInViz)) {
+    // TODO(vmiura): Manage these flags properly.
+    const bool has_damage = true;
+    compositor_sink_->SetLayerContextWantsBeginFrames(false);
+    if (!host_impl_->CanDraw()) {
+      return;
+    }
+
+    host_impl_->WillBeginImplFrame(args);
+
+    cc::LayerTreeHostImpl::FrameData frame;
+    frame.begin_frame_ack = BeginFrameAck(args, has_damage);
+    frame.origin_begin_main_frame_args = args;
+    host_impl_->PrepareToDraw(&frame);
+    host_impl_->DrawLayers(&frame);
+    host_impl_->DidDrawAllLayers(frame);
+    host_impl_->DidFinishImplFrame(args);
   }
-
-  host_impl_->WillBeginImplFrame(args);
-
-  cc::LayerTreeHostImpl::FrameData frame;
-  frame.begin_frame_ack = BeginFrameAck(args, has_damage);
-  frame.origin_begin_main_frame_args = args;
-  host_impl_->PrepareToDraw(&frame);
-  host_impl_->DrawLayers(&frame);
-  host_impl_->DidDrawAllLayers(frame);
-  host_impl_->DidFinishImplFrame(args);
 }
 
 void LayerContextImpl::ReturnResources(
     std::vector<ReturnedResource> resources) {
-  // TODO(crbug.com/40902503): Release resources at some point.
-  NOTIMPLEMENTED();
+  host_impl_->resource_provider()->ReceiveReturnsFromParent(
+      std::move(resources));
+  DoReturnResources(std::move(resources_to_return_));
+}
+
+void LayerContextImpl::DoReturnResources(
+    std::vector<ReturnedResource> resources) {
+  compositor_sink_->DoReturnResources(std::move(resources));
 }
 
 void LayerContextImpl::DidLoseLayerTreeFrameSinkOnImplThread() {
@@ -883,22 +1006,22 @@ bool LayerContextImpl::IsReadyToActivate() {
 void LayerContextImpl::NotifyReadyToDraw() {}
 
 void LayerContextImpl::SetNeedsRedrawOnImplThread() {
-  compositor_sink_->SetLayerContextWantsBeginFrames(true);
+  if (base::FeatureList::IsEnabled(features::kTreeAnimationsInViz)) {
+    compositor_sink_->SetLayerContextWantsBeginFrames(true);
+  }
 }
 
 void LayerContextImpl::SetNeedsOneBeginImplFrameOnImplThread() {
-  compositor_sink_->SetLayerContextWantsBeginFrames(true);
-}
-
-void LayerContextImpl::SetNeedsUpdateDisplayTreeOnImplThread() {
-  NOTREACHED();
+  if (base::FeatureList::IsEnabled(features::kTreeAnimationsInViz)) {
+    compositor_sink_->SetLayerContextWantsBeginFrames(true);
+  }
 }
 
 void LayerContextImpl::SetNeedsPrepareTilesOnImplThread() {
   NOTREACHED();
 }
 
-void LayerContextImpl::SetNeedsCommitOnImplThread() {
+void LayerContextImpl::SetNeedsCommitOnImplThread(bool urgent) {
   NOTIMPLEMENTED();
 }
 
@@ -952,7 +1075,7 @@ void LayerContextImpl::NotifyAnimationWorkletStateChange(
 void LayerContextImpl::NotifyPaintWorkletStateChange(
     cc::Scheduler::PaintWorkletState state) {}
 
-void LayerContextImpl::NotifyThroughputTrackerResults(
+void LayerContextImpl::NotifyCompositorMetricsTrackerResults(
     cc::CustomTrackerResults results) {}
 
 bool LayerContextImpl::IsInSynchronousComposite() const {
@@ -998,15 +1121,22 @@ void LayerContextImpl::SubmitCompositorFrame(CompositorFrame frame,
     return;
   }
 
-  frame.resource_list.insert(frame.resource_list.end(),
-                             next_frame_resources_.begin(),
-                             next_frame_resources_.end());
-  next_frame_resources_.clear();
-  compositor_sink_->SubmitCompositorFrame(host_impl_->target_local_surface_id(),
-                                          std::move(frame));
+  frame.metadata.send_frame_token_to_embedder = true;
 
-  constexpr bool start_ready_animations = true;
-  host_impl_->UpdateAnimationState(start_ready_animations);
+  std::optional<HitTestRegionList> hit_test_region_list =
+      host_impl_->BuildHitTestData();
+
+  // TODO(vmiura): Implement other functionality from
+  // AsyncLayerTreeFrameSink::SubmitCompositorFrame()
+
+  compositor_sink_->SubmitCompositorFrame(host_impl_->target_local_surface_id(),
+                                          std::move(frame),
+                                          std::move(hit_test_region_list), 0);
+
+  if (base::FeatureList::IsEnabled(features::kTreeAnimationsInViz)) {
+    constexpr bool start_ready_animations = true;
+    host_impl_->UpdateAnimationState(start_ready_animations);
+  }
 }
 
 void LayerContextImpl::DidNotProduceFrame(const BeginFrameAck& ack,
@@ -1014,16 +1144,25 @@ void LayerContextImpl::DidNotProduceFrame(const BeginFrameAck& ack,
   compositor_sink_->DidNotProduceFrame(ack);
 }
 
-void LayerContextImpl::DidAllocateSharedBitmap(
-    base::ReadOnlySharedMemoryRegion region,
-    const SharedBitmapId& id) {}
+void LayerContextImpl::ImportResource(TransferableResource resource) {
+  auto release_callback = base::BindOnce(
+      [](LayerContextImpl* impl, ResourceId id,
+         const gpu::SyncToken& sync_token, bool is_lost) {
+        impl->resources_to_return_.emplace_back(
+            id, sync_token,
+            /*release_fence=*/gfx::GpuFenceHandle(),
+            /*count=*/1, is_lost);
+      },
+      base::Unretained(this), resource.id);
 
-void LayerContextImpl::DidDeleteSharedBitmap(const SharedBitmapId& id) {}
+  host_impl_->resource_provider()->ImportResource(
+      resource, /*impl_release_callback=*/std::move(release_callback),
+      /*main_thread_release_callback=*/base::NullCallback(),
+      /*evicted_callback=*/base::NullCallback());
+}
 
-void LayerContextImpl::DidAppendQuadsWithResources(
-    const std::vector<TransferableResource>& resources) {
-  next_frame_resources_.insert(next_frame_resources_.end(), resources.begin(),
-                               resources.end());
+void LayerContextImpl::DiscardResource(ResourceId resource) {
+  host_impl_->resource_provider()->RemoveImportedResource(resource);
 }
 
 void LayerContextImpl::SetVisible(bool visible) {
@@ -1085,10 +1224,35 @@ base::expected<void, std::string> LayerContextImpl::DoUpdateDisplayTree(
       UpdatePropertyTree(property_trees, property_trees.scroll_tree_mutable(),
                          update->scroll_nodes));
 
+  // Pull any copy output requests that came in over the wire.
+  for (const auto& wire : update->effect_nodes) {
+    for (auto&& copy_request : wire->copy_output_requests) {
+      property_trees.effect_tree_mutable().AddCopyRequest(
+          wire->id, std::move(copy_request));
+    }
+  }
+
+  if (update->surface_ranges) {
+    base::flat_set<SurfaceRange> surface_ranges;
+    for (auto& surface_range : *(update->surface_ranges)) {
+      surface_ranges.insert(surface_range);
+    }
+    layers.ClearSurfaceRanges();
+    layers.SetSurfaceRanges(surface_ranges);
+  }
+
+  if (update->view_transition_requests) {
+    DeserializeViewTransitionRequests(layers,
+                                      *(update->view_transition_requests));
+  }
+
   RETURN_IF_ERROR(
       CreateOrUpdateLayers(*this, update->layers, update->layer_order, layers));
 
   if (update->local_surface_id_from_parent) {
+    layers.SetLocalSurfaceIdFromParent(*update->local_surface_id_from_parent);
+    host_impl_->UpdateChildLocalSurfaceId();
+    // TODO(zmo): Remove calling SetTargetLocalSurfaceId().
     host_impl_->SetTargetLocalSurfaceId(*update->local_surface_id_from_parent);
   }
 
@@ -1097,16 +1261,34 @@ base::expected<void, std::string> LayerContextImpl::DoUpdateDisplayTree(
       if (layer->GetLayerType() != cc::mojom::LayerType::kTileDisplay) {
         return base::unexpected("Invalid tile update");
       }
-      RETURN_IF_ERROR(DeserializeTiling(
-          static_cast<cc::TileDisplayLayerImpl&>(*layer), *tiling));
+      RETURN_IF_ERROR(
+          DeserializeTiling(static_cast<cc::TileDisplayLayerImpl&>(*layer),
+                            *tiling, /*is_incremental_update=*/false));
     }
   }
+
+  // This needs to happen before SetPageSvaleFactorAndLimitsForDisplayTree().
+  RETURN_IF_ERROR(UpdateViewportPropertyIds(layers, property_trees, *update));
 
   layers.set_background_color(update->background_color);
   layers.set_source_frame_number(update->source_frame_number);
   layers.set_trace_id(
       cc::BeginMainFrameTraceId::FromUnsafeValue(update->trace_id));
   layers.SetDeviceViewportRect(update->device_viewport);
+
+  if (update->page_scale_factor <= 0 || update->min_page_scale_factor <= 0 ||
+      update->max_page_scale_factor <= 0) {
+    return base::unexpected("Invalid page scale factors");
+  }
+  layers.SetPageScaleFactorAndLimitsForDisplayTree(
+      update->page_scale_factor, update->min_page_scale_factor,
+      update->max_page_scale_factor);
+
+  if (update->external_page_scale_factor <= 0) {
+    return base::unexpected("Invalid external page scale factor");
+  }
+  layers.SetExternalPageScaleFactor(update->external_page_scale_factor);
+
   if (update->device_scale_factor <= 0) {
     return base::unexpected("Invalid device scale factor");
   }
@@ -1115,11 +1297,12 @@ base::expected<void, std::string> LayerContextImpl::DoUpdateDisplayTree(
     return base::unexpected("Invalid painted device scale factor");
   }
   layers.set_painted_device_scale_factor(update->painted_device_scale_factor);
+  layers.SetDisplayColorSpaces(update->display_color_spaces);
   if (update->local_surface_id_from_parent) {
     layers.SetLocalSurfaceIdFromParent(*update->local_surface_id_from_parent);
   }
 
-  RETURN_IF_ERROR(UpdateViewportPropertyIds(layers, property_trees, *update));
+  host_impl_->SetViewportDamage(update->viewport_damage_rect);
 
   property_trees.UpdateChangeTracking();
   property_trees.transform_tree_mutable().set_needs_update(
@@ -1159,7 +1342,23 @@ base::expected<void, std::string> LayerContextImpl::DoUpdateDisplayTree(
   RETURN_IF_ERROR(DeserializeAnimationUpdates(*update, *animation_host));
   host_impl_->ActivateAnimations();
 
-  compositor_sink_->SetLayerContextWantsBeginFrames(true);
+  if (base::FeatureList::IsEnabled(features::kTreeAnimationsInViz)) {
+    compositor_sink_->SetLayerContextWantsBeginFrames(true);
+  } else {
+    if (host_impl_->CanDraw()) {
+      host_impl_->WillBeginImplFrame(update->begin_frame_args);
+
+      cc::LayerTreeHostImpl::FrameData frame;
+      const bool has_damage = true;
+      frame.begin_frame_ack =
+          BeginFrameAck(update->begin_frame_args, has_damage);
+      frame.origin_begin_main_frame_args = update->begin_frame_args;
+      host_impl_->PrepareToDraw(&frame);
+      host_impl_->DrawLayers(&frame);
+      host_impl_->DidDrawAllLayers(frame);
+      host_impl_->DidFinishImplFrame(update->begin_frame_args);
+    }
+  }
   return base::ok();
 }
 
@@ -1171,8 +1370,9 @@ void LayerContextImpl::UpdateDisplayTiling(mojom::TilingPtr tiling) {
       return;
     }
 
-    auto result = DeserializeTiling(
-        static_cast<cc::TileDisplayLayerImpl&>(*layer), *tiling);
+    auto result =
+        DeserializeTiling(static_cast<cc::TileDisplayLayerImpl&>(*layer),
+                          *tiling, /*is_incremental_update=*/true);
     if (!result.has_value()) {
       receiver_.ReportBadMessage(result.error());
       return;

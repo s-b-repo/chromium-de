@@ -122,14 +122,6 @@ class CORE_EXPORT WorkerOrWorkletGlobalScope
   // Returns nullptr if this global scope is a WorkletGlobalScope
   virtual WorkerNavigator* navigator() const { return nullptr; }
 
-  // Returns true when we should reject a response without
-  // cross-origin-embedder-policy: require-corp.
-  // TODO(crbug.com/1064920): Remove this once PlzDedicatedWorker ships.
-  virtual RejectCoepUnsafeNone ShouldRejectCoepUnsafeNoneTopModuleScript()
-      const {
-    return RejectCoepUnsafeNone(false);
-  }
-
   // Returns the resource fetcher for subresources (a.k.a. inside settings
   // resource fetcher). See core/workers/README.md for details.
   ResourceFetcher* Fetcher() override;
@@ -233,11 +225,6 @@ class CORE_EXPORT WorkerOrWorkletGlobalScope
   const Vector<network::mojom::blink::ContentSecurityPolicyPtr>&
   OutsideContentSecurityPolicies() const {
     return outside_content_security_policies_;
-  }
-
-  void SetIsOfflineMode(bool is_offline_mode) {
-    DCHECK(web_worker_fetch_context_);
-    web_worker_fetch_context_->SetIsOfflineMode(is_offline_mode);
   }
 
   WebWorkerFetchContext* web_worker_fetch_context() const {

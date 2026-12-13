@@ -2,6 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#ifdef UNSAFE_BUFFERS_BUILD
+// TODO(crbug.com/390223051): Remove C-library calls to fix the errors.
+#pragma allow_unsafe_libc_calls
+#endif
+
 #include "chromecast/browser/cast_browser_main_parts.h"
 
 #include <stddef.h>
@@ -272,8 +277,7 @@ class CastViewsDelegate : public views::ViewsDelegate {
 
 base::FilePath GetApplicationFontsDir() {
   std::unique_ptr<base::Environment> env(base::Environment::Create());
-  std::string fontconfig_sysroot;
-  if (env->GetVar("FONTCONFIG_SYSROOT", &fontconfig_sysroot)) {
+  if (env->HasVar("FONTCONFIG_SYSROOT")) {
     // Running with hermetic fontconfig; using the full path will not work.
     // Assume the root is base::DIR_ASSETS as set by
     // test_fonts::SetUpFontconfig().

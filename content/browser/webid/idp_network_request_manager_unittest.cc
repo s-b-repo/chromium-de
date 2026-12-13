@@ -6,9 +6,11 @@
 
 #include <array>
 #include <map>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <utility>
+
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/stringprintf.h"
 #include "base/test/bind.h"
@@ -16,6 +18,7 @@
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
 #include "base/values.h"
+#include "content/browser/webid/test/mock_permission_delegate.h"
 #include "content/common/features.h"
 #include "content/public/browser/identity_request_dialog_controller.h"
 #include "content/public/browser/manifest_icon_downloader.h"
@@ -24,16 +27,21 @@
 #include "net/http/http_response_headers.h"
 #include "net/http/http_status_code.h"
 #include "services/data_decoder/public/cpp/test_support/in_process_data_decoder.h"
+#include "services/network/public/cpp/cors/cors_error_status.h"
 #include "services/network/public/cpp/url_loader_completion_status.h"
 #include "services/network/public/cpp/weak_wrapper_shared_url_loader_factory.h"
 #include "services/network/public/mojom/client_security_state.mojom.h"
 #include "services/network/test/test_url_loader_factory.h"
+#include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/mojom/webid/federated_auth_request.mojom.h"
 #include "third_party/re2/src/re2/re2.h"
 #include "ui/gfx/geometry/size.h"
 #include "url/gurl.h"
 
+using ::testing::_;
+using ::testing::NiceMock;
+using ::testing::Return;
 using IdpClientMetadata = content::IdpNetworkRequestManager::ClientMetadata;
 using TokenResult = content::IdpNetworkRequestManager::TokenResult;
 using Endpoints = content::IdpNetworkRequestManager::Endpoints;
@@ -68,6 +76,8 @@ constexpr char kTestClientMetadataEndpoint[] =
     "https://idp.test/client_metadata_endpoint";
 constexpr char kTestDisconnectEndpoint[] =
     "https://idp.test/revocation_endpoint";
+constexpr char kTestLocalHostTokenEndpoint[] =
+    "http://localhost/token_endpoint";
 
 constexpr char kSingleAccountEndpointValidJson[] = R"({
   "accounts" : [
@@ -115,17 +125,21 @@ url::Origin GetOriginHeader(const network::ResourceRequest& request) {
 class IdpNetworkRequestManagerTest : public ::testing::Test {
  public:
   std::unique_ptr<IdpNetworkRequestManager> CreateTestManager() {
+    test_permission_delegate_ =
+        std::make_unique<NiceMock<MockPermissionDelegate>>();
     return std::make_unique<IdpNetworkRequestManager>(
         url::Origin::Create(GURL(kTestRpUrl)),
         base::MakeRefCounted<network::WeakWrapperSharedURLLoaderFactory>(
             &test_url_loader_factory_),
+        test_permission_delegate_.get(),
         network::mojom::ClientSecurityState::New());
   }
 
   void AddResponse(const GURL& url,
                    net::HttpStatusCode http_status,
                    const std::string& mime_type,
-                   const std::string& content) {
+                   const std::string& content,
+                   bool cors_error = false) {
     auto head = network::mojom::URLResponseHead::New();
     std::string raw_header = "HTTP/1.1 " + base::NumberToString(http_status) +
                              " " + net::GetHttpReasonPhrase(http_status) +
@@ -133,11 +147,15 @@ class IdpNetworkRequestManagerTest : public ::testing::Test {
                              "Content-type: " +
                              mime_type + "\n\n";
     head->headers = net::HttpResponseHeaders::TryToCreate(raw_header);
-    test_url_loader_factory().AddResponse(url, std::move(head), content,
-                                          network::URLLoaderCompletionStatus());
+    test_url_loader_factory().AddResponse(
+        url, std::move(head), content,
+        cors_error
+            ? network::URLLoaderCompletionStatus(network::CorsErrorStatus(
+                  network::mojom::CorsError::kMissingAllowOriginHeader))
+            : network::URLLoaderCompletionStatus());
   }
 
-  std::tuple<FetchStatus, std::set<GURL>>
+  std::tuple<FetchStatus, IdpNetworkRequestManager::WellKnown>
   SendWellKnownRequestAndWaitForResponse(
       const char* test_data,
       net::HttpStatusCode http_status = net::HTTP_OK,
@@ -147,12 +165,12 @@ class IdpNetworkRequestManagerTest : public ::testing::Test {
 
     base::RunLoop run_loop;
     FetchStatus parsed_fetch_status;
-    std::set<GURL> parsed_urls;
+    IdpNetworkRequestManager::WellKnown parsed_wellknow;
     auto callback = base::BindLambdaForTesting(
         [&](FetchStatus fetch_status,
             const IdpNetworkRequestManager::WellKnown& well_known) {
           parsed_fetch_status = fetch_status;
-          parsed_urls = well_known.provider_urls;
+          parsed_wellknow = well_known;
           run_loop.Quit();
         });
 
@@ -160,7 +178,7 @@ class IdpNetworkRequestManagerTest : public ::testing::Test {
     manager->FetchWellKnown(GURL(kTestIdpUrl), std::move(callback));
     run_loop.Run();
 
-    return {parsed_fetch_status, parsed_urls};
+    return {parsed_fetch_status, parsed_wellknow};
   }
 
   std::tuple<FetchStatus, IdentityProviderMetadata>
@@ -192,6 +210,34 @@ class IdpNetworkRequestManagerTest : public ::testing::Test {
   }
 
   std::tuple<FetchStatus, std::vector<IdentityRequestAccountPtr>>
+  SendAccountsRequestWithStoredAccounts(base::Value::List test_accounts,
+                                        const char* client_id = "") {
+    GURL accounts_endpoint(kTestAccountsEndpoint);
+    url::Origin idp_origin = url::Origin::Create(accounts_endpoint);
+
+    base::RunLoop run_loop;
+    FetchStatus parsed_accounts_response;
+    std::vector<IdentityRequestAccountPtr> parsed_accounts;
+    auto callback = base::BindLambdaForTesting(
+        [&](FetchStatus response,
+            std::vector<IdentityRequestAccountPtr> accounts) {
+          parsed_accounts_response = response;
+          parsed_accounts = accounts;
+          run_loop.Quit();
+        });
+
+    std::unique_ptr<IdpNetworkRequestManager> manager = CreateTestManager();
+
+    EXPECT_CALL(*test_permission_delegate_, GetAccounts(_))
+        .WillOnce(Return(test_accounts.Clone()));
+    manager->SendAccountsRequest(idp_origin, GURL(), client_id,
+                                 std::move(callback));
+    run_loop.Run();
+
+    return {parsed_accounts_response, parsed_accounts};
+  }
+
+  std::tuple<FetchStatus, std::vector<IdentityRequestAccountPtr>>
   SendAccountsRequestAndWaitForResponse(
       const std::string& test_accounts,
       const char* client_id = "",
@@ -212,7 +258,8 @@ class IdpNetworkRequestManagerTest : public ::testing::Test {
         });
 
     std::unique_ptr<IdpNetworkRequestManager> manager = CreateTestManager();
-    manager->SendAccountsRequest(accounts_endpoint, client_id,
+    manager->SendAccountsRequest(url::Origin::Create(accounts_endpoint),
+                                 accounts_endpoint, client_id,
                                  std::move(callback));
     run_loop.Run();
 
@@ -237,9 +284,12 @@ class IdpNetworkRequestManagerTest : public ::testing::Test {
       const char* request,
       net::HttpStatusCode http_status = net::HTTP_OK,
       const std::string& mime_type = "application/json",
-      const char* response = R"({"token": "token"})") {
-    GURL token_endpoint(kTestTokenEndpoint);
-    AddResponse(token_endpoint, http_status, mime_type, response);
+      const char* response = R"({"token": "token"})",
+      bool idp_blindness = false,
+      const char* token_endpoint_str = kTestTokenEndpoint,
+      bool cors_error = false) {
+    GURL token_endpoint{token_endpoint_str};
+    AddResponse(token_endpoint, http_status, mime_type, response, cors_error);
 
     FetchStatus fetch_status;
     TokenResult token_result;
@@ -252,7 +302,7 @@ class IdpNetworkRequestManagerTest : public ::testing::Test {
         });
 
     std::unique_ptr<IdpNetworkRequestManager> manager = CreateTestManager();
-    manager->SendTokenRequest(token_endpoint, account, request,
+    manager->SendTokenRequest(token_endpoint, account, request, idp_blindness,
                               std::move(callback), base::DoNothing(),
                               CreateErrorMetricsCallback(run_loop));
     run_loop.Run();
@@ -301,6 +351,7 @@ class IdpNetworkRequestManagerTest : public ::testing::Test {
   TokenResponseType token_response_type_;
   std::optional<ErrorDialogType> error_dialog_type_;
   std::optional<ErrorUrlType> error_url_type_;
+  std::unique_ptr<NiceMock<MockPermissionDelegate>> test_permission_delegate_;
 };
 
 TEST_F(IdpNetworkRequestManagerTest, ParseAccountEmpty) {
@@ -593,7 +644,7 @@ TEST_F(IdpNetworkRequestManagerTest, ParseAccountUnicode) {
         SendAccountsRequestAndWaitForResponse(accounts_json.c_str());
 
     EXPECT_EQ(1UL, accounts.size());
-    EXPECT_EQ(test_value, accounts[0]->name);
+    EXPECT_EQ(test_value, accounts[0]->display_name);
   }
 }
 
@@ -629,14 +680,108 @@ TEST_F(IdpNetworkRequestManagerTest, ParseAccountMalformed) {
       AccountsResponseInvalidReason::kResponseIsNotJsonOrDict, 1);
 }
 
-TEST_F(IdpNetworkRequestManagerTest, ParseAccountLabels) {
+TEST_F(IdpNetworkRequestManagerTest, ParseAccountLabelsOldSyntax) {
+  base::test::ScopedFeatureList list;
+  list.InitAndDisableFeature(features::kFedCmUseOtherAccountAndLabelsNewSyntax);
+
+  // New syntax should be ignored with the flag disabled.
   const auto* test_accounts_json = R"({
   "accounts" : [
     {
       "id": "1234",
       "email": "ken@idp.test",
       "name": "Ken R. Example",
+      "label_hints": ["x1", 42, "x2"],
       "labels": ["l1", 42, "l2"]
+    }
+  ]
+  })";
+
+  FetchStatus accounts_response;
+  std::vector<IdentityRequestAccountPtr> accounts;
+  std::tie(accounts_response, accounts) =
+      SendAccountsRequestAndWaitForResponse(test_accounts_json);
+
+  EXPECT_EQ(ParseStatus::kSuccess, accounts_response.parse_status);
+  EXPECT_EQ(net::HTTP_OK, accounts_response.response_code);
+  EXPECT_EQ("1234", accounts[0]->id);
+  // The integer in the second position should be ignored.
+  ASSERT_EQ(2u, accounts[0]->labels.size());
+  EXPECT_EQ("l1", accounts[0]->labels[0]);
+  EXPECT_EQ("l2", accounts[0]->labels[1]);
+}
+
+TEST_F(IdpNetworkRequestManagerTest, ParseAccountLabelsOldAndNewSyntax) {
+  base::test::ScopedFeatureList list;
+  list.InitAndEnableFeature(features::kFedCmUseOtherAccountAndLabelsNewSyntax);
+
+  // label_hints should take precedence.
+  const auto* test_accounts_json = R"({
+  "accounts" : [
+    {
+      "id": "1234",
+      "email": "ken@idp.test",
+      "name": "Ken R. Example",
+      "label_hints": ["l1", 42, "l2"],
+      "labels": ["x1", 42, "x2"]
+    }
+  ]
+  })";
+
+  FetchStatus accounts_response;
+  std::vector<IdentityRequestAccountPtr> accounts;
+  std::tie(accounts_response, accounts) =
+      SendAccountsRequestAndWaitForResponse(test_accounts_json);
+
+  ASSERT_EQ(ParseStatus::kSuccess, accounts_response.parse_status);
+  EXPECT_EQ(net::HTTP_OK, accounts_response.response_code);
+  EXPECT_EQ("1234", accounts[0]->id);
+  // The integer in the second position should be ignored.
+  ASSERT_EQ(2u, accounts[0]->labels.size());
+  EXPECT_EQ("l1", accounts[0]->labels[0]);
+  EXPECT_EQ("l2", accounts[0]->labels[1]);
+}
+
+// TODO(crbug.com/404568028): Delete when
+// kFedCmUseOtherAccountAndLabelsNewSyntax is removed.
+TEST_F(IdpNetworkRequestManagerTest, DoNotParseAccountLabelsOldSyntaxWithFlag) {
+  base::test::ScopedFeatureList list;
+  list.InitAndEnableFeature(features::kFedCmUseOtherAccountAndLabelsNewSyntax);
+
+  // With new syntax enabled, old syntax should be ignored.
+  const auto* test_accounts_json = R"({
+  "accounts" : [
+    {
+      "id": "1234",
+      "email": "ken@idp.test",
+      "name": "Ken R. Example",
+      "labels": ["x1", 42, "x2"]
+    }
+  ]
+  })";
+
+  FetchStatus accounts_response;
+  std::vector<IdentityRequestAccountPtr> accounts;
+  std::tie(accounts_response, accounts) =
+      SendAccountsRequestAndWaitForResponse(test_accounts_json);
+
+  ASSERT_EQ(ParseStatus::kSuccess, accounts_response.parse_status);
+  EXPECT_EQ(net::HTTP_OK, accounts_response.response_code);
+  EXPECT_EQ("1234", accounts[0]->id);
+  ASSERT_EQ(0u, accounts[0]->labels.size());
+}
+
+TEST_F(IdpNetworkRequestManagerTest, ParseAccountLabelHints) {
+  base::test::ScopedFeatureList list;
+  list.InitAndEnableFeature(features::kFedCmUseOtherAccountAndLabelsNewSyntax);
+
+  const auto* test_accounts_json = R"({
+  "accounts" : [
+    {
+      "id": "1234",
+      "email": "ken@idp.test",
+      "name": "Ken R. Example",
+      "label_hints": ["l1", 42, "l2"]
     }
   ]
   })";
@@ -670,16 +815,108 @@ TEST_F(IdpNetworkRequestManagerTest, ComputeWellKnownUrl) {
                               GURL("https://192.101.0.1/test/")));
 }
 
+TEST_F(IdpNetworkRequestManagerTest, ParseUsername) {
+  base::test::ScopedFeatureList list;
+  list.InitAndEnableFeature(features::kFedCmAlternativeIdentifiers);
+
+  const auto* test_accounts_json = R"({
+  "accounts" : [
+    {
+      "id": "1234",
+      "email": "ken@idp.test",
+      "username": "ken"
+    }
+  ]
+  })";
+
+  FetchStatus accounts_response;
+  std::vector<IdentityRequestAccountPtr> accounts;
+  std::tie(accounts_response, accounts) =
+      SendAccountsRequestAndWaitForResponse(test_accounts_json);
+
+  ASSERT_EQ(ParseStatus::kSuccess, accounts_response.parse_status);
+  EXPECT_EQ(net::HTTP_OK, accounts_response.response_code);
+  EXPECT_EQ("1234", accounts[0]->id);
+  EXPECT_EQ("ken@idp.test", accounts[0]->email);
+  EXPECT_EQ("ken@idp.test", accounts[0]->display_identifier);
+  EXPECT_EQ("ken", accounts[0]->display_name);
+}
+
+TEST_F(IdpNetworkRequestManagerTest, ParsePhoneNumber) {
+  base::test::ScopedFeatureList list;
+  list.InitAndEnableFeature(features::kFedCmAlternativeIdentifiers);
+
+  const auto* test_accounts_json = R"({
+  "accounts" : [
+    {
+      "id": "1234",
+      "phone": "111-111-1111"
+    }
+  ]
+  })";
+
+  FetchStatus accounts_response;
+  std::vector<IdentityRequestAccountPtr> accounts;
+  std::tie(accounts_response, accounts) =
+      SendAccountsRequestAndWaitForResponse(test_accounts_json);
+
+  ASSERT_EQ(ParseStatus::kSuccess, accounts_response.parse_status);
+  EXPECT_EQ(net::HTTP_OK, accounts_response.response_code);
+  EXPECT_EQ("1234", accounts[0]->id);
+  EXPECT_EQ("", accounts[0]->email);
+  EXPECT_EQ("", accounts[0]->display_identifier);
+  EXPECT_EQ("111-111-1111", accounts[0]->display_name);
+}
+
+TEST_F(IdpNetworkRequestManagerTest, ParseAccountSingleLightweightFedcm) {
+  base::test::ScopedFeatureList list;
+  list.InitAndEnableFeature(features::kFedCmLightweightMode);
+
+  FetchStatus accounts_response;
+  std::vector<IdentityRequestAccountPtr> accounts;
+  std::tie(accounts_response, accounts) = SendAccountsRequestWithStoredAccounts(
+      base::Value::List().Append(base::Value::Dict()
+                                     .Set("id", "1234")
+                                     .Set("email", "ken@idp.test")
+                                     .Set("name", "Ken R. Example")));
+
+  EXPECT_EQ(ParseStatus::kSuccess, accounts_response.parse_status);
+  EXPECT_EQ(net::HTTP_OK, accounts_response.response_code);
+  EXPECT_EQ(1UL, accounts.size());
+
+  EXPECT_EQ("1234", accounts[0]->id);
+  EXPECT_EQ("ken@idp.test", accounts[0]->email);
+  EXPECT_EQ("Ken R. Example", accounts[0]->name);
+}
+
+TEST_F(IdpNetworkRequestManagerTest, ParseAccountEmptyLightweightFedcm) {
+  base::test::ScopedFeatureList list;
+  list.InitAndEnableFeature(features::kFedCmLightweightMode);
+
+  FetchStatus accounts_response;
+  std::vector<IdentityRequestAccountPtr> accounts;
+  std::tie(accounts_response, accounts) =
+      SendAccountsRequestWithStoredAccounts(base::Value::List());
+
+  EXPECT_EQ(ParseStatus::kEmptyListError, accounts_response.parse_status);
+  EXPECT_EQ(net::HTTP_OK, accounts_response.response_code);
+  EXPECT_EQ(0UL, accounts.size());
+}
+
 // Test that IdpNetworkRequestManager::FetchWellKnown() fails when the
 // identity provider domain is empty.
 TEST_F(IdpNetworkRequestManagerTest, FetchWellKnownIllegalDomainFails) {
   GURL illegal_idp_url("https://192.101.0.1/test/");
 
   network::TestURLLoaderFactory test_url_loader_factory;
+  std::unique_ptr<MockPermissionDelegate> test_permission_delegate_ =
+      std::make_unique<MockPermissionDelegate>();
+
   auto network_manager = std::make_unique<IdpNetworkRequestManager>(
       url::Origin::Create(GURL(kTestRpUrl)),
       base::MakeRefCounted<network::WeakWrapperSharedURLLoaderFactory>(
           &test_url_loader_factory),
+      test_permission_delegate_.get(),
       network::mojom::ClientSecurityState::New());
 
   base::RunLoop run_loop;
@@ -701,63 +938,143 @@ TEST_F(IdpNetworkRequestManagerTest, FetchWellKnownIllegalDomainFails) {
 
 TEST_F(IdpNetworkRequestManagerTest, ParseWellKnown) {
   FetchStatus fetch_status;
-  std::set<GURL> urls;
+  IdpNetworkRequestManager::WellKnown well_known;
 
-  std::tie(fetch_status, urls) = SendWellKnownRequestAndWaitForResponse(R"({
+  std::tie(fetch_status, well_known) =
+      SendWellKnownRequestAndWaitForResponse(R"({
   "provider_urls": ["https://idp.test/fedcm.json"]
   })");
   EXPECT_EQ(ParseStatus::kSuccess, fetch_status.parse_status);
-  EXPECT_EQ(std::set<GURL>{GURL("https://idp.test/fedcm.json")}, urls);
+  EXPECT_EQ(std::set<GURL>{GURL("https://idp.test/fedcm.json")},
+            well_known.provider_urls);
 
-  std::tie(fetch_status, urls) = SendWellKnownRequestAndWaitForResponse(R"({
+  std::tie(fetch_status, well_known) =
+      SendWellKnownRequestAndWaitForResponse(R"({
   "provider_urls": ["https://idp.test/path/fedcm.json"]
   })");
   EXPECT_EQ(ParseStatus::kSuccess, fetch_status.parse_status);
-  EXPECT_EQ(std::set<GURL>{GURL("https://idp.test/path/fedcm.json")}, urls);
+  EXPECT_EQ(std::set<GURL>{GURL("https://idp.test/path/fedcm.json")},
+            well_known.provider_urls);
 
   // Value not a list
-  std::tie(fetch_status, urls) = SendWellKnownRequestAndWaitForResponse(R"({
+  std::tie(fetch_status, well_known) =
+      SendWellKnownRequestAndWaitForResponse(R"({
   "provider_urls": "https://idp.test/fedcm.json"
   })");
   EXPECT_EQ(ParseStatus::kInvalidResponseError, fetch_status.parse_status);
 
   // Toplevel not a dictionary
-  std::tie(fetch_status, urls) = SendWellKnownRequestAndWaitForResponse(R"(
+  std::tie(fetch_status, well_known) =
+      SendWellKnownRequestAndWaitForResponse(R"(
   ["https://idp.test/fedcm.json"]
   )");
   EXPECT_EQ(ParseStatus::kInvalidResponseError, fetch_status.parse_status);
 
   // Incorrect key
-  std::tie(fetch_status, urls) = SendWellKnownRequestAndWaitForResponse(R"({
+  std::tie(fetch_status, well_known) =
+      SendWellKnownRequestAndWaitForResponse(R"({
   "providers": ["https://idp.test/fedcm.json"]
   })");
   EXPECT_EQ(ParseStatus::kInvalidResponseError, fetch_status.parse_status);
 
   // Array entry not a string
-  std::tie(fetch_status, urls) = SendWellKnownRequestAndWaitForResponse(R"({
+  std::tie(fetch_status, well_known) =
+      SendWellKnownRequestAndWaitForResponse(R"({
   "provider_urls": [1]
   })");
   EXPECT_EQ(ParseStatus::kInvalidResponseError, fetch_status.parse_status);
 
   // Relative URLs
-  std::tie(fetch_status, urls) = SendWellKnownRequestAndWaitForResponse(R"({
+  std::tie(fetch_status, well_known) =
+      SendWellKnownRequestAndWaitForResponse(R"({
   "provider_urls": ["/fedcm.json"]
   })");
   EXPECT_EQ(ParseStatus::kSuccess, fetch_status.parse_status);
-  EXPECT_EQ(std::set<GURL>{GURL("https://idp.test/fedcm.json")}, urls);
+  EXPECT_EQ(std::set<GURL>{GURL("https://idp.test/fedcm.json")},
+            well_known.provider_urls);
 
-  std::tie(fetch_status, urls) = SendWellKnownRequestAndWaitForResponse(R"({
+  std::tie(fetch_status, well_known) =
+      SendWellKnownRequestAndWaitForResponse(R"({
   "provider_urls": ["fedcm.json"]
   })");
   EXPECT_EQ(ParseStatus::kSuccess, fetch_status.parse_status);
   EXPECT_EQ(std::set<GURL>{GURL("https://idp.test/.well-known/fedcm.json")},
-            urls);
+            well_known.provider_urls);
 
   // Empty well known list
-  std::tie(fetch_status, urls) = SendWellKnownRequestAndWaitForResponse(R"({
+  std::tie(fetch_status, well_known) =
+      SendWellKnownRequestAndWaitForResponse(R"({
   "provider_urls": []
   })");
   EXPECT_EQ(ParseStatus::kEmptyListError, fetch_status.parse_status);
+
+  // well-known file having valid account endpoints,
+  // login url and provider_urls
+  std::tie(fetch_status, well_known) =
+      SendWellKnownRequestAndWaitForResponse(R"({
+  "accounts_endpoint": "/accounts.php",
+  "login_url": "/login",
+  "provider_urls": ["https://idp.test/path/fedcm.json"]
+  })");
+  EXPECT_EQ(ParseStatus::kSuccess, fetch_status.parse_status);
+  EXPECT_EQ(GURL("https://idp.test/accounts.php"), well_known.accounts);
+  EXPECT_EQ(GURL("https://idp.test/login"), well_known.login_url);
+  EXPECT_EQ(std::set<GURL>{GURL("https://idp.test/path/fedcm.json")},
+            well_known.provider_urls);
+
+  // well-known file having empty provider_urls and
+  // valid account endpoints and login url
+  std::tie(fetch_status, well_known) =
+      SendWellKnownRequestAndWaitForResponse(R"({
+  "accounts_endpoint": "/accounts.php",
+  "login_url": "/login"
+  })");
+  EXPECT_EQ(ParseStatus::kSuccess, fetch_status.parse_status);
+  EXPECT_EQ(GURL("https://idp.test/accounts.php"), well_known.accounts);
+  EXPECT_EQ(GURL("https://idp.test/login"), well_known.login_url);
+  EXPECT_TRUE(well_known.provider_urls.empty());
+
+  // well-known file having empty account endpoints and valid
+  // login url and provider_urls
+  std::tie(fetch_status, well_known) =
+      SendWellKnownRequestAndWaitForResponse(R"({
+  "accounts_endpoint": "",
+  "login_url": "/login",
+  "provider_urls": ["https://idp.test/path/fedcm.json"]
+  })");
+  EXPECT_EQ(ParseStatus::kSuccess, fetch_status.parse_status);
+  EXPECT_TRUE(well_known.accounts.is_empty());
+  EXPECT_EQ(GURL("https://idp.test/login"), well_known.login_url);
+  EXPECT_EQ(std::set<GURL>{GURL("https://idp.test/path/fedcm.json")},
+            well_known.provider_urls);
+
+  // well-known file having empty login url and valid
+  // account endpoints and provider_urls
+  std::tie(fetch_status, well_known) =
+      SendWellKnownRequestAndWaitForResponse(R"({
+  "accounts_endpoint": "/accounts.php",
+  "login_url": "",
+  "provider_urls": ["https://idp.test/path/fedcm.json"]
+  })");
+  EXPECT_EQ(ParseStatus::kSuccess, fetch_status.parse_status);
+  EXPECT_EQ(GURL("https://idp.test/accounts.php"), well_known.accounts);
+  EXPECT_TRUE(well_known.login_url.is_empty());
+  EXPECT_EQ(std::set<GURL>{GURL("https://idp.test/path/fedcm.json")},
+            well_known.provider_urls);
+
+  // well-known file having valid provider urls with empty
+  // login url and account endpoints
+  std::tie(fetch_status, well_known) =
+      SendWellKnownRequestAndWaitForResponse(R"({
+  "accounts_endpoint": "",
+  "login_url": "",
+  "provider_urls": ["https://idp.test/path/fedcm.json"]
+  })");
+  EXPECT_EQ(ParseStatus::kSuccess, fetch_status.parse_status);
+  EXPECT_TRUE(well_known.accounts.is_empty());
+  EXPECT_TRUE(well_known.login_url.is_empty());
+  EXPECT_EQ(std::set<GURL>{GURL("https://idp.test/path/fedcm.json")},
+            well_known.provider_urls);
 }
 
 // Test that the "alpha" value in the "branding" JSON is ignored.
@@ -926,10 +1243,60 @@ TEST_F(IdpNetworkRequestManagerTest, ParseConfigBrandingMinSize) {
   }
 }
 
+// Tests various scenarios on resolving branding icon's url for given config
+// url.
+TEST_F(IdpNetworkRequestManagerTest, ParseConfigBrandingIconReltivePath) {
+  // branding icon url domain matches with config url domain
+  {
+    const char test_json[] = R"({
+    "branding" : {
+      "icons": [
+        {
+          "url": "/16.png",
+          "size": 16
+        }
+      ]
+    }
+    })";
+
+    FetchStatus fetch_status;
+    IdentityProviderMetadata idp_metadata;
+    std::tie(fetch_status, idp_metadata) =
+        SendConfigRequestAndWaitForResponse(test_json);
+
+    EXPECT_EQ(ParseStatus::kSuccess, fetch_status.parse_status);
+    EXPECT_EQ(net::HTTP_OK, fetch_status.response_code);
+    EXPECT_EQ("https://idp.test/16.png", idp_metadata.brand_icon_url);
+  }
+
+  // branding icon url domain doesnt match with config url domain
+  {
+    const char test_json[] = R"({
+    "branding" : {
+      "icons": [
+        {
+          "url": "https://example.com/16.png",
+          "size": 16
+        }
+      ]
+    }
+    })";
+
+    FetchStatus fetch_status;
+    IdentityProviderMetadata idp_metadata;
+    std::tie(fetch_status, idp_metadata) =
+        SendConfigRequestAndWaitForResponse(test_json);
+
+    EXPECT_EQ(ParseStatus::kSuccess, fetch_status.parse_status);
+    EXPECT_EQ(net::HTTP_OK, fetch_status.response_code);
+    EXPECT_EQ("https://example.com/16.png", idp_metadata.brand_icon_url);
+  }
+}
+
 TEST_F(IdpNetworkRequestManagerTest,
        ParseConfigSupportsOtherAccountActiveMode) {
   base::test::ScopedFeatureList list;
-  list.InitAndEnableFeature(features::kFedCmUseOtherAccount);
+  list.InitAndDisableFeature(features::kFedCmUseOtherAccountAndLabelsNewSyntax);
 
   const char test_json[] = R"({
   "modes": {
@@ -953,14 +1320,88 @@ TEST_F(IdpNetworkRequestManagerTest,
 TEST_F(IdpNetworkRequestManagerTest,
        ParseConfigSupportsOtherAccountPassiveMode) {
   base::test::ScopedFeatureList list;
-  list.InitAndEnableFeature(features::kFedCmUseOtherAccount);
+  list.InitAndDisableFeature(features::kFedCmUseOtherAccountAndLabelsNewSyntax);
 
+  // The toplevel field should be ignored with the flag disabled.
+  const char test_json[] = R"({
+  "supports_use_other_account": false,
+  "modes": {
+    "passive": {
+      "supports_use_other_account": true
+    }
+  }
+  })";
+
+  FetchStatus fetch_status;
+  IdentityProviderMetadata idp_metadata;
+  std::tie(fetch_status, idp_metadata) = SendConfigRequestAndWaitForResponse(
+      test_json, net::HTTP_OK, "application/json",
+      blink::mojom::RpMode::kPassive);
+
+  EXPECT_EQ(ParseStatus::kSuccess, fetch_status.parse_status);
+  EXPECT_EQ(net::HTTP_OK, fetch_status.response_code);
+  EXPECT_EQ(true, idp_metadata.supports_add_account);
+}
+
+TEST_F(IdpNetworkRequestManagerTest,
+       ParseConfigSupportsOtherAccountOldAndNewSyntax) {
+  base::test::ScopedFeatureList list;
+  list.InitAndEnableFeature(features::kFedCmUseOtherAccountAndLabelsNewSyntax);
+
+  // The toplevel field should take precedence.
+  const char test_json[] = R"({
+  "supports_use_other_account": true,
+  "modes": {
+    "passive": {
+      "supports_use_other_account": false
+    }
+  }
+  })";
+
+  FetchStatus fetch_status;
+  IdentityProviderMetadata idp_metadata;
+  std::tie(fetch_status, idp_metadata) = SendConfigRequestAndWaitForResponse(
+      test_json, net::HTTP_OK, "application/json",
+      blink::mojom::RpMode::kPassive);
+
+  EXPECT_EQ(ParseStatus::kSuccess, fetch_status.parse_status);
+  EXPECT_EQ(net::HTTP_OK, fetch_status.response_code);
+  EXPECT_EQ(true, idp_metadata.supports_add_account);
+}
+
+// TODO(crbug.com/404568028): Delete when
+// kFedCmUseOtherAccountAndLabelsNewSyntax is removed.
+TEST_F(IdpNetworkRequestManagerTest,
+       DoNotParseConfigSupportsOtherAccountOldSyntaxWithFlag) {
+  base::test::ScopedFeatureList list;
+  list.InitAndEnableFeature(features::kFedCmUseOtherAccountAndLabelsNewSyntax);
+
+  // Old syntax should be ignored if new syntax is enabled.
   const char test_json[] = R"({
   "modes": {
     "passive": {
       "supports_use_other_account": true
     }
   }
+  })";
+
+  FetchStatus fetch_status;
+  IdentityProviderMetadata idp_metadata;
+  std::tie(fetch_status, idp_metadata) = SendConfigRequestAndWaitForResponse(
+      test_json, net::HTTP_OK, "application/json",
+      blink::mojom::RpMode::kPassive);
+
+  EXPECT_EQ(ParseStatus::kSuccess, fetch_status.parse_status);
+  EXPECT_EQ(net::HTTP_OK, fetch_status.response_code);
+  EXPECT_EQ(false, idp_metadata.supports_add_account);
+}
+
+TEST_F(IdpNetworkRequestManagerTest, ParseConfigSupportsOtherAccountNewSyntax) {
+  base::test::ScopedFeatureList list;
+  list.InitAndEnableFeature(features::kFedCmUseOtherAccountAndLabelsNewSyntax);
+
+  const char test_json[] = R"({
+  "supports_use_other_account": true
   })";
 
   FetchStatus fetch_status;
@@ -1026,7 +1467,9 @@ TEST_F(IdpNetworkRequestManagerTest, ParseConfigSupportsOtherAccountBothModes) {
 
 TEST_F(IdpNetworkRequestManagerTest, ParseConfigUseOtherAccountDisabled) {
   base::test::ScopedFeatureList list;
-  list.InitAndDisableFeature(features::kFedCmUseOtherAccount);
+  // Disables both flags since this feature can be enabled by the other.
+  list.InitWithFeatures(
+      {}, {features::kFedCmUseOtherAccount, features::kFedCmButtonMode});
 
   const char test_json[] = R"({
   "modes": {
@@ -1061,11 +1504,80 @@ TEST_F(IdpNetworkRequestManagerTest,
   EXPECT_EQ(false, idp_metadata.supports_add_account);
 }
 
-TEST_F(IdpNetworkRequestManagerTest, ParseConfigRequestedLabel) {
+TEST_F(IdpNetworkRequestManagerTest, ParseConfigRequestedLabelOldSyntax) {
+  base::test::ScopedFeatureList list;
+  list.InitAndDisableFeature(features::kFedCmUseOtherAccountAndLabelsNewSyntax);
+
+  // New syntax should be ignored with flag disabled.
   const char test_json[] = R"({
+    "account_label": "l1",
     "accounts": {
       "include": "l1"
     }
+  })";
+
+  FetchStatus fetch_status;
+  IdentityProviderMetadata idp_metadata;
+  std::tie(fetch_status, idp_metadata) =
+      SendConfigRequestAndWaitForResponse(test_json);
+
+  EXPECT_EQ(ParseStatus::kSuccess, fetch_status.parse_status);
+  EXPECT_EQ(net::HTTP_OK, fetch_status.response_code);
+  EXPECT_EQ("l1", idp_metadata.requested_label);
+}
+
+TEST_F(IdpNetworkRequestManagerTest, ParseConfigRequestedLabelOldAndNewSyntax) {
+  base::test::ScopedFeatureList list;
+  list.InitAndEnableFeature(features::kFedCmUseOtherAccountAndLabelsNewSyntax);
+
+  // New syntax should take precedence over old syntax.
+  const char test_json[] = R"({
+    "account_label": "l1",
+    "accounts": {
+      "include": "l5"
+    }
+  })";
+
+  FetchStatus fetch_status;
+  IdentityProviderMetadata idp_metadata;
+  std::tie(fetch_status, idp_metadata) =
+      SendConfigRequestAndWaitForResponse(test_json);
+
+  EXPECT_EQ(ParseStatus::kSuccess, fetch_status.parse_status);
+  EXPECT_EQ(net::HTTP_OK, fetch_status.response_code);
+  EXPECT_EQ("l1", idp_metadata.requested_label);
+}
+
+// TODO(crbug.com/404568028): Delete when
+// kFedCmUseOtherAccountAndLabelsNewSyntax is removed.
+TEST_F(IdpNetworkRequestManagerTest,
+       DoNotParseConfigRequestedLabelOldSyntaxWithFlag) {
+  base::test::ScopedFeatureList list;
+  list.InitAndEnableFeature(features::kFedCmUseOtherAccountAndLabelsNewSyntax);
+
+  // Old syntax should be ignored if new syntax is enabled.
+  const char test_json[] = R"({
+    "accounts": {
+      "include": "l5"
+    }
+  })";
+
+  FetchStatus fetch_status;
+  IdentityProviderMetadata idp_metadata;
+  std::tie(fetch_status, idp_metadata) =
+      SendConfigRequestAndWaitForResponse(test_json);
+
+  EXPECT_EQ(ParseStatus::kSuccess, fetch_status.parse_status);
+  EXPECT_EQ(net::HTTP_OK, fetch_status.response_code);
+  EXPECT_EQ("", idp_metadata.requested_label);
+}
+
+TEST_F(IdpNetworkRequestManagerTest, ParseConfigRequestedLabel) {
+  base::test::ScopedFeatureList list;
+  list.InitAndEnableFeature(features::kFedCmUseOtherAccountAndLabelsNewSyntax);
+
+  const char test_json[] = R"({
+    "account_label": "l1"
   })";
 
   FetchStatus fetch_status;
@@ -1210,13 +1722,12 @@ TEST_F(IdpNetworkRequestManagerTest, IdAssertionRequest) {
   EXPECT_EQ(ParseStatus::kSuccess, fetch_status.parse_status);
   EXPECT_EQ(net::HTTP_OK, fetch_status.response_code);
   ASSERT_EQ("token", token_result.token);
+  ASSERT_EQ(false, fetch_status.cors_error);
 }
 
 // Tests the ID assertion request implementation when CORS is enforced on the
 // endpoint.
 TEST_F(IdpNetworkRequestManagerTest, IdAssertionRequestWithCORS) {
-  base::test::ScopedFeatureList list;
-  list.InitAndEnableFeature(features::kFedCmIdAssertionCORS);
   bool called = false;
   auto interceptor =
       base::BindLambdaForTesting([&](const network::ResourceRequest& request) {
@@ -1247,6 +1758,22 @@ TEST_F(IdpNetworkRequestManagerTest, IdAssertionRequestWithCORS) {
   EXPECT_EQ(ParseStatus::kSuccess, fetch_status.parse_status);
   EXPECT_EQ(net::HTTP_OK, fetch_status.response_code);
   ASSERT_EQ("token", token_result.token);
+  ASSERT_EQ(false, fetch_status.cors_error);
+}
+
+// Tests the ID assertion request implementation when CORS is enforced on the
+// endpoint and server responds with CORS Error
+TEST_F(IdpNetworkRequestManagerTest, IdAssertionRequestWithCORSError) {
+  FetchStatus fetch_status;
+  TokenResult token_result;
+  std::tie(fetch_status, token_result) = SendTokenRequestAndWaitForResponse(
+      "account", "request", net::HTTP_FORBIDDEN, "application/json",
+      R"({"token": ""})", false, kTestTokenEndpoint, true);
+
+  EXPECT_EQ(ParseStatus::kNoResponseError, fetch_status.parse_status);
+  EXPECT_EQ(net::ERR_FAILED, fetch_status.response_code);
+  ASSERT_EQ("", token_result.token);
+  ASSERT_EQ(true, fetch_status.cors_error);
 }
 
 // Tests the client metadata implementation.
@@ -1363,7 +1890,8 @@ TEST_F(IdpNetworkRequestManagerTest, DontCallCallbackAfterManagerDeletion) {
 
   {
     std::unique_ptr<IdpNetworkRequestManager> manager = CreateTestManager();
-    manager->SendAccountsRequest(accounts_endpoint, /*client_id=*/"",
+    manager->SendAccountsRequest(url::Origin::Create(accounts_endpoint),
+                                 accounts_endpoint, /*client_id=*/"",
                                  std::move(callback));
     // Destroy `manager`.
   }
@@ -1374,15 +1902,15 @@ TEST_F(IdpNetworkRequestManagerTest, DontCallCallbackAfterManagerDeletion) {
 
 TEST_F(IdpNetworkRequestManagerTest, ErrorFetchingWellKnown) {
   FetchStatus fetch_status;
-  std::set<GURL> urls;
-  std::tie(fetch_status, urls) =
+  IdpNetworkRequestManager::WellKnown wellknown;
+  std::tie(fetch_status, wellknown) =
       SendWellKnownRequestAndWaitForResponse(R"({
   "provider_urls": ["https://idp.test/fedcm.json"]
   })",
                                              net::HTTP_REQUEST_TIMEOUT);
   EXPECT_EQ(ParseStatus::kNoResponseError, fetch_status.parse_status);
   EXPECT_EQ(net::HTTP_REQUEST_TIMEOUT, fetch_status.response_code);
-  EXPECT_EQ(std::set<GURL>{}, urls);
+  EXPECT_EQ(std::set<GURL>{}, wellknown.provider_urls);
 }
 
 TEST_F(IdpNetworkRequestManagerTest, ErrorFetchingConfig) {
@@ -1413,24 +1941,50 @@ TEST_F(IdpNetworkRequestManagerTest, ErrorFetchingAccounts) {
 
 TEST_F(IdpNetworkRequestManagerTest, FetchClientMetadataValidUrls) {
   // Both HTTPS and HTTP URLs are allowed.
-  const std::string privacy_policy_url = "https://privacy.policy";
-  const std::string terms_of_service_url = "http://terms.of.service";
-  const std::string brand_icon_url = "http://rp.brand.icon";
+  {
+    const std::string privacy_policy_url = "https://privacy.policy";
+    const std::string terms_of_service_url = "http://terms.of.service";
+    const std::string brand_icon_url = "http://rp.brand.icon";
 
-  IdpClientMetadata data = SendClientMetadataRequestAndWaitForResponse(
-      /*client_id=*/"123", R"({"privacy_policy_url": ")" + privacy_policy_url +
-                               R"(", "terms_of_service_url": ")" +
-                               terms_of_service_url +
-                               R"(", "icons": [
+    IdpClientMetadata data = SendClientMetadataRequestAndWaitForResponse(
+        /*client_id=*/"123", R"({"privacy_policy_url": ")" +
+                                 privacy_policy_url +
+                                 R"(", "terms_of_service_url": ")" +
+                                 terms_of_service_url +
+                                 R"(", "icons": [
       {
         "url":  ")" + brand_icon_url +
-                               R"(",
+                                 R"(",
         "size": 40
       }
     ]})");
-  ASSERT_EQ(GURL(privacy_policy_url), data.privacy_policy_url);
-  ASSERT_EQ(GURL(terms_of_service_url), data.terms_of_service_url);
-  ASSERT_EQ(GURL(brand_icon_url), data.brand_icon_url);
+    ASSERT_EQ(GURL(privacy_policy_url), data.privacy_policy_url);
+    ASSERT_EQ(GURL(terms_of_service_url), data.terms_of_service_url);
+    ASSERT_EQ(GURL(brand_icon_url), data.brand_icon_url);
+  }
+
+  // local host URL is allowed.
+  {
+    const std::string privacy_policy_url = "http://localhost";
+    const std::string terms_of_service_url = "http://127.0.0.1";
+    const std::string brand_icon_url = "http://localhost";
+
+    IdpClientMetadata data = SendClientMetadataRequestAndWaitForResponse(
+        /*client_id=*/"123", R"({"privacy_policy_url": ")" +
+                                 privacy_policy_url +
+                                 R"(", "terms_of_service_url": ")" +
+                                 terms_of_service_url +
+                                 R"(", "icons": [
+      {
+        "url":  ")" + brand_icon_url +
+                                 R"(",
+        "size": 40
+      }
+    ]})");
+    ASSERT_EQ(GURL(privacy_policy_url), data.privacy_policy_url);
+    ASSERT_EQ(GURL(terms_of_service_url), data.terms_of_service_url);
+    ASSERT_EQ(GURL(brand_icon_url), data.brand_icon_url);
+  }
 }
 
 TEST_F(IdpNetworkRequestManagerTest, FetchClientMetadataInvalidUrls) {
@@ -1457,15 +2011,15 @@ TEST_F(IdpNetworkRequestManagerTest, FetchClientMetadataInvalidUrls) {
 
 TEST_F(IdpNetworkRequestManagerTest, WellKnownWrongMimeType) {
   FetchStatus fetch_status;
-  std::set<GURL> urls;
-  std::tie(fetch_status, urls) =
+  IdpNetworkRequestManager::WellKnown wellknown;
+  std::tie(fetch_status, wellknown) =
       SendWellKnownRequestAndWaitForResponse(R"({
   "provider_urls": ["https://idp.test/fedcm.json"]
   })",
                                              net::HTTP_OK, "text/html");
   EXPECT_EQ(ParseStatus::kInvalidContentTypeError, fetch_status.parse_status);
   EXPECT_EQ(net::HTTP_OK, fetch_status.response_code);
-  EXPECT_EQ(std::set<GURL>{}, urls);
+  EXPECT_EQ(std::set<GURL>{}, wellknown.provider_urls);
 }
 
 TEST_F(IdpNetworkRequestManagerTest, ConfigWrongMimeType) {
@@ -1525,7 +2079,7 @@ TEST_F(IdpNetworkRequestManagerTest, FetchingTokenLeadsToAContinuationUrl) {
   });
 
   std::unique_ptr<IdpNetworkRequestManager> manager = CreateTestManager();
-  manager->SendTokenRequest(token_endpoint, "account", "request",
+  manager->SendTokenRequest(token_endpoint, "account", "request", false,
                             std::move(callback), std::move(on_continue),
                             CreateErrorMetricsCallback(run_loop));
   run_loop.Run();
@@ -1549,7 +2103,7 @@ TEST_F(IdpNetworkRequestManagerTest, ContinueOnWithToken) {
 
   base::RunLoop run_loop;
   std::unique_ptr<IdpNetworkRequestManager> manager = CreateTestManager();
-  manager->SendTokenRequest(token_endpoint, "account", "request",
+  manager->SendTokenRequest(token_endpoint, "account", "request", false,
                             base::DoNothing(), base::DoNothing(),
                             CreateErrorMetricsCallback(run_loop));
   run_loop.Run();
@@ -1572,7 +2126,7 @@ TEST_F(IdpNetworkRequestManagerTest, ContinueOnWithErrorAndToken) {
 
   base::RunLoop run_loop;
   std::unique_ptr<IdpNetworkRequestManager> manager = CreateTestManager();
-  manager->SendTokenRequest(token_endpoint, "account", "request",
+  manager->SendTokenRequest(token_endpoint, "account", "request", false,
                             base::DoNothing(), base::DoNothing(),
                             CreateErrorMetricsCallback(run_loop));
   run_loop.Run();
@@ -1594,7 +2148,7 @@ TEST_F(IdpNetworkRequestManagerTest, ContinueOnWithError) {
 
   base::RunLoop run_loop;
   std::unique_ptr<IdpNetworkRequestManager> manager = CreateTestManager();
-  manager->SendTokenRequest(token_endpoint, "account", "request",
+  manager->SendTokenRequest(token_endpoint, "account", "request", false,
                             base::DoNothing(), base::DoNothing(),
                             CreateErrorMetricsCallback(run_loop));
   run_loop.Run();
@@ -1627,7 +2181,7 @@ TEST_F(IdpNetworkRequestManagerTest, ContinueOnCanBeRelativeUrl) {
   });
 
   std::unique_ptr<IdpNetworkRequestManager> manager = CreateTestManager();
-  manager->SendTokenRequest(token_endpoint, "account", "request",
+  manager->SendTokenRequest(token_endpoint, "account", "request", false,
                             std::move(callback), std::move(on_continue),
                             base::DoNothing());
   run_loop.Run();
@@ -1770,6 +2324,56 @@ TEST_F(IdpNetworkRequestManagerTest, IdAssertionRequestErrorWithEmptyUrl) {
   EXPECT_TRUE(error_dialog_type());
   EXPECT_EQ(ErrorDialogType::kInvalidRequestWithoutUrl, *error_dialog_type());
   EXPECT_FALSE(error_url_type());
+}
+
+TEST_F(IdpNetworkRequestManagerTest, IdAssertionRequestErrorWithLocalHostUrl) {
+  // allow localhost for error url
+  {
+    FetchStatus fetch_status;
+    TokenResult token_result;
+    std::tie(fetch_status, token_result) = SendTokenRequestAndWaitForResponse(
+        "account", "request", net::HTTP_OK, "application/json", R"({
+        "error": {
+          "url": "http://localhost/error"
+        }
+      })",
+        false, kTestLocalHostTokenEndpoint);
+
+    EXPECT_TRUE(token_result.error);
+    EXPECT_EQ("", token_result.error->code);
+    EXPECT_EQ(GURL("http://localhost/error"), token_result.error->url);
+    EXPECT_EQ(TokenResponseType::
+                  kTokenNotReceivedAndErrorReceivedAndContinueOnNotReceived,
+              token_response_type());
+    EXPECT_TRUE(error_dialog_type());
+    EXPECT_EQ(ErrorDialogType::kGenericEmptyWithUrl, *error_dialog_type());
+    ASSERT_TRUE(error_url_type());
+    EXPECT_EQ(ErrorUrlType::kSameOrigin, *error_url_type());
+  }
+
+  {
+    FetchStatus fetch_status;
+    TokenResult token_result;
+    std::tie(fetch_status, token_result) = SendTokenRequestAndWaitForResponse(
+        "account", "request", net::HTTP_OK, "application/json", R"({
+        "error": {
+          "code": "invalid_request",
+          "url": "http://localhost/error"
+        }
+      })",
+        false, kTestLocalHostTokenEndpoint);
+
+    EXPECT_TRUE(token_result.error);
+    EXPECT_EQ("invalid_request", token_result.error->code);
+    EXPECT_EQ(GURL("http://localhost/error"), token_result.error->url);
+    EXPECT_EQ(TokenResponseType::
+                  kTokenNotReceivedAndErrorReceivedAndContinueOnNotReceived,
+              token_response_type());
+    EXPECT_TRUE(error_dialog_type());
+    EXPECT_EQ(ErrorDialogType::kInvalidRequestWithUrl, *error_dialog_type());
+    ASSERT_TRUE(error_url_type());
+    EXPECT_EQ(ErrorUrlType::kSameOrigin, *error_url_type());
+  }
 }
 
 TEST_F(IdpNetworkRequestManagerTest, IdAssertionResponse200NonParsable) {

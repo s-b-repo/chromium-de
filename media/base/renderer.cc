@@ -15,8 +15,6 @@ std::string GetRendererName(RendererType renderer_type) {
       return "RendererImpl";
     case RendererType::kMojo:
       return "MojoRenderer";
-    case RendererType::kMediaPlayer:
-      return "MediaPlayerRenderer";
     case RendererType::kCourier:
       return "CourierRenderer";
     case RendererType::kFlinging:
@@ -60,6 +58,10 @@ void Renderer::OnEnabledAudioTracksChanged(
 }
 
 void Renderer::SetPreservesPitch(bool preserves_pitch) {
+  // Not supported by most renderers.
+}
+
+void Renderer::SetRenderMutedAudio(bool render_muted_audio) {
   // Not supported by most renderers.
 }
 

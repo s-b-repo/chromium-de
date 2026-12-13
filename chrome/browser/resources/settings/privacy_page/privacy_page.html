@@ -1,4 +1,4 @@
-    <style include="cr-shared-style cr-hidden-style settings-shared iron-flex">
+    <style include="cr-shared-style cr-hidden-style settings-shared">
       .content-settings-header,
       .radio-group {
         padding: 0 var(--cr-section-padding);
@@ -22,11 +22,23 @@
       settings-collapse-radio-button:not(:first-of-type) {
         --settings-collapse-separator-line: var(--cr-separator-line);
       }
+
+      .cpss-heading {
+        padding-bottom: 13px;
+        padding-top: 13px;
+      }
     </style>
     <template is="dom-if" if="[[showClearBrowsingDataDialog_]]" restamp>
-      <settings-clear-browsing-data-dialog prefs="{{prefs}}"
-          on-close="onCbdDialogClosed_">
-      </settings-clear-browsing-data-dialog>
+      <template is="dom-if" if="[[!enableDeleteBrowsingDataRevamp_]]" restamp>
+        <settings-clear-browsing-data-dialog prefs="{{prefs}}"
+            on-close="onCbdDialogClosed_">
+        </settings-clear-browsing-data-dialog>
+      </template>
+      <template is="dom-if" if="[[enableDeleteBrowsingDataRevamp_]]" restamp>
+        <settings-clear-browsing-data-dialog-v2 prefs="{{prefs}}"
+            on-close="onCbdDialogClosed_">
+        </settings-clear-browsing-data-dialog-v2>
+      </template>
     </template>
     <template is="dom-if" if="[[showPrivacyGuideDialog_]]" restamp>
       <settings-privacy-guide-dialog id="privacyGuideDialog" prefs="{{prefs}}"
@@ -50,24 +62,22 @@
               role-description="$i18n{subpageArrowRoleDescription}">
           </cr-link-row>
         </template>
-        <template is="dom-if" if="[[is3pcdRedesignEnabled_]]">
-          <cr-link-row id="trackingProtectionLinkRow"
+        <cr-link-row id="thirdPartyCookiesLinkRow"
+            start-icon="privacy:cookie"
+            class="hr" label="$i18n{thirdPartyCookiesLinkRowLabel}"
+            sub-label="[[computeThirdPartyCookiesSublabel_(
+                prefs.profile.cookie_controls_mode.*,
+                prefs.tracking_protection.block_all_3pc_toggle_enabled.*
+                )]]"
+            on-click="onCookiesClick_"
+            role-description="$i18n{subpageArrowRoleDescription}">
+        </cr-link-row>
+        <template is="dom-if" if="[[enableIncognitoTrackingProtections_]]">
+          <cr-link-row id="incognitoTrackingProtectionsLinkRow" class="hr"
               start-icon="settings:visibility-off"
-              class="hr" label="$i18n{trackingProtectionLinkRowLabel}"
-              sub-label="$i18n{trackingProtectionLinkRowSubLabel}"
-              on-click="onTrackingProtectionClick_"
-              role-description="$i18n{subpageArrowRoleDescription}">
-          </cr-link-row>
-        </template>
-        <template is="dom-if" if="[[!is3pcdRedesignEnabled_]]">
-          <cr-link-row id="thirdPartyCookiesLinkRow"
-              start-icon="privacy:cookie"
-              class="hr" label="$i18n{thirdPartyCookiesLinkRowLabel}"
-              sub-label="[[computeThirdPartyCookiesSublabel_(
-                  prefs.profile.cookie_controls_mode.*,
-                  prefs.tracking_protection.block_all_3pc_toggle_enabled.*
-                  )]]"
-              on-click="onCookiesClick_"
+              label="$i18n{incognitoTrackingProtectionsPageTitle}"
+              sub-label="$i18n{incognitoTrackingProtectionsPageEntrypointDescription}"
+              on-click="onIncognitoTrackingProtectionsClick_"
               role-description="$i18n{subpageArrowRoleDescription}">
           </cr-link-row>
         </template>
@@ -157,11 +167,13 @@
         </template>
       </template>
 
-      <template is="dom-if" route-path="/securityKeys/phones">
-        <settings-subpage associated-control="[[$$('#securityLinkRow')]]"
-            page-title="$i18n{securityKeysPhonesManage}">
-          <security-keys-phones-subpage></security-keys-phones-subpage>
-        </settings-subpage>
+      <template is="dom-if" if="[[enableManagePhones_]]">
+        <template is="dom-if" route-path="/securityKeys/phones">
+          <settings-subpage associated-control="[[$$('#securityLinkRow')]]"
+              page-title="$i18n{securityKeysPhonesManage}">
+            <security-keys-phones-subpage></security-keys-phones-subpage>
+          </settings-subpage>
+        </template>
       </template>
 
       <template is="dom-if" route-path="/content">
@@ -176,7 +188,7 @@
         </settings-subpage>
       </template>
 
-      <template is="dom-if" if="[[enableSafetyHub_]]">
+      <template is="dom-if" if="[[shouldShowSafetyHub_]]">
         <template is="dom-if" route-path="/safetyCheck">
           <!-- TODO(crbug.com/40267370): Make the page searchable.-->
           <settings-subpage id="safetyHub" page-title="$i18n{safetyHub}"
@@ -258,7 +270,8 @@
       </template>
 
       <template is="dom-if" route-path="/content/all" no-search>
-        <settings-subpage page-title="$i18n{siteSettingsAllSites}"
+        <settings-subpage id="allSites"
+            page-title$="[[allSitesPageTitle_]]"
             search-label="$i18n{siteSettingsAllSitesSearch}"
             search-term="{{searchFilter_}}"
             preserve-search-term>
@@ -373,33 +386,28 @@
           </category-setting-exceptions>
         </settings-subpage>
       </template>
-      <template is="dom-if" if="[[is3pcdRedesignEnabled_]]">
-        <template is="dom-if" route-path="/trackingProtection">
-          <settings-subpage id="trackingProtection"
-              page-title="$i18n{trackingProtectionPageTitle}"
-              learn-more-url="$i18n{trackingProtectionHelpCenterURL}"
-              search-label="$i18n{siteSettingsAllSitesSearch}"
-              search-term="{{searchFilter_}}"
-              associated-control="[[$$('#trackingProtectionLinkRow')]]">
-            <settings-cookies-page prefs="{{prefs}}"
-                focus-config="[[focusConfig_]]"
-                search-term="[[searchFilter_]]">
-            </settings-cookies-page>
-          </settings-subpage>
-        </template>
+      <template is="dom-if" route-path="/cookies">
+        <settings-subpage id="cookies"
+            page-title="$i18n{thirdPartyCookiesPageTitle}"
+            learn-more-url="$i18n{cookiesSettingsHelpCenterURL}"
+            search-label="$i18n{siteSettingsAllSitesSearch}"
+            search-term="{{searchFilter_}}"
+            associated-control="[[$$('#thirdPartyCookiesLinkRow')]]">
+          <settings-cookies-page prefs="{{prefs}}"
+              focus-config="[[focusConfig_]]"
+              search-term="[[searchFilter_]]">
+          </settings-cookies-page>
+        </settings-subpage>
       </template>
-      <template is="dom-if" if="[[!is3pcdRedesignEnabled_]]">
-        <template is="dom-if" route-path="/cookies">
-          <settings-subpage id="cookies"
-              page-title="$i18n{thirdPartyCookiesPageTitle}"
-              learn-more-url="$i18n{cookiesSettingsHelpCenterURL}"
-              search-label="$i18n{siteSettingsAllSitesSearch}"
-              search-term="{{searchFilter_}}"
-              associated-control="[[$$('#thirdPartyCookiesLinkRow')]]">
-            <settings-cookies-page prefs="{{prefs}}"
-                focus-config="[[focusConfig_]]"
-                search-term="[[searchFilter_]]">
-            </settings-cookies-page>
+      <!-- TODO(crbug.com/408036586): Update learn more URL when finalized -->
+      <template is="dom-if" if="[[enableIncognitoTrackingProtections_]]">
+        <template is="dom-if" route-path="/incognito" no-search>
+          <settings-subpage id="incognito-tracking-protections"
+                page-title="$i18n{incognitoTrackingProtectionsPageTitle}"
+                learn-more-url=""
+                associated-control="[[$$('#incognitoTrackingProtectionsLinkRow')]]">
+            <incognito-tracking-protections-page prefs="{{prefs}}">
+            </incognito-tracking-protections-page>
           </settings-subpage>
         </template>
       </template>
@@ -494,54 +502,100 @@
           <div class="content-settings-header secondary">
             $i18n{siteSettingsLocationDescription}
           </div>
-          <div id="locationRadioGroup" class="radio-group">
-            <h2>$i18n{siteSettingsDefaultBehavior}</h2>
-            <div id="geolocationSubHeading"
-                class="secondary radio-sub-heading">
-                $i18n{siteSettingsDefaultBehaviorDescription}
+
+          <template is="dom-if"
+              if="[[!enablePermissionSiteSettingsRadioButton_]]">
+            <div id="locationRadioGroup" class="radio-group">
+              <h2>$i18n{siteSettingsDefaultBehavior}</h2>
+              <div id="geolocationSubHeading"
+                  class="secondary radio-sub-heading">
+                  $i18n{siteSettingsDefaultBehaviorDescription}
+              </div>
+
+              <cr-radio-group
+                  on-selected-changed="onLocationTopLevelRadioChanged_">
+                <cr-radio-button no-collapse
+                    id="locationAskRadioButton"
+                    name="location-ask-radio-button"
+                    checked$="[[isLocationAllowed_]]">
+                  <cr-icon icon="settings:location-on"></cr-icon>
+                  $i18n{siteSettingsLocationAllowed}
+                </cr-radio-button>
+
+                <settings-radio-group
+                    id="locationCpssRadioGroup"
+                    pref="{{prefs.generated.geolocation}}"
+                    selectable-elements="cr-radio-button"
+                    hidden$="[[!isLocationAllowed_]]">
+                  <cr-radio-button class="padded-radio-section"
+                      name="[[settingsStateEnum_.QUIET]]"
+                      pref="[[prefs.generated.geolocation]]"
+                      label="$i18n{siteSettingsLocationAskQuiet}">
+                  </cr-radio-button>
+
+                  <cr-radio-button class="padded-radio-section"
+                      name="[[settingsStateEnum_.CPSS]]"
+                      pref="[[prefs.generated.geolocation]]"
+                      label="$i18n{siteSettingsLocationAskCPSS}">
+                  </cr-radio-button>
+
+                  <cr-radio-button class="padded-radio-section"
+                      name="[[settingsStateEnum_.LOUD]]"
+                      pref="[[prefs.generated.geolocation]]"
+                      label="$i18n{siteSettingsLocationAskLoud}">
+                  </cr-radio-button>
+                </settings-radio-group>
+
+                <cr-radio-button class="two-line"
+                    id="location-block-radio-button"
+                    name="location-block-radio-button"
+                    sub-label="$i18n{siteSettingsLocationBlockedSubLabel}"
+                    checked$="[[!isLocationAllowed_]]">
+                  <cr-icon icon="privacy:location-off"></cr-icon>
+                  $i18n{siteSettingsLocationBlocked}
+                </cr-radio-button>
+              </cr-radio-group>
             </div>
+          </template>
 
-            <cr-radio-group
-                on-selected-changed="onLocationTopLevelRadioChanged_">
-              <cr-radio-button no-collapse
-                  name="location-ask-radio-button"
-                  checked$="[[isLocationAllowed_]]">
-                <cr-icon icon="settings:location-on"></cr-icon>
-                $i18n{siteSettingsLocationAllowed}
-              </cr-radio-button>
-
+          <template is="dom-if"
+              if="[[enablePermissionSiteSettingsRadioButton_]]">
+            <settings-category-default-radio-group
+                id="locationDefaultRadioGroup"
+                category="[[contentSettingsTypesEnum_.GEOLOCATION]]"
+                allow-option-label="$i18n{siteSettingsLocationAllowed}"
+                allow-option-icon="settings:location-on"
+                block-option-label="$i18n{siteSettingsLocationBlocked}"
+                block-option-icon="privacy:location-off"
+                on-selected-changed="onLocationTopLevelRadioChanged2_">
+            </settings-category-default-radio-group>
+            <div class="radio-group"
+                id="locationCpssRadioGroup"
+                hidden$="[[!isLocationAllowed_]]">
+              <h2 class="cpss-heading">$i18n{siteSettingsHowToShowRequests}</h2>
               <settings-radio-group
                   pref="{{prefs.generated.geolocation}}"
-                  selectable-elements="cr-radio-button"
-                  hidden$="[[!isLocationAllowed_]]">
-                <cr-radio-button class="padded-radio-section"
+                  selectable-elements="cr-radio-button">
+                <cr-radio-button
                     name="[[settingsStateEnum_.QUIET]]"
                     pref="[[prefs.generated.geolocation]]"
                     label="$i18n{siteSettingsLocationAskQuiet}">
                 </cr-radio-button>
 
-                <cr-radio-button class="padded-radio-section"
+                <cr-radio-button
                     name="[[settingsStateEnum_.CPSS]]"
                     pref="[[prefs.generated.geolocation]]"
                     label="$i18n{siteSettingsLocationAskCPSS}">
                 </cr-radio-button>
 
-                <cr-radio-button class="padded-radio-section"
+                <cr-radio-button
                     name="[[settingsStateEnum_.LOUD]]"
                     pref="[[prefs.generated.geolocation]]"
                     label="$i18n{siteSettingsLocationAskLoud}">
                 </cr-radio-button>
               </settings-radio-group>
-
-              <cr-radio-button class="two-line"
-                  name="location-block-radio-button"
-                  sub-label="$i18n{siteSettingsLocationBlockedSubLabel}"
-                  checked$="[[!isLocationAllowed_]]">
-                <cr-icon icon="privacy:location-off"></cr-icon>
-                $i18n{siteSettingsLocationBlocked}
-              </cr-radio-button>
-            </cr-radio-group>
-          </div>
+            </div>
+          </template>
 
           <category-setting-exceptions
               category="[[contentSettingsTypesEnum_.GEOLOCATION]]"
@@ -652,12 +706,10 @@
           </category-setting-exceptions>
         </settings-subpage>
       </template>
-      <template is="dom-if" if="[[privateStateTokensEnabled_]]">
-        <template is="dom-if" route-path="/content/autoVerify" no-search>
-          <settings-subpage page-title="$i18n{siteSettingsAntiAbuse}">
-            <settings-anti-abuse-page></settings-anti-abuse-page>
-          </settings-subpage>
-        </template>
+      <template is="dom-if" route-path="/content/autoVerify" no-search>
+        <settings-subpage page-title="$i18n{siteSettingsAntiAbuse}">
+          <settings-anti-abuse-page></settings-anti-abuse-page>
+        </settings-subpage>
       </template>
       <template is="dom-if" route-path="/content/microphone" no-search>
         <settings-subpage page-title="$i18n{siteSettingsCategoryMicrophone}"
@@ -708,14 +760,21 @@
               search-filter="[[searchFilter_]]">
           </category-setting-exceptions>
         </settings-subpage>
-     </template>
+      </template>
       <template is="dom-if" route-path="/content/notifications" no-search>
         <settings-subpage page-title="$i18n{siteSettingsCategoryNotifications}"
             search-label="$i18n{siteSettingsAllSitesSearch}"
             search-term="{{searchFilter_}}">
+          <template is="dom-if"
+              if="[[enablePermissionSiteSettingsRadioButton_]]">
+            <div class="content-settings-header secondary">
+              $i18n{siteSettingsNotificationsDescription}
+            </div>
+          </template>
+
           <div id="notificationRadioGroup" class="radio-group">
             <template is="dom-if" if="[[showNotificationPermissionsReview_]]">
-              <template is="dom-if" if="[[enableSafetyHub_]]">
+              <template is="dom-if" if="[[shouldShowSafetyHub_]]">
                 <h2>$i18n{safetyHub}</h2>
                 <settings-safety-hub-module id="safetyHubEntryPoint"
                     header="[[notificationPermissionsReviewHeader_]]"
@@ -727,63 +786,108 @@
                   </cr-button>
                 </settings-safety-hub-module>
               </template>
-              <template is="dom-if" if="[[!enableSafetyHub_]]">
-                <review-notification-permissions>
-                </review-notification-permissions>
-              </template>
             </template>
-            <h2>$i18n{siteSettingsDefaultBehavior}</h2>
-            <div id="notificationSubHeading"
-              class="secondary radio-sub-heading">
-              $i18n{siteSettingsNotificationsDefaultBehaviorDescription}
-            </div>
+            <template is="dom-if"
+                if="[[!enablePermissionSiteSettingsRadioButton_]]">
+              <h2>$i18n{siteSettingsDefaultBehavior}</h2>
 
-            <cr-radio-group
-                on-selected-changed="onNotificationTopLevelRadioChanged_">
-              <cr-radio-button
-                  id="notification-ask-radio-button"
-                  name="notification-ask-radio-button"
-                  checked$="[[isNotificationAllowed_]]">
-                <cr-icon icon="privacy:notifications"></cr-icon>
-                $i18n{siteSettingsNotificationsAskState}
-              </cr-radio-button>
+              <div id="notificationSubHeading"
+                  class="secondary radio-sub-heading">
+                $i18n{siteSettingsNotificationsDefaultBehaviorDescription}
+              </div>
 
+              <cr-radio-group
+                  on-selected-changed="onNotificationTopLevelRadioChanged_">
+                <cr-radio-button
+                    id="notification-ask-radio-button"
+                    name="notification-ask-radio-button"
+                    checked$="[[isNotificationAllowed_]]">
+                  <cr-icon icon="privacy:notifications"></cr-icon>
+                  $i18n{siteSettingsNotificationsAskState}
+                </cr-radio-button>
+
+                <settings-radio-group
+                    id="notificationCpssRadioGroup"
+                    pref="{{prefs.generated.notification}}"
+                    selectable-elements="cr-radio-button"
+                    hidden$="[[!isNotificationAllowed_]]">
+                  <cr-radio-button class="padded-radio-section"
+                      id="notification-ask-quiet"
+                      name="[[settingsStateEnum_.QUIET]]"
+                      pref="[[prefs.generated.notification]]"
+                      label="$i18n{siteSettingsNotificationsAskQuiet}">
+                  </cr-radio-button>
+
+                  <cr-radio-button class="padded-radio-section"
+                      id="notification-ask-cpss"
+                      name="[[settingsStateEnum_.CPSS]]"
+                      pref="[[prefs.generated.notification]]"
+                      label="$i18n{siteSettingsNotificationsAskCPSS}">
+                  </cr-radio-button>
+
+                  <cr-radio-button class="padded-radio-section"
+                      id="notification-ask-loud"
+                      name="[[settingsStateEnum_.LOUD]]"
+                      pref="[[prefs.generated.notification]]"
+                      label="$i18n{siteSettingsNotificationsAskLoud}">
+                  </cr-radio-button>
+                </settings-radio-group>
+
+                <cr-radio-button class="two-line"
+                    id="notification-block"
+                    name="notification-block-radio-button"
+                    sub-label="$i18n{siteSettingsNotificationsBlockedSubLabel}"
+                    checked$="[[!isNotificationAllowed_]]">
+                  <cr-icon icon="privacy:notifications-off"></cr-icon>
+                  $i18n{siteSettingsNotificationsBlocked}
+                </cr-radio-button>
+              </cr-radio-group>
+            </template>
+          </div>
+
+          <template is="dom-if"
+              if="[[enablePermissionSiteSettingsRadioButton_]]">
+            <settings-category-default-radio-group
+                id="notificationDefaultRadioGroup"
+                category="[[contentSettingsTypesEnum_.NOTIFICATIONS]]"
+                allow-option-label="$i18n{siteSettingsNotificationsAskState}"
+                allow-option-icon="privacy:notifications"
+                block-option-label="$i18n{siteSettingsNotificationsBlocked}"
+                block-option-icon="privacy:notifications-off"
+                on-selected-changed="onNotificationTopLevelRadioChanged2_">
+            </settings-category-default-radio-group>
+
+            <div class="radio-group"
+                hidden$="[[!isNotificationAllowed_]]">
+              <h2 class="cpss-heading">$i18n{siteSettingsHowToShowRequests}</h2>
               <settings-radio-group
+                  id="notificationCpssRadioGroup"
                   pref="{{prefs.generated.notification}}"
-                  selectable-elements="cr-radio-button"
-                  hidden$="[[!isNotificationAllowed_]]">
-                <cr-radio-button class="padded-radio-section"
+                  selectable-elements="cr-radio-button">
+                <cr-radio-button
                     id="notification-ask-quiet"
                     name="[[settingsStateEnum_.QUIET]]"
                     pref="[[prefs.generated.notification]]"
                     label="$i18n{siteSettingsNotificationsAskQuiet}">
                 </cr-radio-button>
 
-                <cr-radio-button class="padded-radio-section"
+                <cr-radio-button
                     id="notification-ask-cpss"
                     name="[[settingsStateEnum_.CPSS]]"
                     pref="[[prefs.generated.notification]]"
                     label="$i18n{siteSettingsNotificationsAskCPSS}">
                 </cr-radio-button>
 
-                <cr-radio-button class="padded-radio-section"
+                <cr-radio-button
                     id="notification-ask-loud"
                     name="[[settingsStateEnum_.LOUD]]"
                     pref="[[prefs.generated.notification]]"
                     label="$i18n{siteSettingsNotificationsAskLoud}">
                 </cr-radio-button>
               </settings-radio-group>
+            </div>
+          </template>
 
-              <cr-radio-button class="two-line"
-                  id="notification-block"
-                  name="notification-block-radio-button"
-                  sub-label="$i18n{siteSettingsNotificationsBlockedSubLabel}"
-                  checked$="[[!isNotificationAllowed_]]">
-                <cr-icon icon="privacy:notifications-off"></cr-icon>
-                $i18n{siteSettingsNotificationsBlocked}
-              </cr-radio-button>
-            </cr-radio-group>
-          </div>
           <category-setting-exceptions
               category="[[contentSettingsTypesEnum_.NOTIFICATIONS]]"
               allow-header="$i18n{siteSettingsNotificationsAllowedExceptions}"
@@ -1363,16 +1467,19 @@
           </settings-subpage>
        </template>
       </template>
-      <template is="dom-if" if="[[enableSmartCardReadersContentSetting_]]">
-        <template is="dom-if" route-path="/content/smartCardReaders" no-search>
-          <settings-subpage page-title="$i18n{siteSettingsSmartCardReaders}"
-              search-label="$i18n{siteSettingsAllSitesSearch}"
-              search-term="{{searchFilter_}}">
-            <settings-smart-card-readers-page filter="[[searchFilter_]]">
-            </settings-smart-card-readers-page>
-          </settings-subpage>
-       </template>
-      </template>
+      <if expr="is_chromeos">
+        <template is="dom-if" if="[[enableSmartCardReadersContentSetting_]]">
+          <template is="dom-if"
+                route-path="/content/smartCardReaders" no-search>
+            <settings-subpage page-title="$i18n{siteSettingsSmartCardReaders}"
+                search-label="$i18n{siteSettingsAllSitesSearch}"
+                search-term="{{searchFilter_}}">
+              <settings-smart-card-readers-page filter="[[searchFilter_]]">
+              </settings-smart-card-readers-page>
+            </settings-subpage>
+        </template>
+        </template>
+      </if>
       <template is="dom-if" if="[[enableAutomaticFullscreenContentSetting_]]">
         <template is="dom-if" route-path="/content/automaticFullScreen"
             no-search>
@@ -1394,7 +1501,7 @@
           </settings-subpage>
         </template>
       </template>
-      <template is="dom-if" if="[[enableKeyboardAndPointerLockPrompt_]]">
+      <template is="dom-if" if="[[enableKeyboardLockPrompt_]]">
         <template is="dom-if" route-path="/content/keyboardLock" no-search>
           <settings-subpage page-title="$i18n{siteSettingsKeyboardLock}"
               search-label="$i18n{siteSettingsAllSitesSearch}"
@@ -1416,31 +1523,6 @@
                     "$i18n{siteSettingsKeyboardLockAllowedExceptions}"
                 block-header=
                     "$i18n{siteSettingsKeyboardLockBlockedExceptions}"
-                search-filter="[[searchFilter_]]">
-            </category-setting-exceptions>
-          </settings-subpage>
-        </template>
-        <template is="dom-if" route-path="/content/pointerLock" no-search>
-          <settings-subpage page-title="$i18n{siteSettingsPointerLock}"
-              search-label="$i18n{siteSettingsAllSitesSearch}"
-              search-term="{{searchFilter_}}">
-            <div class="content-settings-header secondary">
-              $i18n{siteSettingsPointerLockDescription}
-            </div>
-            <settings-category-default-radio-group
-                category="[[contentSettingsTypesEnum_.POINTER_LOCK]]"
-                allow-option-label=
-                    "$i18n{siteSettingsPointerLockAllowed}"
-                allow-option-icon="settings20:pointer-lock"
-                block-option-label="$i18n{siteSettingsPointerLockBlocked}"
-                block-option-icon="settings20:pointer-lock-off">
-            </settings-category-default-radio-group>
-            <category-setting-exceptions
-                category="[[contentSettingsTypesEnum_.POINTER_LOCK]]"
-                allow-header=
-                    "$i18n{siteSettingsPointerLockAllowedExceptions}"
-                block-header=
-                    "$i18n{siteSettingsPointerLockBlockedExceptions}"
                 search-filter="[[searchFilter_]]">
             </category-setting-exceptions>
           </settings-subpage>
@@ -1467,6 +1549,33 @@
                     "$i18n{siteSettingsWebAppInstallationBlockedExceptions}"
                 allow-header=
                     "$i18n{siteSettingsWebAppInstallationAllowedExceptions}"
+                search-filter="[[searchFilter_]]">
+            </category-setting-exceptions>
+          </settings-subpage>
+        </template>
+      </template>
+      <template is="dom-if" if="[[enableLocalNetworkAccessSetting_]]">
+        <template is="dom-if" route-path="/content/localNetworkAccess"
+            no-search>
+          <settings-subpage page-title="$i18n{siteSettingsLocalNetworkAccess}"
+              search-label="$i18n{siteSettingsAllSitesSearch}"
+              search-term="{{searchFilter_}}">
+            <div class="content-settings-header secondary">
+              $i18n{siteSettingsLocalNetworkAccessDescription}
+            </div>
+            <settings-category-default-radio-group
+                category="[[contentSettingsTypesEnum_.LOCAL_NETWORK_ACCESS]]"
+                allow-option-label="$i18n{siteSettingsLocalNetworkAccessAsk}"
+                allow-option-icon="settings:devices"
+                block-option-label="$i18n{siteSettingsLocalNetworkAccessBlock}"
+                block-option-icon="settings:devices-off">
+            </settings-category-default-radio-group>
+            <category-setting-exceptions
+                category="[[contentSettingsTypesEnum_.LOCAL_NETWORK_ACCESS]]"
+                block-header=
+                    "$i18n{siteSettingsLocalNetworkAccessBlockedExceptions}"
+                allow-header=
+                    "$i18n{siteSettingsLocalNetworkAccessAllowedExceptions}"
                 search-filter="[[searchFilter_]]">
             </category-setting-exceptions>
           </settings-subpage>

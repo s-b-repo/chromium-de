@@ -9,6 +9,8 @@
 
 #include "media/gpu/test/raw_video.h"
 
+#include <array>
+
 #include "base/files/file_util.h"
 #include "base/files/memory_mapped_file.h"
 #include "base/functional/bind.h"
@@ -16,6 +18,7 @@
 #include "base/json/json_reader.h"
 #include "base/logging.h"
 #include "base/memory/ptr_util.h"
+#include "base/memory/raw_ptr_exclusion.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/synchronization/waitable_event.h"
 #include "base/threading/thread.h"
@@ -110,7 +113,8 @@ class RawVideo::VP9Decoder {
                                     base::Unretained(this), &result, &event));
       event.Wait();
       LOG_ASSERT(result.is_ok())
-          << "Failed to initialize VpxVideoDecoder: " << MediaSerialize(result)
+          << "Failed to initialize VpxVideoDecoder: "
+          << MediaSerializeForTesting(result)
           << "with config=" << config_.AsHumanReadableString();
     }
 
@@ -134,6 +138,8 @@ class RawVideo::VP9Decoder {
 
  private:
   struct VP9Data : public base::RefCountedThreadSafe<VP9Data> {
+    REQUIRE_ADOPTION_FOR_REFCOUNTED_TYPE();
+
     VP9Data(std::unique_ptr<base::MemoryMappedFile> mmap_file,
             const std::vector<base::span<const uint8_t>>& chunks,
             const std::vector<size_t>& keyframe_indices)
@@ -141,7 +147,8 @@ class RawVideo::VP9Decoder {
           keyframe_indices(keyframe_indices),
           mmap_file_(std::move(mmap_file)) {}
 
-    const std::vector<base::span<const uint8_t>> chunks;
+    // TODO(367764863) Rewrite to base::raw_span.
+    RAW_PTR_EXCLUSION const std::vector<base::span<const uint8_t>> chunks;
     const std::vector<size_t> keyframe_indices;
 
    protected:
@@ -219,7 +226,7 @@ class RawVideo::VP9Decoder {
                          &decode_status));
       LOG_ASSERT(decode_status.is_ok())
           << "Failed to decode the " << i
-          << "-th vp9 chunk: " << MediaSerialize(decode_status);
+          << "-th vp9 chunk: " << MediaSerializeForTesting(decode_status);
       LOG_ASSERT(!!last_decoded_frame_)
           << "|last_decoded_frame_| is not filled";
       auto buffer = CreateBufferFromFrame(*last_decoded_frame_);
@@ -281,7 +288,7 @@ class RawVideo::VP9Decoder {
   // frame_index -> file index
   static constexpr size_t kNumCachedFrames = 30;
   size_t cached_frame_indices_[kNumCachedFrames];
-  std::vector<uint8_t> cached_frames_[kNumCachedFrames];
+  std::array<std::vector<uint8_t>, kNumCachedFrames> cached_frames_;
 
   SEQUENCE_CHECKER(decoder_sequence_);
 };

@@ -59,7 +59,7 @@ unsigned int GLSurface::GetBackingFramebufferObject() {
 void GLSurface::SwapBuffersAsync(SwapCompletionCallback completion_callback,
                                  PresentationCallback presentation_callback,
                                  gfx::FrameData data) {
-  NOTREACHED_IN_MIGRATION();
+  NOTREACHED();
 }
 
 gfx::SwapResult GLSurface::PostSubBuffer(int x,
@@ -78,7 +78,7 @@ void GLSurface::PostSubBufferAsync(int x,
                                    SwapCompletionCallback completion_callback,
                                    PresentationCallback presentation_callback,
                                    gfx::FrameData data) {
-  NOTREACHED_IN_MIGRATION();
+  NOTREACHED();
 }
 
 bool GLSurface::OnMakeCurrent(GLContext* context) {
@@ -127,7 +127,7 @@ bool GLSurface::SupportsSwapTimestamps() const {
 }
 
 void GLSurface::SetEnableSwapTimestamps() {
-  NOTREACHED_IN_MIGRATION();
+  NOTREACHED();
 }
 
 int GLSurface::GetBufferCount() const {
@@ -150,6 +150,10 @@ bool GLSurface::IsCurrent() {
   return GetCurrent() == this;
 }
 
+EGLNativeWindowType GLSurface::GetNativeWindow() const {
+  return 0;
+}
+
 // static
 void GLSurface::SetForcedGpuPreference(GpuPreference gpu_preference) {
   DCHECK_EQ(GpuPreference::kDefault, forced_gpu_preference_);
@@ -165,8 +169,7 @@ GpuPreference GLSurface::AdjustGpuPreference(GpuPreference gpu_preference) {
     case GpuPreference::kHighPerformance:
       return forced_gpu_preference_;
     default:
-      NOTREACHED_IN_MIGRATION();
-      return GpuPreference::kDefault;
+      NOTREACHED();
   }
 }
 

@@ -6,6 +6,7 @@ package org.chromium.chrome.browser.autofill.settings;
 
 import android.os.Bundle;
 import android.text.Editable;
+import android.text.SpannableStringBuilder;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.view.LayoutInflater;
@@ -18,7 +19,6 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.RelativeLayout;
 import android.widget.Spinner;
 import android.widget.TextView;
 
@@ -37,8 +37,11 @@ import org.chromium.chrome.R;
 import org.chromium.chrome.browser.autofill.PersonalDataManager;
 import org.chromium.chrome.browser.autofill.PersonalDataManager.CreditCard;
 import org.chromium.chrome.browser.autofill.PersonalDataManagerFactory;
+import org.chromium.chrome.browser.autofill.settings.CreditCardScannerManager.FieldType;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
+import org.chromium.chrome.browser.settings.SettingsActivity;
 import org.chromium.components.autofill.AutofillProfile;
+import org.chromium.ui.accessibility.AccessibilityState;
 import org.chromium.ui.text.EmptyTextWatcher;
 
 import java.text.SimpleDateFormat;
@@ -48,7 +51,8 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** Local credit card settings. */
-public class AutofillLocalCardEditor extends AutofillCreditCardEditor {
+public class AutofillLocalCardEditor extends AutofillCreditCardEditor
+        implements CreditCardScannerManager.Delegate {
     private static Callback<Fragment> sObserverForTest;
     private static final String EXPIRATION_DATE_SEPARATOR = "/";
     private static final String EXPIRATION_DATE_REGEX = "^(0[1-9]|1[0-2])\\/(\\d{2})$";
@@ -58,10 +62,14 @@ public class AutofillLocalCardEditor extends AutofillCreditCardEditor {
             "Autofill.PaymentMethods.SettingsPage.StoredCreditCardCountBeforeCardAdded";
     static final String ADD_CARD_FLOW_HISTOGRAM =
             "Autofill.PaymentMethodsSettingsPage.AddCardClicked";
+    static final String ADD_CARD_FLOW_WITHOUT_EXISTING_CARDS_HISTOGRAM =
+            "Autofill.PaymentMethodsSettingsPage.AddCardClickedWithoutExistingCards";
+    static final String CARD_ADDED_WITHOUT_EXISTING_CARDS_HISTOGRAM =
+            "Autofill.PaymentMethodsSettingsPage.CardAddedWithoutExistingCards";
 
     protected Button mDoneButton;
     private TextInputLayout mNameLabel;
-    private EditText mNameText;
+    protected EditText mNameText;
     protected TextInputLayout mNicknameLabel;
     protected EditText mNicknameText;
     private TextInputLayout mNumberLabel;
@@ -77,6 +85,8 @@ public class AutofillLocalCardEditor extends AutofillCreditCardEditor {
     protected ImageView mCvcHintImage;
     private boolean mIsValidExpirationDate;
     private int mInitialExpirationYearPos;
+    protected Button mScanButton;
+    private CreditCardScannerManager mScannerManager;
 
     @UsedByReflection("AutofillPaymentMethodsFragment.java")
     public AutofillLocalCardEditor() {}
@@ -101,11 +111,25 @@ public class AutofillLocalCardEditor extends AutofillCreditCardEditor {
         mNumberLabel = v.findViewById(R.id.credit_card_number_label);
         mNumberText = v.findViewById(R.id.credit_card_number_edit);
 
+        mNameText.addTextChangedListener(
+                new EmptyTextWatcher() {
+                    @Override
+                    public void afterTextChanged(Editable s) {
+                        mScannerManager.fieldEdited(FieldType.NAME);
+                    }
+                });
         mNicknameText.addTextChangedListener(nicknameTextWatcher());
         mNicknameText.setOnFocusChangeListener(
                 (view, hasFocus) -> mNicknameLabel.setCounterEnabled(hasFocus));
         // Set text watcher to format credit card number
         mNumberText.addTextChangedListener(new CreditCardNumberFormattingTextWatcher());
+        mNumberText.addTextChangedListener(
+                new EmptyTextWatcher() {
+                    @Override
+                    public void afterTextChanged(Editable s) {
+                        mScannerManager.fieldEdited(FieldType.NUMBER);
+                    }
+                });
 
         mIsCvcStorageEnabled =
                 ChromeFeatureList.isEnabled(ChromeFeatureList.AUTOFILL_ENABLE_CVC_STORAGE);
@@ -124,7 +148,7 @@ public class AutofillLocalCardEditor extends AutofillCreditCardEditor {
             mCvcHintImage = v.findViewById(R.id.cvc_hint_image);
             mNumberText.addTextChangedListener(creditCardNumberTextWatcherForCvc());
         } else {
-            RelativeLayout creditCardExpirationAndCvcLayout =
+            LinearLayout creditCardExpirationAndCvcLayout =
                     v.findViewById(R.id.credit_card_expiration_and_cvc_layout);
             creditCardExpirationAndCvcLayout.setVisibility(View.GONE);
 
@@ -134,9 +158,29 @@ public class AutofillLocalCardEditor extends AutofillCreditCardEditor {
             addSpinnerAdapters();
         }
 
+        mScanButton = v.findViewById(R.id.scan_card_button);
+        mScanButton.setVisibility(View.GONE);
+        mScannerManager = new CreditCardScannerManager(this);
+        if (mScannerManager.canScan()) {
+            mScanButton.setVisibility(View.VISIBLE);
+            mScanButton.setOnClickListener(
+                    new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            mScannerManager.scan(
+                                    ((SettingsActivity) getActivity()).getIntentRequestTracker());
+                        }
+                    });
+        }
+
         addCardDataToEditFields();
         initializeButtons(v);
         RecordHistogram.recordBooleanHistogram(ADD_CARD_FLOW_HISTOGRAM, true);
+        RecordHistogram.recordBooleanHistogram(
+                ADD_CARD_FLOW_WITHOUT_EXISTING_CARDS_HISTOGRAM,
+                PersonalDataManagerFactory.getForProfile(getProfile())
+                        .getCreditCardsForSettings()
+                        .isEmpty());
         if (sObserverForTest != null) {
             sObserverForTest.onResult(this);
         }
@@ -163,19 +207,25 @@ public class AutofillLocalCardEditor extends AutofillCreditCardEditor {
             updateSaveButtonEnabled();
         }
         if (!mIsCvcStorageEnabled) {
-            boolean isYearSpinnerUpdated =
-                    parent == mExpirationYear && position != mInitialExpirationYearPos;
-            boolean isMonthSpinnerUpdated =
-                    parent == mExpirationMonth && position != mInitialExpirationMonthPos;
-            if (isYearSpinnerUpdated || isMonthSpinnerUpdated) {
+            // If the month spinner was updated.
+            if (parent == mExpirationMonth && position != mInitialExpirationMonthPos) {
+                mScannerManager.fieldEdited(FieldType.MONTH);
+                updateSaveButtonEnabled();
+            }
+
+            // If the year spinner was updated.
+            if (parent == mExpirationYear && position != mInitialExpirationYearPos) {
+                mScannerManager.fieldEdited(FieldType.YEAR);
                 updateSaveButtonEnabled();
             }
         }
+        mScannerManager.fieldEdited(FieldType.UNKNOWN);
     }
 
     @Override
     public void afterTextChanged(Editable s) {
         updateSaveButtonEnabled();
+        mScannerManager.fieldEdited(FieldType.UNKNOWN);
     }
 
     public static void setObserverForTest(Callback<Fragment> observerForTest) {
@@ -213,6 +263,13 @@ public class AutofillLocalCardEditor extends AutofillCreditCardEditor {
 
     private void addCardDataToEditFields() {
         if (mCard == null) {
+            // If TalkBack is enabled, we want to keep the focus at the top
+            // because the user would not learn about the elements that are
+            // above the focused field.
+            if (AccessibilityState.isTouchExplorationEnabled()
+                    || AccessibilityState.isPerformGesturesEnabled()) {
+                return;
+            }
             mNumberLabel.requestFocus();
             return;
         }
@@ -353,7 +410,12 @@ public class AutofillLocalCardEditor extends AutofillCreditCardEditor {
             }
             RecordHistogram.recordCount100Histogram(
                     CARD_COUNT_BEFORE_ADDING_NEW_CARD_HISTOGRAM, currentCardCount);
+            RecordHistogram.recordBooleanHistogram(
+                    CARD_ADDED_WITHOUT_EXISTING_CARDS_HISTOGRAM, currentCardCount == 0);
         }
+
+        mScannerManager.logScanResult();
+
         return true;
     }
 
@@ -383,6 +445,45 @@ public class AutofillLocalCardEditor extends AutofillCreditCardEditor {
             mExpirationMonth.setOnTouchListener(this);
             mExpirationYear.setOnTouchListener(this);
         }
+    }
+
+    @Override
+    protected void finishPage() {
+        mScannerManager.formClosed();
+        super.finishPage();
+    }
+
+    @Override
+    public void onScanCompleted(
+            String cardHolderName, String cardNumber, int expirationMonth, int expirationYear) {
+        // Create a new card if it doesn't already exist.
+        if (mCard == null) {
+            mCard =
+                    PersonalDataManagerFactory.getForProfile(getProfile())
+                            .getCreditCardForNumber(cardNumber);
+        }
+
+        if (!TextUtils.isEmpty(cardNumber)) {
+            // Reformat the card number for the text field.
+            SpannableStringBuilder cardNumberAsEditable = new SpannableStringBuilder(cardNumber);
+            CreditCardNumberFormattingTextWatcher.insertSeparators(cardNumberAsEditable);
+            mCard.setNumber(cardNumberAsEditable.toString());
+        }
+
+        if (!TextUtils.isEmpty(cardHolderName)) {
+            mCard.setName(cardHolderName);
+        }
+
+        if (expirationMonth != 0) {
+            // Zero pad the month to 2 digits.
+            mCard.setMonth(String.format(Locale.getDefault(), "%02d", expirationMonth));
+        }
+
+        if (expirationYear != 0) {
+            mCard.setYear(String.valueOf(expirationYear));
+        }
+
+        addCardDataToEditFields();
     }
 
     private void updateSaveButtonEnabled() {
@@ -443,6 +544,9 @@ public class AutofillLocalCardEditor extends AutofillCreditCardEditor {
                         validExpirationDate(s.toString())
                                 && validFutureExpirationDate(s.toString());
                 updateSaveButtonEnabled();
+
+                mScannerManager.fieldEdited(FieldType.MONTH);
+                mScannerManager.fieldEdited(FieldType.YEAR);
             }
         };
     }
@@ -482,6 +586,10 @@ public class AutofillLocalCardEditor extends AutofillCreditCardEditor {
     public static String getExpirationYear(String expirationDate) {
         String year = expirationDate.split(EXPIRATION_DATE_SEPARATOR)[1];
         return "20" + year;
+    }
+
+    public void setCreditCardScannerManagerForTesting(CreditCardScannerManager manager) {
+        mScannerManager = manager;
     }
 
     private boolean validExpirationDate(String expirationDate) {

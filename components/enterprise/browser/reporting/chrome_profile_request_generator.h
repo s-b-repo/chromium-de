@@ -13,6 +13,7 @@
 #include "base/memory/weak_ptr.h"
 #include "components/enterprise/browser/reporting/browser_report_generator.h"
 #include "components/enterprise/browser/reporting/profile_report_generator.h"
+#include "components/enterprise/browser/reporting/report_generation_config.h"
 #include "components/enterprise/browser/reporting/report_request.h"
 
 namespace enterprise_reporting {
@@ -25,7 +26,6 @@ class ChromeProfileRequestGenerator {
   using ReportCallback = base::OnceCallback<void(ReportRequestQueue)>;
 
   ChromeProfileRequestGenerator(const base::FilePath& profile_path,
-                                const std::string& profile_name,
                                 ReportingDelegateFactory* delegate_factory);
   ChromeProfileRequestGenerator(const ChromeProfileRequestGenerator&) = delete;
   ChromeProfileRequestGenerator& operator=(
@@ -33,19 +33,21 @@ class ChromeProfileRequestGenerator {
 
   virtual ~ChromeProfileRequestGenerator();
 
-  virtual void Generate(ReportCallback callback);
+  virtual void Generate(ReportGenerationConfig generation_request,
+                        ReportCallback callback);
 
   void ToggleExtensionReport(
       ProfileReportGenerator::ExtensionsEnabledCallback callback);
 
  private:
-  void OnBrowserReportReady(
+  void OnReportsReady(
       std::unique_ptr<ReportRequest> request,
       ReportCallback callback,
-      std::unique_ptr<enterprise_management::BrowserReport> browser_report);
+      std::unique_ptr<enterprise_management::BrowserReport> browser_report,
+      std::unique_ptr<enterprise_management::ChromeUserProfileInfo>
+          profile_report);
 
   const base::FilePath profile_path_;
-  const std::string profile_name_;
 
   BrowserReportGenerator browser_report_generator_;
   ProfileReportGenerator profile_report_generator_;

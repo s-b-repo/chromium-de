@@ -21,34 +21,53 @@ import static androidx.test.espresso.matcher.ViewMatchers.withText;
 
 import static org.hamcrest.CoreMatchers.allOf;
 import static org.hamcrest.CoreMatchers.containsString;
+import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.refEq;
 
+import static org.chromium.components.browser_ui.site_settings.SingleWebsiteSettings.EXTRA_SITE;
 import static org.chromium.components.content_settings.PrefNames.COOKIE_CONTROLS_MODE;
 import static org.chromium.components.content_settings.PrefNames.IN_CONTEXT_COOKIE_CONTROLS_OPENED;
+import static org.chromium.ui.test.util.ViewUtils.clickOnClickableSpan;
 import static org.chromium.ui.test.util.ViewUtils.hasBackgroundColor;
 import static org.chromium.ui.test.util.ViewUtils.onViewWaiting;
 
 import android.content.Context;
 import android.content.res.Resources;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
+import android.os.Bundle;
 import android.text.format.DateUtils;
+import android.view.Gravity;
 import android.view.View;
 
 import androidx.test.core.app.ApplicationProvider;
+import androidx.test.espresso.Root;
 import androidx.test.filters.MediumTest;
 
+import org.hamcrest.Description;
+import org.hamcrest.Matcher;
+import org.hamcrest.TypeSafeMatcher;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.ClassRule;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.Mock;
+import org.mockito.Mockito;
+import org.mockito.junit.MockitoJUnit;
+import org.mockito.junit.MockitoRule;
 
 import org.chromium.base.ThreadUtils;
+import org.chromium.base.supplier.ObservableSupplier;
 import org.chromium.base.test.params.ParameterAnnotations;
 import org.chromium.base.test.params.ParameterProvider;
 import org.chromium.base.test.params.ParameterSet;
@@ -59,31 +78,46 @@ import org.chromium.base.test.util.DisabledTest;
 import org.chromium.base.test.util.Feature;
 import org.chromium.base.test.util.Features;
 import org.chromium.base.test.util.Features.DisableFeatures;
+import org.chromium.base.test.util.Features.EnableFeatures;
+import org.chromium.base.test.util.Restriction;
+import org.chromium.base.test.util.UserActionTester;
 import org.chromium.chrome.browser.FederatedIdentityTestUtils;
 import org.chromium.chrome.browser.app.ChromeActivity;
+import org.chromium.chrome.browser.browser_controls.BrowserControlsStateProvider.ControlsPosition;
 import org.chromium.chrome.browser.browsing_data.BrowsingDataBridge;
 import org.chromium.chrome.browser.browsing_data.BrowsingDataType;
 import org.chromium.chrome.browser.browsing_data.TimePeriod;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.flags.ChromeSwitches;
+import org.chromium.chrome.browser.fullscreen.BrowserControlsManager;
+import org.chromium.chrome.browser.fullscreen.BrowserControlsManagerSupplier;
 import org.chromium.chrome.browser.history.HistoryContentManager;
 import org.chromium.chrome.browser.history.StubbedHistoryProvider;
 import org.chromium.chrome.browser.notifications.channels.SiteChannelsManager;
 import org.chromium.chrome.browser.offlinepages.OfflinePageUtils;
 import org.chromium.chrome.browser.pdf.PdfUtils.PdfPageType;
 import org.chromium.chrome.browser.preferences.Pref;
+import org.chromium.chrome.browser.privacy_sandbox.FakePrivacySandboxBridge;
+import org.chromium.chrome.browser.privacy_sandbox.PrivacySandboxBridgeJni;
 import org.chromium.chrome.browser.profiles.ProfileManager;
+import org.chromium.chrome.browser.settings.SettingsNavigationFactory;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.util.ChromeAccessibilityUtil;
 import org.chromium.chrome.test.ChromeJUnit4RunnerDelegate;
 import org.chromium.chrome.test.ChromeTabbedActivityTestRule;
 import org.chromium.chrome.test.R;
 import org.chromium.chrome.test.batch.BlankCTATabInitialStateRule;
+import org.chromium.components.browser_ui.settings.SettingsNavigation;
 import org.chromium.components.browser_ui.site_settings.ContentSettingException;
+import org.chromium.components.browser_ui.site_settings.RwsCookieInfo;
+import org.chromium.components.browser_ui.site_settings.SingleWebsiteSettings;
+import org.chromium.components.browser_ui.site_settings.Website;
+import org.chromium.components.browser_ui.site_settings.WebsiteAddress;
 import org.chromium.components.browser_ui.site_settings.WebsitePreferenceBridge;
 import org.chromium.components.browser_ui.site_settings.WebsitePreferenceBridgeJni;
 import org.chromium.components.browser_ui.util.date.CalendarUtils;
 import org.chromium.components.browser_ui.util.date.StringUtils;
+import org.chromium.components.browser_ui.widget.FadingEdgeScrollView;
 import org.chromium.components.content_settings.ContentSettingValues;
 import org.chromium.components.content_settings.ContentSettingsType;
 import org.chromium.components.content_settings.CookieControlsEnforcement;
@@ -91,6 +125,7 @@ import org.chromium.components.content_settings.CookieControlsMode;
 import org.chromium.components.location.LocationUtils;
 import org.chromium.components.page_info.PageInfoAdPersonalizationController;
 import org.chromium.components.page_info.PageInfoController;
+import org.chromium.components.page_info.PageInfoCookiesController;
 import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.content_public.browser.ContentFeatureList;
 import org.chromium.content_public.browser.NavigationHandle;
@@ -100,6 +135,9 @@ import org.chromium.content_public.common.ContentSwitches;
 import org.chromium.net.GURLUtils;
 import org.chromium.net.test.EmbeddedTestServerRule;
 import org.chromium.net.test.ServerCertificate;
+import org.chromium.ui.base.DeviceFormFactor;
+import org.chromium.ui.modaldialog.ModalDialogManager;
+import org.chromium.ui.modaldialog.ModalDialogProperties;
 import org.chromium.ui.test.util.RenderTestRule;
 import org.chromium.url.GURL;
 
@@ -116,6 +154,7 @@ import java.util.concurrent.TimeoutException;
  * Tests for PageInfoView. Uses pixel tests to ensure the UI handles different configurations
  * correctly.
  */
+// TODO(crbug.com/344672095): Failing when batched, batch this again.
 @RunWith(ParameterizedRunner.class)
 @ParameterAnnotations.UseRunnerDelegate(ChromeJUnit4RunnerDelegate.class)
 @CommandLineFlags.Add({
@@ -123,16 +162,15 @@ import java.util.concurrent.TimeoutException;
     ChromeSwitches.DISABLE_STARTUP_PROMOS,
     ContentSwitches.HOST_RESOLVER_RULES + "=MAP * 127.0.0.1"
 })
-// TODO(crbug.com/344672095): Failing when batched, batch this again.
+@EnableFeatures({ChromeFeatureList.PRIVACY_SANDBOX_RELATED_WEBSITE_SETS_UI})
 // Disable TrackingProtection3pcd as we use prefs instead of the feature in
 // these tests.
-@DisableFeatures({
-    ChromeFeatureList.TRACKING_PROTECTION_3PCD,
-    ChromeFeatureList.TRACKING_PROTECTION_3PCD_UX
-})
+@DisableFeatures({ChromeFeatureList.TRACKING_PROTECTION_3PCD})
 public class PageInfoViewTest {
     private static final String sSimpleHtml = "/chrome/test/data/android/simple.html";
     private static final String sSiteDataHtml = "/content/test/data/browsing_data/site_data.html";
+
+    private static final int DAYS_UNTIL_EXPIRATION = 33;
 
     private static String[] sCookieDataTypes = {
         "Cookie", "LocalStorage", "ServiceWorker", "CacheStorage", "IndexedDb", "FileSystem"
@@ -192,9 +230,15 @@ public class PageInfoViewTest {
         }
     }
 
+    @Mock private SettingsNavigation mSettingsNavigation;
+
+    private FakePrivacySandboxBridge mFakePrivacySandboxBridge;
+
     @ClassRule
     public static final ChromeTabbedActivityTestRule sActivityTestRule =
             new ChromeTabbedActivityTestRule();
+
+    @Rule public final MockitoRule mMockitoRule = MockitoJUnit.rule();
 
     @Rule
     public final BlankCTATabInitialStateRule mInitialStateRule =
@@ -249,32 +293,80 @@ public class PageInfoViewTest {
     }
 
     private View getPageInfoView() {
-        PageInfoController controller = PageInfoController.getLastPageInfoControllerForTesting();
+        PageInfoController controller = PageInfoController.getLastPageInfoController();
         assertNotNull(controller);
-        View view = controller.getPageInfoViewForTesting();
+        View view = controller.getPageInfoView();
         assertNotNull(view);
         return view;
     }
 
-    private void enableTrackingProtectionFixedExpiration() {
-        PageInfoController controller = PageInfoController.getLastPageInfoControllerForTesting();
+    private void enableTrackingProtectionFixedExpiration(
+            boolean isModeBUiInCookiesController, int days) {
+        PageInfoController controller = PageInfoController.getLastPageInfoController();
         assertNotNull(controller);
-        if (ChromeFeatureList.isEnabled(ChromeFeatureList.IP_PROTECTION_USER_BYPASS)
-                || ChromeFeatureList.isEnabled(
-                        ChromeFeatureList.FINGERPRINTING_PROTECTION_USER_BYPASS)) {
-            var tpController = controller.getTrackingProtectionLaunchControllerForTesting();
-            tpController.setFixedExceptionExpirationForTesting(true);
-        } else {
-            var tpController = controller.getTrackingProtectionControllerForTesting();
-            tpController.setFixedExceptionExpirationForTesting(true);
-        }
+        var tpController = controller.getCookiesController();
+        tpController.setFixedExceptionExpirationForTesting(true);
+        tpController.setDaysUntilExpirationForTesting(days);
+    }
+
+    private void enableModeBUiInCookiesController() {
+        PageInfoController controller = PageInfoController.getLastPageInfoController();
+        assertNotNull(controller);
+        var tpController = controller.getCookiesController();
+        tpController.setIsModeBUiForTesting(true);
+    }
+
+    private void enableIsIncognitoInCookiesController() {
+        PageInfoController controller = PageInfoController.getLastPageInfoController();
+        assertNotNull(controller);
+        var tpController = controller.getCookiesController();
+        tpController.setIsIncognitoForTesting(true);
     }
 
     private void enableTpcdGrantEnforcement() {
-        PageInfoController controller = PageInfoController.getLastPageInfoControllerForTesting();
+        PageInfoController controller = PageInfoController.getLastPageInfoController();
         assertNotNull(controller);
-        var tpController = controller.getTrackingProtectionControllerForTesting();
+        var tpController = controller.getCookiesController();
         tpController.setEnforcementForTesting(CookieControlsEnforcement.ENFORCED_BY_TPCD_GRANT);
+    }
+
+    private RwsCookieInfo getRwsCookieInfo(String url) {
+        Website rwsOwnerWebsite =
+                new Website(
+                        WebsiteAddress.create(
+                                mTestServerRule.getServer().getURLWithHostName(url, "/")),
+                        null);
+        Website rwsMemberWebsite =
+                new Website(
+                        WebsiteAddress.create(
+                                mTestServerRule
+                                        .getServer()
+                                        .getURLWithHostName(("prefix." + url), "/")),
+                        null);
+        RwsCookieInfo rwsInfo =
+                new RwsCookieInfo(
+                        rwsOwnerWebsite.getAddress().getDomainAndRegistry(),
+                        List.of(rwsOwnerWebsite, rwsMemberWebsite));
+        rwsOwnerWebsite.setRwsCookieInfo(rwsInfo);
+        rwsMemberWebsite.setRwsCookieInfo(rwsInfo);
+        return rwsInfo;
+    }
+
+    private PageInfoCookiesController getCookiesController() {
+        PageInfoController controller = PageInfoController.getLastPageInfoController();
+        assertNotNull(controller);
+        return controller.getCookiesController();
+    }
+
+    private void setRwsInfo(String url) {
+        getCookiesController().setRwsInfoForTesting(getRwsCookieInfo(url).getMembers());
+    }
+
+    private void setRwsInfoWithWebsite(Website site) {
+        RwsCookieInfo rwsInfo =
+                new RwsCookieInfo(site.getAddress().getDomainAndRegistry(), List.of(site));
+        site.setRwsCookieInfo(rwsInfo);
+        getCookiesController().setRwsInfoForTesting(rwsInfo.getMembers());
     }
 
     private void setThirdPartyCookieBlocking(@CookieControlsMode int value) {
@@ -293,7 +385,7 @@ public class PageInfoViewTest {
                 });
     }
 
-    private void setBlockAll3PC(boolean value) {
+    private void setBlockAll3pc(boolean value) {
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     UserPrefs.get(ProfileManager.getLastUsedRegularProfile())
@@ -437,6 +529,9 @@ public class PageInfoViewTest {
         // Choose a fixed, "random" port to create stable screenshots.
         mTestServerRule.setServerPort(424242);
         mTestServerRule.setServerUsesHttps(true);
+
+        mFakePrivacySandboxBridge = new FakePrivacySandboxBridge();
+        PrivacySandboxBridgeJni.setInstanceForTesting(mFakePrivacySandboxBridge);
 
         PageInfoAdPersonalizationController.setTopicsForTesting(Arrays.asList("Testing topic"));
     }
@@ -583,15 +678,17 @@ public class PageInfoViewTest {
         mRenderTestRule.render(getPageInfoView(), "PageInfo_History");
     }
 
-    /** Tests PageInfo on an allowlisted website. */
+    /** Tests PageInfo on an allowlisted website */
     @Test
     @MediumTest
     @Feature({"RenderTest"})
-    public void testShowTrackingProtectionStatusSubtitleOnAllowlistedSite() throws IOException {
+    public void testShowTrackingProtectionStatusSubtitleOnAllowlistedSiteModeB()
+            throws IOException {
         enableTrackingProtection();
         loadUrlAndOpenPageInfo(mTestServerRule.getServer().getURL(sSimpleHtml));
         enableTpcdGrantEnforcement();
-        mRenderTestRule.render(getPageInfoView(), "PageInfo_AllowlistedSite");
+        mRenderTestRule.render(
+                getPageInfoView(), "PageInfo_CookiesSubpageSubtitle_AllowlistedSite");
     }
 
     /** Tests the connection info page of the PageInfo UI - insecure website. */
@@ -699,6 +796,83 @@ public class PageInfoViewTest {
         onView(withText("Camera")).check(matches(hasSibling(withText("Allowed"))));
     }
 
+    @Test
+    @MediumTest
+    @Feature({"RenderTest"})
+    public void showRwsButtonWhenRwsEnabled() throws IOException {
+        String hostName = "example.com";
+        String url = mTestServerRule.getServer().getURLWithHostName(hostName, "/");
+        loadUrlAndOpenPageInfo(url);
+        setRwsInfo(hostName);
+        onView(withId(R.id.page_info_cookies_row)).perform(click());
+        onViewWaiting(allOf(withText(R.string.page_info_rws_v2_button_title), isDisplayed()));
+        mRenderTestRule.render(getPageInfoView(), "PageInfo_CookiesSubpage_RwsEnabled");
+    }
+
+    @Test
+    @MediumTest
+    public void shouldNavigateToSiteSettingsWhenRwsButtonClicked() throws IOException {
+        SettingsNavigationFactory.setInstanceForTesting(mSettingsNavigation);
+        String hostName = "example.com";
+        String url = mTestServerRule.getServer().getURLWithHostName(hostName, "/");
+        Website currentSite = new Website(WebsiteAddress.create(url), null);
+        loadUrlAndOpenPageInfo(url);
+        setRwsInfoWithWebsite(currentSite);
+        onView(withId(R.id.page_info_cookies_row)).perform(click());
+        onViewWaiting(allOf(withText(R.string.page_info_rws_v2_button_title), isDisplayed()));
+        Context context = ApplicationProvider.getApplicationContext();
+        String subtitle =
+                context.getString(R.string.page_info_rws_v2_button_subtitle_android, hostName);
+        onViewWaiting(allOf(withText(subtitle), isDisplayed()));
+        onView(withText(R.string.page_info_rws_v2_button_title)).perform(click());
+        Bundle extras = new Bundle();
+        extras.putSerializable(EXTRA_SITE, currentSite);
+        Mockito.verify(mSettingsNavigation)
+                .startSettings(any(), eq(SingleWebsiteSettings.class), refEq(extras));
+    }
+
+    @Test
+    @MediumTest
+    @Feature({"RenderTest"})
+    public void showRwsButtonWhenRwsEnabledAndCurrentSetManaged() throws IOException {
+        mFakePrivacySandboxBridge.setIsRwsManaged(true);
+        String hostName = "example.com";
+        String url = mTestServerRule.getServer().getURLWithHostName(hostName, "/");
+        loadUrlAndOpenPageInfo(url);
+        setRwsInfo(hostName);
+        onView(withId(R.id.page_info_cookies_row)).perform(click());
+        onViewWaiting(allOf(withText(R.string.page_info_rws_v2_button_title), isDisplayed()));
+        mRenderTestRule.render(getPageInfoView(), "PageInfo_CookiesSubpage_RwsEnabledAndManaged");
+    }
+
+    @Test
+    @MediumTest
+    public void shouldNavigateToSiteSettingsWhenRwsManagedAndButtonClicked() throws IOException {
+        mFakePrivacySandboxBridge.setIsRwsManaged(true);
+        SettingsNavigationFactory.setInstanceForTesting(mSettingsNavigation);
+        UserActionTester userActionTester = new UserActionTester();
+        String hostName = "example.com";
+        String url = mTestServerRule.getServer().getURLWithHostName(hostName, "/");
+        Website currentSite = new Website(WebsiteAddress.create(url), null);
+        loadUrlAndOpenPageInfo(url);
+        setRwsInfoWithWebsite(currentSite);
+        onView(withId(R.id.page_info_cookies_row)).perform(click());
+        onViewWaiting(allOf(withText(R.string.page_info_rws_v2_button_title), isDisplayed()));
+        Context context = ApplicationProvider.getApplicationContext();
+        String subtitle =
+                context.getString(R.string.page_info_rws_v2_button_subtitle_android, hostName);
+        onViewWaiting(allOf(withText(subtitle), isDisplayed()));
+        onView(withText(R.string.page_info_rws_v2_button_title)).perform(click());
+        Bundle extras = new Bundle();
+        extras.putSerializable(EXTRA_SITE, currentSite);
+        Mockito.verify(mSettingsNavigation)
+                .startSettings(any(), eq(SingleWebsiteSettings.class), refEq(extras));
+        assertEquals(
+                1,
+                userActionTester.getActionCount("PageInfo.CookiesSubpage.RwsSiteSettingsOpened"));
+        userActionTester.tearDown();
+    }
+
     /** Tests the cookies page of the PageInfo UI with the Cookie Controls UI enabled. */
     @Test
     @MediumTest
@@ -732,10 +906,10 @@ public class PageInfoViewTest {
     @Feature({"RenderTest"})
     public void testShowCookiesSubpageTrackingProtection() throws IOException {
         enableTrackingProtection();
-        setBlockAll3PC(false);
+        setBlockAll3pc(false);
         setThirdPartyCookieBlocking(CookieControlsMode.BLOCK_THIRD_PARTY);
         loadUrlAndOpenPageInfo(mTestServerRule.getServer().getURL(sSimpleHtml));
-        enableTrackingProtectionFixedExpiration();
+        enableTrackingProtectionFixedExpiration(false, 33);
         onView(withId(R.id.page_info_cookies_row)).perform(click());
         onViewWaiting(
                 allOf(
@@ -755,101 +929,369 @@ public class PageInfoViewTest {
         mRenderTestRule.render(getPageInfoView(), "PageInfo_TrackingProtectionSubpage_Toggle_On");
     }
 
-    private void launchAndCheckTrackingProtectionLaunchUI() {
+    /**
+     * Tests the cookies page of the PageInfo UI with the Tracking Protection UI enabled and 3pcs
+     * not blocked.
+     */
+    @Test
+    @MediumTest
+    @Feature({"RenderTest"})
+    public void testCookiesSubpageTitleDescriptionWhenModeBEnabledInCookiesController()
+            throws IOException {
+        setBlockAll3pc(false);
         setThirdPartyCookieBlocking(CookieControlsMode.BLOCK_THIRD_PARTY);
         loadUrlAndOpenPageInfo(mTestServerRule.getServer().getURL(sSimpleHtml));
-        enableTrackingProtectionFixedExpiration();
+        enableModeBUiInCookiesController();
+        enableTrackingProtectionFixedExpiration(true, 33);
         onView(withId(R.id.page_info_cookies_row)).perform(click());
         onViewWaiting(
                 allOf(
                         withText(containsString("Chrome limits most sites from using")),
                         isDisplayed()));
-        // Verify that the pref was recorded successfully.
-        ThreadUtils.runOnUiThreadBlocking(
-                () -> {
-                    assertTrue(
-                            UserPrefs.get(ProfileManager.getLastUsedRegularProfile())
-                                    .getBoolean(IN_CONTEXT_COOKIE_CONTROLS_OPENED));
-                });
+        mRenderTestRule.render(
+                getPageInfoView(),
+                "PageInfo_CookiesSubpageTitleDescription_ModeBEnabled_3pcLimited");
     }
 
-    /** Same as the previous one but with IP Protection feature enabled. */
+    /**
+     * Tests the cookies page of the PageInfo UI with the Tracking Protection UI enabled and 3pcs
+     * are blocked.
+     */
     @Test
     @MediumTest
-    @Features.EnableFeatures({
-        ChromeFeatureList.IP_PROTECTION_USER_BYPASS,
-        ChromeFeatureList.IP_PROTECTION_V1
-    })
     @Feature({"RenderTest"})
-    @DisabledTest(message = "crbug.com/330745124: only 3PC status is implemented in the TPF UI")
-    public void testShowCookiesSubpageTrackingProtectionLaunchIPP() throws IOException {
-        setBlockAll3PC(false);
-        ThreadUtils.runOnUiThreadBlocking(
-                () -> {
-                    UserPrefs.get(ProfileManager.getLastUsedRegularProfile())
-                            .setBoolean(Pref.IP_PROTECTION_ENABLED, true);
-                });
-        launchAndCheckTrackingProtectionLaunchUI();
+    public void testCookiesSubpageTitleDescriptionWhenModeBEnabledInCookiesControllerAnd3pcBlocked()
+            throws IOException {
+        setBlockAll3pc(true);
+        setThirdPartyCookieBlocking(CookieControlsMode.BLOCK_THIRD_PARTY);
+        loadUrlAndOpenPageInfo(mTestServerRule.getServer().getURL(sSimpleHtml));
+        enableModeBUiInCookiesController();
+        enableTrackingProtectionFixedExpiration(true, 33);
+        onView(withId(R.id.page_info_cookies_row)).perform(click());
+        onViewWaiting(
+                allOf(
+                        withText(
+                                containsString("You blocked sites from using third-party cookies")),
+                        isDisplayed()));
         mRenderTestRule.render(
-                getPageInfoView(), "PageInfo_TrackingProtectionLaunchIPP_Toggle_Off");
-        // Check that the cookie toggle is displayed and try clicking it.
-        onViewWaiting(allOf(withText(containsString("You have extra protections")), isDisplayed()));
-        onView(withText(containsString("You have extra protections"))).perform(click());
-        mRenderTestRule.render(getPageInfoView(), "PageInfo_TrackingProtectionLaunchIPP_Toggle_On");
+                getPageInfoView(),
+                "PageInfo_CookiesSubpageTitleDescription_ModeBEnabled_3pcBlocked");
     }
 
-    /** Same as the previous one but with Fingerprinting Protection feature enabled. */
+    /**
+     * Tests the cookies page of the PageInfo UI with the Tracking Protection UI enabled and is in
+     * incognito.
+     */
     @Test
     @MediumTest
-    @Features.EnableFeatures({
-        ChromeFeatureList.FINGERPRINTING_PROTECTION_USER_BYPASS,
-    })
-    @Features.DisableFeatures(ChromeFeatureList.IP_PROTECTION_V1)
     @Feature({"RenderTest"})
-    @DisabledTest(message = "crbug.com/330745124: only 3PC status is implemented in the TPF UI")
-    public void testShowCookiesSubpageTrackingProtectionLaunchFPP() throws IOException {
-        setBlockAll3PC(false);
-        ThreadUtils.runOnUiThreadBlocking(
-                () -> {
-                    UserPrefs.get(ProfileManager.getLastUsedRegularProfile())
-                            .setBoolean(Pref.FINGERPRINTING_PROTECTION_ENABLED, true);
-                });
-        launchAndCheckTrackingProtectionLaunchUI();
+    public void
+            testCookiesSubpageTitleDescriptionWhenModeBEnabledInCookiesControllerAndIsIncognito()
+                    throws IOException {
+        setBlockAll3pc(true);
+        setThirdPartyCookieBlocking(CookieControlsMode.BLOCK_THIRD_PARTY);
+        loadUrlAndOpenPageInfo(mTestServerRule.getServer().getURL(sSimpleHtml));
+        enableModeBUiInCookiesController();
+        enableIsIncognitoInCookiesController();
+        enableTrackingProtectionFixedExpiration(true, 33);
+        onView(withId(R.id.page_info_cookies_row)).perform(click());
+        onViewWaiting(
+                allOf(
+                        withText(
+                                containsString(
+                                        "Chrome blocks sites from using third-party cookies")),
+                        isDisplayed()));
         mRenderTestRule.render(
-                getPageInfoView(), "PageInfo_TrackingProtectionLaunchFPP_Toggle_Off");
-        // Check that the cookie toggle is displayed and try clicking it.
-        onViewWaiting(allOf(withText(containsString("You have extra protections")), isDisplayed()));
-        onView(withText(containsString("You have extra protections"))).perform(click());
-        mRenderTestRule.render(getPageInfoView(), "PageInfo_TrackingProtectionLaunchFPP_Toggle_On");
+                getPageInfoView(),
+                "PageInfo_CookiesSubpageTitleDescription_ModeBEnabled_Incognito");
     }
 
-    /** Same as the previous one but with both IP and Fingerprinting Protection features enabled. */
+    /** Tests the cookies page of the PageInfo UI with the Tracking Protection UI enabled. */
     @Test
     @MediumTest
-    @Features.EnableFeatures({
-        ChromeFeatureList.IP_PROTECTION_USER_BYPASS,
-        ChromeFeatureList.IP_PROTECTION_V1,
-        ChromeFeatureList.FINGERPRINTING_PROTECTION_USER_BYPASS,
-    })
     @Feature({"RenderTest"})
-    @DisabledTest(message = "crbug.com/330745124: only 3PC status is implemented in the TPF UI")
-    public void testShowCookiesSubpageTrackingProtectionLaunchFPPIPP() throws IOException {
-        setBlockAll3PC(false);
-        ThreadUtils.runOnUiThreadBlocking(
-                () -> {
-                    UserPrefs.get(ProfileManager.getLastUsedRegularProfile())
-                            .setBoolean(Pref.IP_PROTECTION_ENABLED, true);
-                    UserPrefs.get(ProfileManager.getLastUsedRegularProfile())
-                            .setBoolean(Pref.FINGERPRINTING_PROTECTION_ENABLED, true);
-                });
-        launchAndCheckTrackingProtectionLaunchUI();
+    public void testCookiesSubpageTitleDescriptionWhenModeDisabledInCookiesController()
+            throws IOException {
+        setBlockAll3pc(true);
+        setThirdPartyCookieBlocking(CookieControlsMode.BLOCK_THIRD_PARTY);
+        loadUrlAndOpenPageInfo(mTestServerRule.getServer().getURL(sSimpleHtml));
+        enableTrackingProtectionFixedExpiration(true, 33);
+        onView(withId(R.id.page_info_cookies_row)).perform(click());
+        onViewWaiting(
+                allOf(
+                        withText(
+                                containsString(
+                                        "Cookies and other site data are used to remember you")),
+                        isDisplayed()));
         mRenderTestRule.render(
-                getPageInfoView(), "PageInfo_TrackingProtectionLaunchFPPIPP_Toggle_Off");
+                getPageInfoView(), "PageInfo_CookiesSubpageTitleDescription_ModeBDisabled");
+    }
+
+    /**
+     * Tests the cookies top level page subtitle of the PageInfo UI with the Tracking Protection UI
+     * enabled and cookies blocked.
+     */
+    @Test
+    @MediumTest
+    @Feature({"RenderTest"})
+    public void testShowCookiesSubpageSubtitleLimitedInModeB() throws IOException {
+        enableTrackingProtection();
+        setBlockAll3pc(false);
+        setThirdPartyCookieBlocking(CookieControlsMode.BLOCK_THIRD_PARTY);
+        loadUrlAndOpenPageInfo(mTestServerRule.getServer().getURL(sSimpleHtml));
+        enableTrackingProtectionFixedExpiration(false, 33);
+        onViewWaiting(allOf(withId(R.id.page_info_cookies_row), isDisplayed()));
+        onView(withText(containsString("Third-party cookies limited")))
+                .check(matches(isDisplayed()));
+        mRenderTestRule.render(getPageInfoView(), "PageInfo_CookiesSubpage_Subtitle_Limited_ModeB");
+    }
+
+    /**
+     * Tests the cookies top level page subtitle of the PageInfo UI with the Tracking Protection UI
+     * enabled and cookies blocked.
+     */
+    @Test
+    @MediumTest
+    @Feature({"RenderTest"})
+    public void testShowCookiesSubpageSubtitleBlockedInModeBCookiesController() throws IOException {
+        setBlockAll3pc(true);
+        setThirdPartyCookieBlocking(CookieControlsMode.BLOCK_THIRD_PARTY);
+        loadUrlAndOpenPageInfo(mTestServerRule.getServer().getURL(sSimpleHtml));
+        enableModeBUiInCookiesController();
+        enableTrackingProtectionFixedExpiration(true, 33);
         // Check that the cookie toggle is displayed and try clicking it.
-        onViewWaiting(allOf(withText(containsString("You have extra protections")), isDisplayed()));
-        onView(withText(containsString("You have extra protections"))).perform(click());
+        onViewWaiting(allOf(withId(R.id.page_info_cookies_row), isDisplayed()));
+        onView(withText(containsString("Third-party cookies blocked")))
+                .check(matches(isDisplayed()));
+        mRenderTestRule.render(getPageInfoView(), "PageInfo_CookiesSubpage_Subtitle_Blocked_ModeB");
+    }
+
+    /**
+     * Tests the cookies page description of the PageInfo UI with the Tracking Protection UI
+     * enabled.
+     */
+    @Test
+    @MediumTest
+    @Feature({"RenderTest"})
+    public void testShowCookiesSubpageWillLimitDescriptionInModeB() throws IOException {
+        setBlockAll3pc(false);
+        setThirdPartyCookieBlocking(CookieControlsMode.BLOCK_THIRD_PARTY);
+        loadUrlAndOpenPageInfo(mTestServerRule.getServer().getURL(sSimpleHtml));
+        enableTrackingProtectionFixedExpiration(true, 33);
+        enableModeBUiInCookiesController();
+        onView(withId(R.id.page_info_cookies_row)).perform(click());
+        onView(withText(containsString("Limited"))).check(matches(isDisplayed()));
         mRenderTestRule.render(
-                getPageInfoView(), "PageInfo_TrackingProtectionLaunchFPPIPP_Toggle_On");
+                getPageInfoView(),
+                "PageInfo_TrackingProtectionSubpageLimitedDescription_Toggle_Off");
+        // Check that the cookie toggle is displayed and try clicking it.
+        onViewWaiting(allOf(withText(containsString("Third-party cookies")), isDisplayed()));
+        onView(withText(containsString("Third-party cookies"))).perform(click());
+        onViewWaiting(
+                allOf(
+                        withText(containsString("days until Chrome limits cookies again")),
+                        isDisplayed()));
+        onView(withText(containsString("Allowed"))).check(matches(isDisplayed()));
+
+        mRenderTestRule.render(
+                getPageInfoView(),
+                "PageInfo_TrackingProtectionSubpageLimitedDescription_Toggle_On");
+    }
+
+    /**
+     * Tests the cookies page description of the PageInfo UI with the Tracking Protection UI
+     * enabled.
+     */
+    @Test
+    @MediumTest
+    @Feature({"RenderTest"})
+    public void testShowCookiesSubpageWillLimitTomorrowDescriptionInModeB() throws IOException {
+        setBlockAll3pc(false);
+        setThirdPartyCookieBlocking(CookieControlsMode.BLOCK_THIRD_PARTY);
+        loadUrlAndOpenPageInfo(mTestServerRule.getServer().getURL(sSimpleHtml));
+        enableTrackingProtectionFixedExpiration(true, 1);
+        enableModeBUiInCookiesController();
+        onView(withId(R.id.page_info_cookies_row)).perform(click());
+        // Check that the cookie toggle is displayed and try clicking it.
+        onViewWaiting(allOf(withText(containsString("Third-party cookies")), isDisplayed()));
+        onView(withText(containsString("Third-party cookies"))).perform(click());
+        onViewWaiting(
+                allOf(
+                        withText(containsString("Chrome will limit cookies again tomorrow")),
+                        isDisplayed()));
+        onView(withText(containsString("Allowed"))).check(matches(isDisplayed()));
+        mRenderTestRule.render(
+                getPageInfoView(),
+                "PageInfo_TrackingProtectionSubpageLimitedTomorrowDescription_Toggle_On");
+    }
+
+    /**
+     * Tests the cookies top level page subtitle description of the PageInfo UI with the Tracking
+     * Protection UI disabled.
+     */
+    @Test
+    @MediumTest
+    @Feature({"RenderTest"})
+    public void testShowCookiesSubtitleDescriptionModeBDisabled() throws IOException {
+        setBlockAll3pc(true);
+        setThirdPartyCookieBlocking(CookieControlsMode.BLOCK_THIRD_PARTY);
+        loadUrlAndOpenPageInfo(mTestServerRule.getServer().getURL(sSimpleHtml));
+        enableTrackingProtectionFixedExpiration(true, 33);
+        // Check that the cookie toggle is displayed and try clicking it.
+        onView(withId(R.id.page_info_cookies_row)).perform(click());
+        onViewWaiting(allOf(withText(containsString("Third-party cookies")), isDisplayed()));
+        onView(withText(containsString("Third-party cookies"))).perform(click());
+        onViewWaiting(
+                allOf(
+                        withText(
+                                containsString(
+                                        "Help us improve Chrome by telling us why you allowed")),
+                        isDisplayed()));
+        onView(withText(containsString("Allowed"))).check(matches(isDisplayed()));
+
+        mRenderTestRule.render(
+                getPageInfoView(),
+                "PageInfo_CookiesSubpage_SubtitleDescription_ModeBDisabled_ToggleOn");
+    }
+
+    /**
+     * Tests the cookies top level page subtitle description of the PageInfo UI with the Tracking
+     * Protection UI enabled.
+     */
+    @Test
+    @MediumTest
+    @Feature({"RenderTest"})
+    public void testShowCookiesSubtitleDescriptionModeBEnabled() throws IOException {
+        setBlockAll3pc(true);
+        setThirdPartyCookieBlocking(CookieControlsMode.BLOCK_THIRD_PARTY);
+        loadUrlAndOpenPageInfo(mTestServerRule.getServer().getURL(sSimpleHtml));
+        enableModeBUiInCookiesController();
+        enableTrackingProtectionFixedExpiration(true, 33);
+        onView(withId(R.id.page_info_cookies_row)).perform(click());
+
+        // Check that the cookie toggle is displayed and try clicking it.
+        onViewWaiting(allOf(withText(containsString("Third-party cookies")), isDisplayed()));
+        onView(withText(containsString("Third-party cookies"))).perform(click());
+        onViewWaiting(
+                allOf(
+                        withText(
+                                containsString(
+                                        "You temporarily allowed this site to use third-party")),
+                        isDisplayed()));
+        onView(withText(containsString("Allowed"))).check(matches(isDisplayed()));
+
+        mRenderTestRule.render(
+                getPageInfoView(),
+                "PageInfo_CookiesSubpage_SubtitleDescription_ModeBEnabled_ToggleOn");
+    }
+
+    /**
+     * Tests the cookies page description of the PageInfo UI with the Tracking Protection UI enabled
+     * and cookies blocked in PageInfoCookiesController.
+     */
+    @Test
+    @MediumTest
+    @Feature({"RenderTest"})
+    public void testShowCookiesSubpageWillBlockDescriptionInModeBCookiesController()
+            throws IOException {
+        setBlockAll3pc(true);
+        setThirdPartyCookieBlocking(CookieControlsMode.BLOCK_THIRD_PARTY);
+        loadUrlAndOpenPageInfo(mTestServerRule.getServer().getURL(sSimpleHtml));
+        enableModeBUiInCookiesController();
+        enableTrackingProtectionFixedExpiration(true, 33);
+        onView(withId(R.id.page_info_cookies_row)).perform(click());
+        onView(withText(containsString("Blocked"))).check(matches(isDisplayed()));
+        mRenderTestRule.render(
+                getPageInfoView(),
+                "PageInfo_TrackingProtectionSubpageBlockedDescriptionCookiesController_Toggle_Off");
+        // Check that the cookie toggle is displayed and try clicking it.
+        onViewWaiting(allOf(withText(containsString("Third-party cookies")), isDisplayed()));
+        onView(withText(containsString("Third-party cookies"))).perform(click());
+        onViewWaiting(
+                allOf(
+                        withText(containsString("days until cookies are blocked again")),
+                        isDisplayed()));
+        mRenderTestRule.render(
+                getPageInfoView(),
+                "PageInfo_TrackingProtectionSubpageBlockedDescriptionCookiesController_Toggle_On");
+    }
+
+    /**
+     * Tests the cookies page description of the PageInfo UI with the Tracking Protection UI enabled
+     * and cookies blocked for 1 day in PageInfoCookiesController.
+     */
+    @Test
+    @MediumTest
+    @Feature({"RenderTest"})
+    public void testShowCookiesSubpageWillBlockTomorrowDescriptionInModeBCookiesController()
+            throws IOException {
+        setBlockAll3pc(true);
+        setThirdPartyCookieBlocking(CookieControlsMode.BLOCK_THIRD_PARTY);
+        loadUrlAndOpenPageInfo(mTestServerRule.getServer().getURL(sSimpleHtml));
+        enableTrackingProtectionFixedExpiration(true, 1);
+        enableModeBUiInCookiesController();
+        onView(withId(R.id.page_info_cookies_row)).perform(click());
+        // Check that the cookie toggle is displayed and try clicking it.
+        onViewWaiting(allOf(withText(containsString("Third-party cookies")), isDisplayed()));
+        onView(withText(containsString("Third-party cookies"))).perform(click());
+        onViewWaiting(
+                allOf(
+                        withText(containsString("Chrome will block cookies again tomorrow")),
+                        isDisplayed()));
+        mRenderTestRule.render(
+                getPageInfoView(),
+                "PageInfo_TrackingProtectionSubpageBlockedTomorrowDescriptionCookiesController_Toggle_On");
+    }
+
+    /**
+     * Tests the cookies page description of the PageInfo UI with the Tracking Protection UI enabled
+     * and cookies blocked.
+     */
+    @Test
+    @MediumTest
+    @Feature({"RenderTest"})
+    public void testShowCookiesSubpageWillBlockDescriptionInModeB() throws IOException {
+        enableTrackingProtection();
+        setBlockAll3pc(true);
+        setThirdPartyCookieBlocking(CookieControlsMode.BLOCK_THIRD_PARTY);
+        loadUrlAndOpenPageInfo(mTestServerRule.getServer().getURL(sSimpleHtml));
+        enableTrackingProtectionFixedExpiration(false, 33);
+        onView(withId(R.id.page_info_cookies_row)).perform(click());
+        mRenderTestRule.render(
+                getPageInfoView(),
+                "PageInfo_TrackingProtectionSubpageBlockedDescription_Toggle_Off");
+        // Check that the cookie toggle is displayed and try clicking it.
+        onViewWaiting(allOf(withText(containsString("Third-party cookies")), isDisplayed()));
+        onView(withText(containsString("Third-party cookies"))).perform(click());
+        onViewWaiting(
+                allOf(
+                        withText(containsString("days until cookies are blocked again")),
+                        isDisplayed()));
+        mRenderTestRule.render(
+                getPageInfoView(),
+                "PageInfo_TrackingProtectionSubpageBlockedDescription_Toggle_On");
+    }
+
+    /** Tests PageInfo on an allowlisted website */
+    @Test
+    @MediumTest
+    @Feature({"RenderTest"})
+    public void cookiesSubpageShowsGrantDescriptionForAllowlistedSiteInModeB() throws IOException {
+        enableTrackingProtection();
+        loadUrlAndOpenPageInfo(mTestServerRule.getServer().getURL(sSimpleHtml));
+        enableTpcdGrantEnforcement();
+        onView(withId(R.id.page_info_cookies_row)).perform(click());
+        onViewWaiting(
+                allOf(
+                        withText(
+                                containsString(
+                                        "Chrome limits most sites from using third-party cookies")),
+                        isDisplayed()));
+        onView(withText(containsString("manage access to third-party cookies")))
+                .perform(clickOnClickableSpan(0));
+        mRenderTestRule.render(
+                getPageInfoView(),
+                "PageInfo_CookiesSubpageTrackingProtectionGrantDescription_AllowlistedSite");
     }
 
     /** Tests the cookies page of the PageInfo UI with the Tracking Protection UI enabled. */
@@ -858,10 +1300,10 @@ public class PageInfoViewTest {
     @Feature({"RenderTest"})
     public void testShowCookiesSubpageTrackingProtectionBlockAll() throws IOException {
         enableTrackingProtection();
-        setBlockAll3PC(true);
+        setBlockAll3pc(true);
         setThirdPartyCookieBlocking(CookieControlsMode.BLOCK_THIRD_PARTY);
         loadUrlAndOpenPageInfo(mTestServerRule.getServer().getURL(sSimpleHtml));
-        enableTrackingProtectionFixedExpiration();
+        enableTrackingProtectionFixedExpiration(false, 33);
         onView(withId(R.id.page_info_cookies_row)).perform(click());
         onViewWaiting(
                 allOf(withText(containsString("You blocked sites from using")), isDisplayed()));
@@ -909,7 +1351,7 @@ public class PageInfoViewTest {
     /** Tests clearing cookies on the cookies page of the PageInfo UI. */
     @Test
     @MediumTest
-    public void testClearCookiesOnSubpage() throws Exception {
+    public void clearCookiesOnSubpage() throws Exception {
         sActivityTestRule.loadUrl(mTestServerRule.getServer().getURL(sSiteDataHtml));
         // Create cookies.
         expectHasCookies(false);
@@ -931,7 +1373,7 @@ public class PageInfoViewTest {
     /** Tests clearing cookies on the cookies page of the PageInfo UI with User Bypass enabled. */
     @Test
     @MediumTest
-    public void testClearCookiesOnSubpageUserBypass() throws Exception {
+    public void clearCookiesOnSubpageUserBypass() throws Exception {
         setThirdPartyCookieBlocking(CookieControlsMode.BLOCK_THIRD_PARTY);
         sActivityTestRule.loadUrl(mTestServerRule.getServer().getURL(sSiteDataHtml));
         // Create cookies.
@@ -948,8 +1390,11 @@ public class PageInfoViewTest {
         onView(withText(containsString("Third-party cookies"))).perform(click());
         // Clear cookies in page info.
         onView(withText(containsString("stored data"))).perform(click());
-        onViewWaiting(allOf(withText("Delete"), isDisplayed()));
-        onView(withText("Delete")).perform(click());
+        onViewWaiting(
+                allOf(
+                        withText(R.string.page_info_cookies_clear_confirmation_button),
+                        isDisplayed()));
+        onView(withText(R.string.page_info_cookies_clear_confirmation_button)).perform(click());
         // Wait until the UI navigates back and check cookies are deleted.
         onViewWaiting(allOf(withId(R.id.page_info_cookies_row), isDisplayed()));
         expectHasCookies(false);
@@ -958,7 +1403,7 @@ public class PageInfoViewTest {
     /** Tests clearing cookies on the Tracking Protection page of the PageInfo UI. */
     @Test
     @MediumTest
-    public void testClearCookiesOnSubpageTrackingProtection() throws Exception {
+    public void clearCookiesOnSubpageTrackingProtection() throws Exception {
         enableTrackingProtection();
         setThirdPartyCookieBlocking(CookieControlsMode.BLOCK_THIRD_PARTY);
         sActivityTestRule.loadUrl(mTestServerRule.getServer().getURL(sSiteDataHtml));
@@ -976,11 +1421,67 @@ public class PageInfoViewTest {
         onView(withText(containsString("Third-party cookies"))).perform(click());
         // Clear cookies in page info.
         onView(withText(containsString("stored data"))).perform(click());
-        onViewWaiting(allOf(withText("Delete"), isDisplayed()));
-        onView(withText("Delete")).perform(click());
+        onViewWaiting(
+                allOf(
+                        withText(R.string.page_info_cookies_clear_confirmation_button),
+                        isDisplayed()));
+        onView(withText(R.string.page_info_cookies_clear_confirmation_button)).perform(click());
         // Wait until the UI navigates back and check cookies are deleted.
         onViewWaiting(allOf(withId(R.id.page_info_cookies_row), isDisplayed()));
         expectHasCookies(false);
+    }
+
+    static Matcher<View> hasAccessibilityLiveRegion(int liveRegionState) {
+        return new TypeSafeMatcher<>() {
+            @Override
+            protected boolean matchesSafely(View view) {
+                return view.getAccessibilityLiveRegion() == liveRegionState;
+            }
+
+            @Override
+            public void describeTo(Description description) {
+                description.appendText("View has live region state " + liveRegionState);
+            }
+        };
+    }
+
+    /** Tests that the User Bypass has an accessibility live region set up correctly. */
+    @Test
+    @MediumTest
+    public void a11yLiveRegionInUserBypass() throws Exception {
+        setThirdPartyCookieBlocking(CookieControlsMode.BLOCK_THIRD_PARTY);
+        sActivityTestRule.loadUrl(mTestServerRule.getServer().getURL(sSiteDataHtml));
+        // Create cookies.
+        expectHasCookies(false);
+        createCookies();
+        expectHasCookies(true);
+        // Go to cookies subpage.
+        openPageInfo(PageInfoController.NO_HIGHLIGHTED_PERMISSION);
+        enableTrackingProtectionFixedExpiration(
+                /* isModeBUiInCookiesController= */ false, /* days= */ DAYS_UNTIL_EXPIRATION);
+        onView(withId(R.id.page_info_cookies_row)).perform(click());
+        // Check that cookies usage is displayed.
+        onViewWaiting(allOf(withText(containsString("stored data")), isDisplayed()));
+        // Check that the cookie toggle is displayed.
+        onViewWaiting(
+                allOf(
+                        withText(R.string.page_info_tracking_protection_toggle_blocked),
+                        isDisplayed()));
+        // Verify the a11y live region.
+        onView(
+                        withText(
+                                R.string
+                                        .page_info_cookies_site_not_working_description_tracking_protection))
+                .check(matches(hasAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE)));
+        // Click on the toggle for the content to change.
+        onView(withText(R.string.page_info_tracking_protection_toggle_blocked)).perform(click());
+        // Verify the a11y live region.
+        Context context = ApplicationProvider.getApplicationContext();
+        String description =
+                context.getString(R.string.page_info_cookies_send_feedback_description)
+                        .replaceAll("<link>|</link>", "");
+        onView(withText(description))
+                .check(matches(hasAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE)));
     }
 
     /** Tests resetting permissions on the permissions page of the PageInfo UI. */
@@ -1030,8 +1531,7 @@ public class PageInfoViewTest {
                             ContentSettingsType.FEDERATED_IDENTITY_API);
             assertEquals(1, exceptions.size());
             assertEquals(GURLUtils.getOrigin(rpUrl), exceptions.get(0).getPrimaryPattern() + "/");
-            assertEquals(
-                    ContentSettingValues.BLOCK, exceptions.get(0).getContentSetting().intValue());
+            assertEquals(ContentSettingValues.BLOCK, exceptions.get(0).getContentSetting());
         }
 
         // Toggle the federated identity permission.
@@ -1045,8 +1545,7 @@ public class PageInfoViewTest {
                             ContentSettingsType.FEDERATED_IDENTITY_API);
             assertEquals(1, exceptions.size());
             assertEquals(GURLUtils.getOrigin(rpUrl), exceptions.get(0).getPrimaryPattern() + "/");
-            assertEquals(
-                    ContentSettingValues.ALLOW, exceptions.get(0).getContentSetting().intValue());
+            assertEquals(ContentSettingValues.ALLOW, exceptions.get(0).getContentSetting());
         }
     }
 
@@ -1079,7 +1578,8 @@ public class PageInfoViewTest {
                             null,
                             PageInfoController.OpenedFromSource.MENU,
                             pageInfoControllerDelegate,
-                            ChromePageInfoHighlight.noHighlight());
+                            ChromePageInfoHighlight.noHighlight(),
+                            Gravity.TOP);
                 });
         onViewWaiting(
                 allOf(withText(R.string.page_info_connection_paint_preview), isDisplayed()), true);
@@ -1114,7 +1614,8 @@ public class PageInfoViewTest {
                             null,
                             PageInfoController.OpenedFromSource.MENU,
                             pageInfoControllerDelegate,
-                            ChromePageInfoHighlight.noHighlight());
+                            ChromePageInfoHighlight.noHighlight(),
+                            Gravity.TOP);
                 });
         onViewWaiting(
                 allOf(withText(R.string.page_info_connection_transient_pdf), isDisplayed()), true);
@@ -1149,7 +1650,8 @@ public class PageInfoViewTest {
                             null,
                             PageInfoController.OpenedFromSource.MENU,
                             pageInfoControllerDelegate,
-                            ChromePageInfoHighlight.noHighlight());
+                            ChromePageInfoHighlight.noHighlight(),
+                            Gravity.TOP);
                 });
         onViewWaiting(
                 allOf(
@@ -1187,7 +1689,8 @@ public class PageInfoViewTest {
                             null,
                             PageInfoController.OpenedFromSource.MENU,
                             pageInfoControllerDelegate,
-                            ChromePageInfoHighlight.noHighlight());
+                            ChromePageInfoHighlight.noHighlight(),
+                            Gravity.TOP);
                 });
         onViewWaiting(
                 allOf(withText(R.string.page_info_connection_local_pdf), isDisplayed()), true);
@@ -1256,10 +1759,10 @@ public class PageInfoViewTest {
                     ChromeAccessibilityUtil.get().setAccessibilityEnabledForTesting(true);
                 });
         loadUrlAndOpenPageInfo(mTestServerRule.getServer().getURL(sSimpleHtml));
-        PageInfoController controller = PageInfoController.getLastPageInfoControllerForTesting();
-        assertTrue(controller.isDialogShowingForTesting());
+        PageInfoController controller = PageInfoController.getLastPageInfoController();
+        assertTrue(controller.isDialogShowing());
         onView(withId(R.id.page_info_close)).perform(click());
-        assertFalse(controller.isDialogShowingForTesting());
+        assertFalse(controller.isDialogShowing());
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     ChromeAccessibilityUtil.get().setAccessibilityEnabledForTesting(null);
@@ -1361,6 +1864,130 @@ public class PageInfoViewTest {
         // Leave settings view.
         onView(withContentDescription("Navigate up")).perform(click());
         onView(withText(R.string.ad_privacy_page_topics_link_row_label)).check(doesNotExist());
+    }
+
+    @Test
+    @MediumTest
+    @Restriction({DeviceFormFactor.PHONE})
+    public void testBottomGravity() {
+        float cornerRadius =
+                ThreadUtils.runOnUiThreadBlocking(
+                        () -> {
+                            ChromeActivity activity = sActivityTestRule.getActivity();
+                            BrowserControlsManager browserControlsManager =
+                                    BrowserControlsManagerSupplier.getValueOrNullFrom(
+                                            activity.getWindowAndroid());
+                            browserControlsManager.setControlsPosition(
+                                    ControlsPosition.BOTTOM,
+                                    0,
+                                    0,
+                                    0,
+                                    browserControlsManager.getTopControlsHeight(),
+                                    0,
+                                    0);
+                            return activity.getResources()
+                                    .getDimension(R.dimen.page_info_popup_corners_radius);
+                        });
+
+        loadUrlAndOpenPageInfo(
+                mTestServerRule.getServer().getURLWithHostName("example.com", sSimpleHtml));
+        Matcher<Root> isBottomMatcher =
+                new TypeSafeMatcher<>() {
+                    @Override
+                    protected boolean matchesSafely(Root root) {
+                        return (root.getWindowLayoutParams().get().gravity & Gravity.BOTTOM) != 0;
+                    }
+
+                    @Override
+                    public void describeTo(Description description) {
+                        description.appendText("Root view with bottom gravity");
+                    }
+                };
+        onViewWaiting(instanceOf(FadingEdgeScrollView.class))
+                .inRoot(allOf(isDialog(), isBottomMatcher))
+                .check(
+                        matches(
+                                new TypeSafeMatcher<>() {
+                                    private final float[] mCornerRadii =
+                                            new float[] {
+                                                cornerRadius,
+                                                cornerRadius,
+                                                cornerRadius,
+                                                cornerRadius,
+                                                0,
+                                                0,
+                                                0,
+                                                0
+                                            };
+
+                                    @Override
+                                    public void describeTo(Description description) {
+                                        description.appendText(
+                                                "View with bg drawable with top rounded"
+                                                        + " corners");
+                                    }
+
+                                    @Override
+                                    protected boolean matchesSafely(View view) {
+                                        Drawable bg = view.getBackground();
+                                        if (!(bg instanceof GradientDrawable drawable)) {
+                                            return false;
+                                        }
+
+                                        return Arrays.equals(
+                                                drawable.getCornerRadii(), mCornerRadii);
+                                    }
+
+                                    @Override
+                                    public void describeMismatchSafely(
+                                            View view, Description description) {
+                                        Drawable bg = view.getBackground();
+                                        if (!(bg instanceof GradientDrawable drawable)) {
+                                            description.appendText("Bg not a GradientDrawable");
+                                            return;
+                                        }
+
+                                        description.appendText(
+                                                "Expected corner radii "
+                                                        + Arrays.toString(mCornerRadii)
+                                                        + " but received "
+                                                        + Arrays.toString(
+                                                                drawable.getCornerRadii()));
+                                    }
+                                }));
+    }
+
+    @Test
+    @MediumTest
+    @Restriction({DeviceFormFactor.TABLET})
+    public void testBottomGravityTablets() {
+        ObservableSupplier<ModalDialogManager> modalDialogManagerSupplier =
+                ThreadUtils.runOnUiThreadBlocking(
+                        () -> {
+                            ChromeActivity activity = sActivityTestRule.getActivity();
+                            BrowserControlsManager browserControlsManager =
+                                    BrowserControlsManagerSupplier.getValueOrNullFrom(
+                                            activity.getWindowAndroid());
+                            browserControlsManager.setControlsPosition(
+                                    ControlsPosition.BOTTOM,
+                                    0,
+                                    0,
+                                    0,
+                                    browserControlsManager.getTopControlsHeight(),
+                                    0,
+                                    0);
+                            return activity.getModalDialogManagerSupplier();
+                        });
+
+        loadUrlAndOpenPageInfo(
+                mTestServerRule.getServer().getURLWithHostName("example.com", sSimpleHtml));
+        assertTrue(modalDialogManagerSupplier.get().isShowing());
+        assertEquals(
+                PageInfoController.getLastPageInfoController(),
+                modalDialogManagerSupplier
+                        .get()
+                        .getCurrentDialogForTest()
+                        .get(ModalDialogProperties.CONTROLLER));
     }
 
     // TODO(crbug.com/40685274): Add tests for preview pages, offline pages, offline

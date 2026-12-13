@@ -140,8 +140,8 @@ const HeapVector<Member<PaymentMethodData>>& PaymentRequestEvent::methodData()
   return method_data_;
 }
 
-const ScriptValue PaymentRequestEvent::total(ScriptState* script_state) const {
-  return ScriptValue::From(script_state, total_.Get());
+const ScriptObject PaymentRequestEvent::total(ScriptState* script_state) const {
+  return ScriptObject::From(script_state, total_.Get());
 }
 
 const HeapVector<Member<PaymentDetailsModifier>>&
@@ -153,11 +153,13 @@ const String& PaymentRequestEvent::instrumentKey() const {
   return instrument_key_;
 }
 
-const ScriptValue PaymentRequestEvent::paymentOptions(
+const ScriptObject PaymentRequestEvent::paymentOptions(
     ScriptState* script_state) const {
-  if (!payment_options_)
-    return ScriptValue::CreateNull(script_state->GetIsolate());
-  return ScriptValue::From(script_state, payment_options_.Get());
+  v8::Isolate* isolate = script_state->GetIsolate();
+  if (!payment_options_) {
+    return ScriptObject::CreateNull(isolate);
+  }
+  return ScriptObject::From(script_state, payment_options_.Get());
 }
 
 std::optional<HeapVector<Member<PaymentShippingOption>>>
@@ -215,7 +217,7 @@ PaymentRequestEvent::openWindow(ScriptState* script_state, const String& url) {
 ScriptPromise<IDLNullable<PaymentRequestDetailsUpdate>>
 PaymentRequestEvent::changePaymentMethod(ScriptState* script_state,
                                          const String& method_name,
-                                         const ScriptValue& method_details,
+                                         const ScriptObject& method_details,
                                          ExceptionState& exception_state) {
   if (change_payment_request_details_resolver_) {
     exception_state.ThrowDOMException(DOMExceptionCode::kInvalidStateError,
@@ -233,7 +235,6 @@ PaymentRequestEvent::changePaymentMethod(ScriptState* script_state,
 
   auto method_data = payments::mojom::blink::PaymentHandlerMethodData::New();
   if (!method_details.IsNull()) {
-    DCHECK(!method_details.IsEmpty());
     PaymentsValidators::ValidateAndStringifyObject(
         script_state->GetIsolate(), method_details,
         method_data->stringified_data, exception_state);
@@ -389,9 +390,6 @@ void PaymentRequestEvent::OnChangePaymentRequestDetailsResponse(
   ScriptState* script_state =
       change_payment_request_details_resolver_->GetScriptState();
   ScriptState::Scope scope(script_state);
-  ExceptionState exception_state(script_state->GetIsolate(),
-                                 v8::ExceptionContext::kConstructor,
-                                 "PaymentDetailsModifier");
 
   if (response->modifiers) {
     HeapVector<Member<PaymentDetailsModifier>> modifiers;
@@ -415,16 +413,15 @@ void PaymentRequestEvent::OnChangePaymentRequestDetailsResponse(
       if (!response_modifier->method_data->stringified_data.empty()) {
         v8::TryCatch try_catch(script_state->GetIsolate());
         v8::Local<v8::Value> parsed_value = FromJSONString(
-            script_state->GetIsolate(), script_state->GetContext(),
-            response_modifier->method_data->stringified_data,
-            PassThroughException(script_state->GetIsolate()));
+            script_state, response_modifier->method_data->stringified_data);
         if (try_catch.HasCaught()) {
           change_payment_request_details_resolver_->Reject(
               try_catch.Exception());
           change_payment_request_details_resolver_.Clear();
           return;
         }
-        mod->setData(ScriptValue(script_state->GetIsolate(), parsed_value));
+        CHECK(parsed_value->IsObject());
+        mod->setData(ScriptObject(script_state->GetIsolate(), parsed_value));
         modifiers.emplace_back(mod);
       }
     }
@@ -453,17 +450,16 @@ void PaymentRequestEvent::OnChangePaymentRequestDetailsResponse(
   if (response->stringified_payment_method_errors &&
       !response->stringified_payment_method_errors.empty()) {
     v8::TryCatch try_catch(script_state->GetIsolate());
-    v8::Local<v8::Value> parsed_value =
-        FromJSONString(script_state->GetIsolate(), script_state->GetContext(),
-                       response->stringified_payment_method_errors,
-                       PassThroughException(script_state->GetIsolate()));
+    v8::Local<v8::Value> parsed_value = FromJSONString(
+        script_state, response->stringified_payment_method_errors);
     if (try_catch.HasCaught()) {
       change_payment_request_details_resolver_->Reject(try_catch.Exception());
       change_payment_request_details_resolver_.Clear();
       return;
     }
+    CHECK(parsed_value->IsObject());
     dictionary->setPaymentMethodErrors(
-        ScriptValue(script_state->GetIsolate(), parsed_value));
+        ScriptObject(script_state->GetIsolate(), parsed_value));
   }
 
   if (response->shipping_address_errors) {

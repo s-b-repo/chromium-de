@@ -36,6 +36,7 @@ import org.jni_zero.NativeMethods;
 import org.chromium.base.BuildInfo;
 import org.chromium.base.ContextUtils;
 import org.chromium.base.Log;
+import org.chromium.base.ResettersForTesting;
 import org.chromium.base.TerminationStatus;
 import org.chromium.base.ThreadUtils;
 import org.chromium.base.TraceEvent;
@@ -54,6 +55,8 @@ import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabBuilder;
 import org.chromium.chrome.browser.tab.TabDelegateFactory;
 import org.chromium.chrome.browser.tab.TabLaunchType;
+import org.chromium.chrome.browser.tab.TabLoadIfNeededCaller;
+import org.chromium.chrome.browser.tab.TabSelectionType;
 import org.chromium.chrome.browser.tab.TabUtils;
 import org.chromium.chrome.browser.toolbar.ControlContainer;
 import org.chromium.components.embedder_support.util.UrlConstants;
@@ -82,7 +85,7 @@ import java.util.Set;
  * This class is a singleton that holds utilities for warming up Chrome and prerendering urls
  * without creating the Activity.
  *
- * This class is not thread-safe and must only be used on the UI thread.
+ * <p>This class is not thread-safe and must only be used on the UI thread.
  */
 public class WarmupManager {
     private static final String TAG = "WarmupManager";
@@ -112,7 +115,7 @@ public class WarmupManager {
         public void onCrash(Tab tab) {
             if (mSpareTab != tab) return;
             mSpareTabFinalStatus = SpareTabFinalStatus.TAB_CRASHED;
-            destroySpareTabInternal();
+            destroySpareTabInternal(tab);
         }
 
         @Override
@@ -207,13 +210,15 @@ public class WarmupManager {
             ThreadUtils.assertOnUiThread();
 
             mSpareTabFinalStatus = SpareTabFinalStatus.TAB_DESTROYED;
-            destroySpareTabInternal();
+            destroySpareTabInternal(null);
         }
     }
 
-    private void destroySpareTabInternal() {
+    private void destroySpareTabInternal(Tab tab) {
         // Don't do anything if the spare tab doesn't exist.
         if (mSpareTab == null) return;
+
+        if (tab != null && tab != mSpareTab) return;
 
         // Record the SpareTabFinalStatus once its destroyed.
         recordSpareTabFinalStatusHistogram(mSpareTabFinalStatus);
@@ -286,7 +291,7 @@ public class WarmupManager {
 
         // These are effectively unused as they will be set when finishing reparenting.
         TabDelegateFactory delegateFactory = CustomTabDelegateFactory.createEmpty();
-        WindowAndroid window = new WindowAndroid(context);
+        WindowAndroid window = new WindowAndroid(context, /* trackOcclusion= */ false);
 
         // TODO(crbug.com/40174356): Set isIncognito flag here if spare tabs are allowed for
         // incognito mode.
@@ -319,7 +324,7 @@ public class WarmupManager {
      * @param type TabLaunchType of the requested tab.
      * @return the spare Tab.
      */
-    public Tab takeSpareTab(Profile profile, @TabLaunchType int type) {
+    public Tab takeSpareTab(Profile profile, boolean initiallyHidden, @TabLaunchType int type) {
         ThreadUtils.assertOnUiThread();
         try (TraceEvent e = TraceEvent.scoped("WarmupManager.takeSpareTab")) {
             if (mSpareTab.getProfile() != profile) {
@@ -331,6 +336,12 @@ public class WarmupManager {
 
             spareTab.setTabLaunchType(type);
             mSpareTabFinalStatus = SpareTabFinalStatus.TAB_USED;
+
+            if (!initiallyHidden) {
+                spareTab.show(
+                        TabSelectionType.FROM_NEW,
+                        TabLoadIfNeededCaller.REQUEST_TO_SHOW_TAB_THEN_SHOW);
+            }
 
             // Record the SpareTabFinalStatus once its used.
             recordSpareTabFinalStatusHistogram(mSpareTabFinalStatus);
@@ -366,9 +377,15 @@ public class WarmupManager {
         return mSpareTab == tab;
     }
 
-    /** Removes the singleton instance for the WarmupManager for testing. */
     public static void deInitForTesting() {
         sWarmupManager = null;
+    }
+
+    /** Removes the singleton instance for the WarmupManager for testing. */
+    public static void setInstanceForTesting(WarmupManager instance) {
+        var oldValue = sWarmupManager;
+        sWarmupManager = instance;
+        ResettersForTesting.register(() -> sWarmupManager = oldValue);
     }
 
     /**
@@ -421,7 +438,10 @@ public class WarmupManager {
         // TODO(twellington): Look at improving code sharing with ChromeBaseAppCompatActivity
         // if the number of these overlays grows. The two below are experimental / are planned to be
         // removed by mid 2025 or sooner.
-        if (ChromeFeatureList.sAndroidElegantTextHeight.isEnabled()) {
+        // TODO(https://crbug.com/392634251): Explore setting elegantTextHeight to 'true' on older
+        // OS versions.
+        if (ChromeFeatureList.sAndroidElegantTextHeight.isEnabled()
+                && Build.VERSION.SDK_INT >= VERSION_CODES.TIRAMISU) {
             int elegantTextHeightOverlay = R.style.ThemeOverlay_BrowserUI_ElegantTextHeight;
             context.getTheme().applyStyle(elegantTextHeightOverlay, true);
         }
@@ -689,13 +709,12 @@ public class WarmupManager {
             if (!LibraryLoader.getInstance().isInitialized() || mSpareWebContents != null) return;
 
             mSpareWebContents =
-                    new WebContentsFactory()
-                            .createWebContentsWithWarmRenderer(
-                                    profile,
-                                    /* initiallyHidden= */ true,
-                                    /* targetNetwork= */ NetId.INVALID);
+                    WebContentsFactory.createWebContentsWithWarmRenderer(
+                            profile,
+                            /* initiallyHidden= */ true,
+                            /* targetNetwork= */ NetId.INVALID);
             mObserver = new RenderProcessGoneObserver();
-            mSpareWebContents.addObserver(mObserver);
+            mObserver.observe(mSpareWebContents);
         }
     }
 
@@ -730,7 +749,7 @@ public class WarmupManager {
             WebContents result = mSpareWebContents;
             if (result == null) return null;
             mSpareWebContents = null;
-            result.removeObserver(mObserver);
+            mObserver.observe(null);
             mObserver = null;
             if (!initiallyHidden) result.updateWebContentsVisibility(Visibility.VISIBLE);
             return result;
@@ -745,7 +764,7 @@ public class WarmupManager {
     }
 
     private void destroySpareWebContentsInternal() {
-        mSpareWebContents.removeObserver(mObserver);
+        mObserver.observe(null);
         mSpareWebContents.destroy();
         mSpareWebContents = null;
         mObserver = null;

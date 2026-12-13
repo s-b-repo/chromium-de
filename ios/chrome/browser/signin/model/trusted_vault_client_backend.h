@@ -35,7 +35,6 @@ class TrustedVaultClientBackend : public KeyedService {
 
   // Types for the different callbacks.
   using KeysFetchedCallback = base::OnceCallback<void(const SharedKeyList&)>;
-  using KeyFetchedCallback = KeysFetchedCallback;
   using CompletionBlock = void (^)(BOOL success, NSError* error);
   using GetPublicKeyCallback = base::OnceCallback<void(const PublicKey&)>;
   using CancelDialogCallback =
@@ -132,7 +131,7 @@ class TrustedVaultClientBackend : public KeyedService {
       trusted_vault::SecurityDomainId security_domain_id,
       UINavigationController* navigationController,
       UIView* brandedNavigationItemTitleView,
-      UpdateGPMPinCompletionCallback completion);
+      UpdateGPMPinCompletionCallback completion) = 0;
 
  protected:
   // Functions to notify observers.
