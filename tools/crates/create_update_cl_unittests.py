@@ -99,7 +99,7 @@ class CommitDescriptionTests(unittest.TestCase):
         after = set(["updated_crate@2.0.2", "added@5.0.1"])
         diff = DiffCrateIds(before, after, only_minor_updates=True)
 
-        actual_desc = CreateCommitDescription("Commit title.", diff, False)
+        actual_desc = CreateCommitDescription("Commit title.", diff)
         expected_desc = \
 """Commit title.
 
@@ -160,14 +160,14 @@ class OtherTests(unittest.TestCase):
         actual_dir = ConvertCrateIdToVendorDir("foo-bar@1.2.3")
         expected_suffix = os.path.join("third_party", "rust",
                                        "chromium_crates_io", "vendor",
-                                       "foo-bar-1.2.3")
+                                       "foo-bar-v1")
         self.assertEqual(actual_dir, os.path.join(CHROMIUM_DIR,
                                                   expected_suffix))
 
         actual_dir = ConvertCrateIdToVendorDir("bar_baz@0.12.3")
         expected_suffix = os.path.join("third_party", "rust",
                                        "chromium_crates_io", "vendor",
-                                       "bar_baz-0.12.3")
+                                       "bar_baz-v0_12")
         self.assertEqual(actual_dir, os.path.join(CHROMIUM_DIR,
                                                   expected_suffix))
 

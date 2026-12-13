@@ -2,6 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#ifdef UNSAFE_BUFFERS_BUILD
+// TODO(crbug.com/390223051): Remove C-library calls to fix the errors.
+#pragma allow_unsafe_libc_calls
+#endif
+
 #include "third_party/blink/renderer/modules/mediarecorder/audio_track_recorder.h"
 
 #include <stdint.h>
@@ -147,8 +152,8 @@ class TestInterfaceFactory : public media::mojom::InterfaceFactory {
   // Stub out other `mojom::InterfaceFactory` interfaces.
   void CreateVideoDecoder(
       mojo::PendingReceiver<media::mojom::VideoDecoder> receiver,
-      mojo::PendingRemote<media::stable::mojom::StableVideoDecoder>
-          dst_video_decoder) override {}
+      mojo::PendingRemote<media::mojom::VideoDecoder> dst_video_decoder)
+      override {}
   void CreateAudioDecoder(
       mojo::PendingReceiver<media::mojom::AudioDecoder> receiver) override {}
   void CreateDefaultRenderer(
@@ -160,12 +165,6 @@ class TestInterfaceFactory : public media::mojom::InterfaceFactory {
       mojo::PendingReceiver<media::mojom::Renderer> receiver) override {}
 #endif
 #if BUILDFLAG(IS_ANDROID)
-  void CreateMediaPlayerRenderer(
-      mojo::PendingRemote<media::mojom::MediaPlayerRendererClientExtension>
-          client_extension_remote,
-      mojo::PendingReceiver<media::mojom::Renderer> receiver,
-      mojo::PendingReceiver<media::mojom::MediaPlayerRendererExtension>
-          renderer_extension_receiver) override {}
   void CreateFlingingRenderer(
       const std::string& presentation_id,
       mojo::PendingRemote<media::mojom::FlingingRendererClientExtension>
@@ -413,8 +412,10 @@ class AudioTrackRecorderTest : public testing::TestWithParam<ATRTestParams> {
     // We create the encoder sequence and provide it to the recorder so we can
     // hold onto a reference to the task runner. This allows us to post tasks to
     // the sequence and apply the necessary overrides, without friending the
-    // class.
-    encoder_task_runner_ = base::ThreadPool::CreateSingleThreadTaskRunner({});
+    // class. Allow blocking, as the encoder must dynamically load the Media
+    // Foundation DLLs on Windows.
+    encoder_task_runner_ =
+        base::ThreadPool::CreateSingleThreadTaskRunner({base::MayBlock{}});
     audio_track_recorder_ = std::make_unique<AudioTrackRecorder>(
         scheduler::GetSingleThreadTaskRunnerForTesting(), codec_,
         media_stream_component_, mock_callback_interface_->GetWeakCell(),
@@ -496,7 +497,7 @@ class AudioTrackRecorderTest : public testing::TestWithParam<ATRTestParams> {
         frames_per_buffer_ = kAacFramesPerBuffer;
         break;
       default:
-        NOTREACHED_IN_MIGRATION();
+        NOTREACHED();
     }
   }
 
@@ -689,7 +690,7 @@ class AudioTrackRecorderTest : public testing::TestWithParam<ATRTestParams> {
 #endif  // HAS_AAC_DECODER
         break;
       default:
-        NOTREACHED_IN_MIGRATION();
+        NOTREACHED();
     }
 
     DoOnEncodedAudio(params, std::move(encoded_data), timestamp);
@@ -698,21 +699,25 @@ class AudioTrackRecorderTest : public testing::TestWithParam<ATRTestParams> {
   void ValidateOpusData(scoped_refptr<media::DecoderBuffer> encoded_data) {
     // Decode |encoded_data| and check we get the expected number of frames
     // per buffer.
-    ASSERT_GE(static_cast<size_t>(opus_buffer_size_), encoded_data->size());
-    EXPECT_EQ(kDefaultSampleRate * kOpusBufferDurationMs / 1000,
-              opus_decode_float(opus_decoder_, encoded_data->data(),
-                                static_cast<wtf_size_t>(encoded_data->size()),
-                                opus_buffer_.get(), opus_buffer_size_, 0));
+    auto encoded_data_span = base::span(*encoded_data);
+    ASSERT_GE(static_cast<size_t>(opus_buffer_size_), encoded_data_span.size());
+    EXPECT_EQ(
+        kDefaultSampleRate * kOpusBufferDurationMs / 1000,
+        opus_decode_float(opus_decoder_, encoded_data_span.data(),
+                          static_cast<wtf_size_t>(encoded_data_span.size()),
+                          opus_buffer_.get(), opus_buffer_size_, 0));
   }
 
   void ValidatePcmData(scoped_refptr<media::DecoderBuffer> encoded_data) {
     // Manually confirm that we're getting the same data out as what we
     // generated from the sine wave.
+    const size_t kSampleSize = 4;
     for (size_t b = 0; b + 3 < encoded_data->size() &&
                        first_source_cache_pos_ < first_source_cache_.size();
          b += sizeof(first_source_cache_[0]), ++first_source_cache_pos_) {
       float sample;
-      memcpy(&sample, encoded_data->AsSpan().subspan(b).data(), 4);
+      memcpy(&sample, (*encoded_data).subspan(b, kSampleSize).data(),
+             kSampleSize);
       ASSERT_FLOAT_EQ(sample, first_source_cache_[first_source_cache_pos_])
           << "(Sample " << first_source_cache_pos_ << ")";
     }
@@ -745,7 +750,7 @@ class AudioTrackRecorderTest : public testing::TestWithParam<ATRTestParams> {
         channel_layout = media::ChannelLayout::CHANNEL_LAYOUT_5_1_BACK;
         break;
       default:
-        NOTREACHED_IN_MIGRATION();
+        NOTREACHED();
     }
     media::AudioDecoderConfig config(media::AudioCodec::kAAC,
                                      media::SampleFormat::kSampleFormatS16,

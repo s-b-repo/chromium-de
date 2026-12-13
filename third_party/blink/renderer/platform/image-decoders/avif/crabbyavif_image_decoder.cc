@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <array>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -114,10 +115,8 @@ gfx::ColorSpace GetColorSpace(
   if (color_space.IsSpecified()) {
     return color_space.ToGfxColorSpace();
   }
-  // media::VideoColorSpace and gfx::ColorSpace do not support CICP
-  // MatrixCoefficients 12, 13, 14.
-  DCHECK_GE(matrix, 12);
-  DCHECK_LE(matrix, 14);
+  // If the color space isn't specified by media::VideoColorSpace, use the
+  // default colorspace based on |yuv_range|.
   if (yuv_range == crabbyavif::AVIF_RANGE_FULL) {
     return gfx::ColorSpace::CreateJpeg();
   }
@@ -418,9 +417,8 @@ void CrabbyAVIFImageDecoder::DecodeToYUV() {
         libyuv::HalfFloatPlane(src, src_row_bytes, dst, dst_row_bytes,
                                kHighBitDepthMultiplier, width, height);
       } else {
-        NOTREACHED_IN_MIGRATION()
-            << "Unsupported color type: "
-            << static_cast<int>(image_planes_->color_type());
+        NOTREACHED() << "Unsupported color type: "
+                     << static_cast<int>(image_planes_->color_type());
       }
     }
     if (plane == cc::YUVIndex::kY) {
@@ -509,7 +507,9 @@ bool CrabbyAVIFImageDecoder::MatchesAVIFSignature(
 }
 
 gfx::ColorSpace CrabbyAVIFImageDecoder::GetColorSpaceForTesting() const {
-  return GetColorSpace(GetDecoderImage());
+  const auto* image = GetDecoderImage();
+  CHECK(image);
+  return GetColorSpace(image);
 }
 
 void CrabbyAVIFImageDecoder::ParseMetadata() {
@@ -706,19 +706,20 @@ crabbyavif::avifResult CrabbyAVIFImageDecoder::ReadFromSegmentReader(
   }
 
   out->size = size;
-  const char* data;
-  size_t data_size = io_data->reader->GetSomeData(data, position);
-  if (data_size >= size) {
-    out->data = reinterpret_cast<const uint8_t*>(data);
+
+  base::span<const uint8_t> data = io_data->reader->GetSomeData(position);
+  if (data.size() >= size) {
+    out->data = data.data();
     return crabbyavif::AVIF_RESULT_OK;
   }
 
   io_data->buffer.clear();
   io_data->buffer.reserve(size);
+
   while (size != 0) {
-    data_size = io_data->reader->GetSomeData(data, position);
-    size_t copy_size = std::min(data_size, size);
-    io_data->buffer.insert(io_data->buffer.end(), data, data + copy_size);
+    data = io_data->reader->GetSomeData(position);
+    size_t copy_size = std::min(data.size(), size);
+    io_data->buffer.insert(io_data->buffer.end(), data.begin(), data.end());
     position += copy_size;
     size -= copy_size;
   }
@@ -777,14 +778,9 @@ bool CrabbyAVIFImageDecoder::UpdateDemuxer() {
     // crbug.com/1198455.
     decoder_->strictFlags &= ~crabbyavif::AVIF_STRICT_PIXI_REQUIRED;
 
-    if (base::FeatureList::IsEnabled(features::kAvifGainmapHdrImages)) {
-      if (aux_image_ == cc::AuxImage::kGainmap) {
-        decoder_->enableParsingGainMapMetadata = crabbyavif::CRABBY_AVIF_TRUE;
-        decoder_->enableDecodingGainMap = crabbyavif::CRABBY_AVIF_TRUE;
-        decoder_->ignoreColorAndAlpha = crabbyavif::CRABBY_AVIF_TRUE;
-      } else {
-        decoder_->enableParsingGainMapMetadata = crabbyavif::CRABBY_AVIF_TRUE;
-      }
+    if (base::FeatureList::IsEnabled(features::kAvifGainmapHdrImages) &&
+        aux_image_ == cc::AuxImage::kGainmap) {
+      decoder_->imageContentToDecode = crabbyavif::AVIF_IMAGE_CONTENT_GAIN_MAP;
     }
 
     avif_io_.destroy = nullptr;
@@ -816,6 +812,9 @@ bool CrabbyAVIFImageDecoder::UpdateDemuxer() {
   // This variable is named |container| to emphasize the fact that the current
   // contents of decoder_->image come from the container, not any frame.
   const auto* container = GetDecoderImage();
+  if (!container) {
+    return false;
+  }
 
   // The container width and container height are read from either the tkhd
   // (track header) box of a track or the ispe (image spatial extents) property
@@ -946,23 +945,24 @@ bool CrabbyAVIFImageDecoder::UpdateDemuxer() {
   //
   // In the kAxisAngleToOrientation array, the first dimension is axis (with an
   // offset of 1). The second dimension is angle.
-  constexpr ImageOrientationEnum kAxisAngleToOrientation[3][4] = {
-      // No mirroring.
-      {ImageOrientationEnum::kOriginTopLeft,
-       ImageOrientationEnum::kOriginLeftBottom,
-       ImageOrientationEnum::kOriginBottomRight,
-       ImageOrientationEnum::kOriginRightTop},
-      // Top-to-bottom mirroring. Change Top<->Bottom in the first row.
-      {ImageOrientationEnum::kOriginBottomLeft,
-       ImageOrientationEnum::kOriginLeftTop,
-       ImageOrientationEnum::kOriginTopRight,
-       ImageOrientationEnum::kOriginRightBottom},
-      // Left-to-right mirroring. Change Left<->Right in the first row.
-      {ImageOrientationEnum::kOriginTopRight,
-       ImageOrientationEnum::kOriginRightBottom,
-       ImageOrientationEnum::kOriginBottomLeft,
-       ImageOrientationEnum::kOriginLeftTop},
-  };
+  constexpr std::array<std::array<ImageOrientationEnum, 4>, 3>
+      kAxisAngleToOrientation = {{
+          // No mirroring.
+          {ImageOrientationEnum::kOriginTopLeft,
+           ImageOrientationEnum::kOriginLeftBottom,
+           ImageOrientationEnum::kOriginBottomRight,
+           ImageOrientationEnum::kOriginRightTop},
+          // Top-to-bottom mirroring. Change Top<->Bottom in the first row.
+          {ImageOrientationEnum::kOriginBottomLeft,
+           ImageOrientationEnum::kOriginLeftTop,
+           ImageOrientationEnum::kOriginTopRight,
+           ImageOrientationEnum::kOriginRightBottom},
+          // Left-to-right mirroring. Change Left<->Right in the first row.
+          {ImageOrientationEnum::kOriginTopRight,
+           ImageOrientationEnum::kOriginRightBottom,
+           ImageOrientationEnum::kOriginBottomLeft,
+           ImageOrientationEnum::kOriginLeftTop},
+      }};
   orientation_ = kAxisAngleToOrientation[axis + 1][angle];
 
   // Determine whether the image can be decoded to YUV.
@@ -1038,6 +1038,7 @@ crabbyavif::avifResult CrabbyAVIFImageDecoder::DecodeImage(wtf_size_t index) {
   }
 
   const auto* image = GetDecoderImage();
+  CHECK(image);
   // Frame size must be equal to container size.
   if (image->width != container_width_ || image->height != container_height_) {
     DVLOG(1) << "Frame size " << image->width << "x" << image->height
@@ -1248,12 +1249,11 @@ bool CrabbyAVIFImageDecoder::GetGainmapInfoAndData(
   if (!base::FeatureList::IsEnabled(features::kAvifGainmapHdrImages)) {
     return false;
   }
-  if (!decoder_->gainMapPresent) {
+  // Ensure that parsing succeeded.
+  if (!IsDecodedSizeAvailable()) {
     return false;
   }
-
   if (!decoder_->image->gainMap) {
-    DVLOG(1) << "Missing gain map";
     return false;
   }
   const crabbyavif::avifGainMap& gain_map = *decoder_->image->gainMap;
@@ -1273,6 +1273,11 @@ bool CrabbyAVIFImageDecoder::GetGainmapInfoAndData(
   out_gainmap_info.fBaseImageType = base_is_hdr
                                         ? SkGainmapInfo::BaseImageType::kHDR
                                         : SkGainmapInfo::BaseImageType::kSDR;
+  if (!gain_map.useBaseColorSpace) {
+    // Try to use the alternate image's color space.
+    out_gainmap_info.fGainmapMathColorSpace =
+        GetAltImageColorSpace(*decoder_->image);
+  }
   for (int i = 0; i < 3; ++i) {
     if (gain_map.gainMapMin[i].d == 0 || gain_map.gainMapMax[i].d == 0 ||
         gain_map.gainMapGamma[i].d == 0 || gain_map.baseOffset[i].d == 0 ||
@@ -1303,24 +1308,20 @@ bool CrabbyAVIFImageDecoder::GetGainmapInfoAndData(
         base_is_hdr ? alternate_offset : base_offset;
     out_gainmap_info.fEpsilonHdr[i] =
         base_is_hdr ? base_offset : alternate_offset;
-
-    if (!gain_map.useBaseColorSpace) {
-      // Try to use the alternate image's color space.
-      out_gainmap_info.fGainmapMathColorSpace =
-          GetAltImageColorSpace(*decoder_->image);
-    }
   }
-
   out_gainmap_data = data_;
   return true;
 }
 
 crabbyavif::avifImage* CrabbyAVIFImageDecoder::GetDecoderImage() const {
-  CHECK(aux_image_ != cc::AuxImage::kGainmap ||
-        (decoder_->image->gainMap != nullptr &&
-         decoder_->image->gainMap->image != nullptr));
-  return aux_image_ == cc::AuxImage::kGainmap ? decoder_->image->gainMap->image
-                                              : decoder_->image;
+  if (aux_image_ == cc::AuxImage::kGainmap) {
+    if (!decoder_->image->gainMap) {
+      DVLOG(1) << "Attempted to access gain map image, but gainMap is nullptr";
+      return nullptr;
+    }
+    return decoder_->image->gainMap->image;
+  }
+  return decoder_->image;
 }
 
 CrabbyAVIFImageDecoder::AvifIOData::AvifIOData() = default;

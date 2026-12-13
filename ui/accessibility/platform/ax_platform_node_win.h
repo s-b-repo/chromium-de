@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "base/component_export.h"
+#include "base/metrics/histogram_functions.h"
 #include "base/metrics/histogram_macros.h"
 #include "base/observer_list.h"
 #include "base/timer/elapsed_timer.h"
@@ -316,17 +317,19 @@ enum {
       "Accessibility.Performance.WinAPIs." #enum_value)
 
 // Macro to record performance metrics for Windows Accessibility APIs.
-#define WIN_ACCESSIBILITY_SOURCE_API_PERF_HISTOGRAM(enum_value)      \
-  absl::Cleanup record_metric = [node = GetDelegate()->node(),       \
-                                 timer = base::ElapsedTimer()] {     \
-    base::UmaHistogramMicrosecondsTimes(                             \
-        node && !node->IsView()                                      \
-            ? std::string_view("Accessibility.Performance.WinAPIs2." \
-                               "WebContents." #enum_value)           \
-            : std::string_view("Accessibility.Performance.WinAPIs2." \
-                               "View." #enum_value),                 \
-        timer.Elapsed());                                            \
-  }
+#define WIN_ACCESSIBILITY_SOURCE_API_PERF_HISTOGRAM(enum_value)          \
+  DCHECK(GetDelegate());                                                 \
+  absl::Cleanup record_metric =                                          \
+      [node = (GetDelegate() ? GetDelegate()->node() : nullptr),         \
+       timer = base::ElapsedTimer()] {                                   \
+        base::UmaHistogramMicrosecondsTimes(                             \
+            node && !node->IsView()                                      \
+                ? std::string_view("Accessibility.Performance.WinAPIs2." \
+                                   "WebContents." #enum_value)           \
+                : std::string_view("Accessibility.Performance.WinAPIs2." \
+                                   "View." #enum_value),                 \
+            timer.Elapsed());                                            \
+      }
 
 //
 // Macros to use at the top of any AXPlatformNodeWin (or derived class) method
@@ -334,14 +337,14 @@ enum {
 // signals to the OS that the object is no longer valid and no further methods
 // should be called on it.
 //
-#define UIA_VALIDATE_CALL()               \
-  if (!AXPlatformNodeBase::GetDelegate()) \
+#define UIA_VALIDATE_CALL()              \
+  if (AXPlatformNodeBase::IsDestroyed()) \
     return UIA_E_ELEMENTNOTAVAILABLE;
-#define UIA_VALIDATE_CALL_1_ARG(arg)      \
-  if (!AXPlatformNodeBase::GetDelegate()) \
-    return UIA_E_ELEMENTNOTAVAILABLE;     \
-  if (!arg)                               \
-    return E_INVALIDARG;                  \
+#define UIA_VALIDATE_CALL_1_ARG(arg)     \
+  if (AXPlatformNodeBase::IsDestroyed()) \
+    return UIA_E_ELEMENTNOTAVAILABLE;    \
+  if (!arg)                              \
+    return E_INVALIDARG;                 \
   *arg = {};
 
 // A helper for tracing calls for functions implementing accessibility COM
@@ -357,8 +360,8 @@ class VariantVector;
 
 namespace ui {
 
+class AXFragmentRootWin;
 class AXPlatformNodeWin;
-class AXPlatformRelationWin;
 
 // A simple interface for a class that wants to be notified when Windows
 // accessibility APIs are used by a client, a strong indication that full
@@ -394,8 +397,8 @@ class COMPONENT_EXPORT(AX_PLATFORM)
   ~WinAccessibilityAPIUsageScopedUIAEventsNotifier();
 };
 
-class COMPONENT_EXPORT(AX_PLATFORM) __declspec(
-    uuid("26f5641a-246d-457b-a96d-07f3fae6acf2")) AXPlatformNodeWin
+class COMPONENT_EXPORT(AX_PLATFORM)
+    __declspec(uuid("26f5641a-246d-457b-a96d-07f3fae6acf2")) AXPlatformNodeWin
     : public SequenceAffineComObjectRoot,
       public IDispatchImpl<IAccessible2_4,
                            &IID_IAccessible2_4,
@@ -472,11 +475,6 @@ class COMPONENT_EXPORT(AX_PLATFORM) __declspec(
     COM_INTERFACE_ENTRY(IServiceProvider)
   END_COM_MAP()
 
-  ~AXPlatformNodeWin() override;
-
-  // Clear any AXPlatformRelationWin nodes owned by this node.
-  void ClearOwnRelations();
-
   // AXPlatformNode overrides.
   gfx::NativeViewAccessible GetNativeViewAccessible() override;
   void NotifyAccessibilityEvent(ax::mojom::Event event_type) override;
@@ -494,8 +492,10 @@ class COMPONENT_EXPORT(AX_PLATFORM) __declspec(
   // consumer.
   virtual void OnReferenced();
 
-  // Invoked when the instance is fully dereferenced. This generally means that
-  // an accessibility consumer has released its last reference to the instance.
+  // Invoked when the instance loses its last reference before being disposed.
+  // This generally means that an accessibility consumer has released its last
+  // reference to the instance. This method will not be called if external
+  // references are held when the instance is disposed.
   virtual void OnDereferenced();
 
   //
@@ -1202,6 +1202,9 @@ class COMPONENT_EXPORT(AX_PLATFORM) __declspec(
   // Clear the computed hypertext.
   void ResetComputedHypertext();
 
+  bool HasEventListenerForEvent(EVENTID event_id);
+  bool HasEventListenerForProperty(PROPERTYID property_id);
+
   // Convert a mojo event to an MSAA event. Exposed for testing.
   static std::optional<DWORD> MojoEventToMSAAEvent(ax::mojom::Event event);
 
@@ -1212,11 +1215,21 @@ class COMPONENT_EXPORT(AX_PLATFORM) __declspec(
   static std::optional<PROPERTYID> MojoEventToUIAProperty(
       ax::mojom::Event event);
 
+  // Returns
+  // 1. The AXPlatformNodeBase instance count (expected to equal the dormant +
+  //    live counts).
+  // 2. The number of dormant platform nodes.
+  // 3. The number of live platform nodes.
+  // 4. The number of ghost platform nodes.
+  // See the comments in ax_platform_node_win.cc for descriptions of 2-4.
+  static std::tuple<size_t, size_t, size_t, size_t> GetCountsForTesting();
+
  protected:
   AXPlatformNodeWin();
+  ~AXPlatformNodeWin() override;
 
   // AXPlatformNode overrides.
-  void Init(AXPlatformNodeDelegate* delegate) override;
+  void Init(AXPlatformNodeDelegate& delegate) override;
 
   // This is hard-coded; all products based on the Chromium engine will have the
   // same framework name, so that assistive technology can detect any
@@ -1253,9 +1266,6 @@ class COMPONENT_EXPORT(AX_PLATFORM) __declspec(
 
   // AXPlatformNodeBase overrides.
   void Dispose() override;
-
-  // Relationships between this node and other nodes.
-  std::vector<Microsoft::WRL::ComPtr<AXPlatformRelationWin>> relations_;
 
   // These protected methods are still used by BrowserAccessibilityComWin. At
   // some point post conversion, we can probably move these to be private
@@ -1310,6 +1320,8 @@ class COMPONENT_EXPORT(AX_PLATFORM) __declspec(
     LONG control_type;
     const wchar_t* aria_role;
   };
+
+  AXFragmentRootWin* GetAXFragmentRootWin();
 
   AXPlatformNodeWin* GetParentPlatformNodeWin() const;
 
@@ -1543,7 +1555,6 @@ class COMPONENT_EXPORT(AX_PLATFORM) __declspec(
 
   // Fires UIA text edit event about composition (active or committed)
   void FireUiaTextEditTextChangedEvent(
-      const gfx::Range& range,
       const std::wstring& active_composition_text,
       bool is_composition_committed);
 
@@ -1574,8 +1585,8 @@ class COMPONENT_EXPORT(AX_PLATFORM) __declspec(
   // Start and end offsets of an active composition
   gfx::Range active_composition_range_;
 
-  friend AXPlatformNode* AXPlatformNode::Create(
-      AXPlatformNodeDelegate* delegate);
+  friend AXPlatformNode::Pointer AXPlatformNode::Create(
+      AXPlatformNodeDelegate& delegate);
 };
 
 }  // namespace ui

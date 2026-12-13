@@ -4,7 +4,8 @@
 
 #include "chrome/browser/data_sharing/data_sharing_navigation_throttle.h"
 
-#include "chrome/browser/data_sharing/data_sharing_service_factory.h"
+#include "chrome/browser/collaboration/collaboration_service_factory.h"
+#include "chrome/browser/data_sharing/data_sharing_navigation_utils.h"
 #include "chrome/browser/profiles/profile.h"
 #include "components/data_sharing/public/features.h"
 #include "content/public/browser/navigation_handle.h"
@@ -12,12 +13,45 @@
 
 namespace data_sharing {
 
+namespace {
+bool ShouldHandleShareURLNavigation(
+    content::NavigationHandle* navigation_handle) {
+  if (!navigation_handle->IsInMainFrame()) {
+    return false;
+  }
+
+  // If this is a session or tab restore, don't intercept the
+  // navigation to avoid showing the dialog on each browser
+  // start.
+  if (navigation_handle->GetRestoreType() == content::RestoreType::kRestored) {
+    return false;
+  }
+
+  if (navigation_handle->IsRendererInitiated()) {
+    if (navigation_handle->HasUserGesture()) {
+      return true;
+    }
+
+    if (DataSharingNavigationUtils::GetInstance()->IsLastUserInteractionExpired(
+            navigation_handle->GetWebContents())) {
+      return false;
+    }
+
+    // Only allow redirect if the user interaction has not expired.
+    if (navigation_handle->GetRedirectChain().size() <= 1) {
+      return false;
+    }
+  }
+
+  return true;
+}
+}  // namespace
+
 // static
 std::unique_ptr<content::NavigationThrottle>
 DataSharingNavigationThrottle::MaybeCreateThrottleFor(
     content::NavigationHandle* handle) {
-  if (base::FeatureList::IsEnabled(
-          data_sharing::features::kDataSharingFeature)) {
+  if (features::IsDataSharingFunctionalityEnabled()) {
     return std::make_unique<DataSharingNavigationThrottle>(handle);
   }
   return nullptr;
@@ -42,7 +76,7 @@ const char* DataSharingNavigationThrottle::GetNameForLogging() {
 }
 
 void DataSharingNavigationThrottle::SetServiceForTesting(
-    DataSharingService* test_service) {
+    collaboration::CollaborationService* test_service) {
   test_service_ = test_service;
 }
 
@@ -53,19 +87,24 @@ DataSharingNavigationThrottle::CheckIfShouldIntercept() {
     return PROCEED;
   }
 
-  DataSharingService* data_sharing_service =
-      DataSharingServiceFactory::GetForProfile(Profile::FromBrowserContext(
-          navigation_handle()->GetWebContents()->GetBrowserContext()));
+  collaboration::CollaborationService* collaboration_service =
+      collaboration::CollaborationServiceFactory::GetForProfile(
+          Profile::FromBrowserContext(
+              navigation_handle()->GetWebContents()->GetBrowserContext()));
 
   if (test_service_) {
-    data_sharing_service = test_service_;
+    collaboration_service = test_service_;
   }
 
   const GURL& url = navigation_handle()->GetURL();
-  if (data_sharing_service &&
-      data_sharing_service->ShouldInterceptNavigationForShareURL(url)) {
-    data_sharing_service->HandleShareURLNavigationIntercepted(
-        url, /* context = */ nullptr);
+  if (collaboration_service &&
+      collaboration_service->ShouldInterceptNavigationForShareURL(url)) {
+    if (ShouldHandleShareURLNavigation(navigation_handle())) {
+      collaboration_service->HandleShareURLNavigationIntercepted(
+          url, /* context = */ nullptr,
+          collaboration::GetEntryPointFromPageTransition(
+              navigation_handle()->GetPageTransition()));
+    }
 
     // Close the tab if the url interception ends with an empty page.
     const GURL& last_committed_url =
@@ -75,6 +114,14 @@ DataSharingNavigationThrottle::CheckIfShouldIntercept() {
       navigation_handle()->GetWebContents()->ClosePage();
     }
     return CANCEL;
+  }
+
+  // Update interaction time to handle the case of client redirect.
+  if (navigation_handle()->IsInMainFrame() &&
+      (!navigation_handle()->IsRendererInitiated() ||
+       navigation_handle()->HasUserGesture())) {
+    DataSharingNavigationUtils::GetInstance()->UpdateLastUserInteractionTime(
+        web_contents);
   }
   return PROCEED;
 }

@@ -38,6 +38,8 @@ import org.chromium.chrome.browser.tab.TabLaunchType;
 import org.chromium.chrome.browser.tab.TabParentIntent;
 import org.chromium.chrome.browser.tab.TabResolver;
 import org.chromium.chrome.browser.tab.TabState;
+import org.chromium.chrome.browser.tabmodel.TabCreator.NeedsTabModel;
+import org.chromium.chrome.browser.tabmodel.TabCreator.NeedsTabModelOrderController;
 import org.chromium.components.embedder_support.util.UrlConstants;
 import org.chromium.components.url_formatter.UrlFormatter;
 import org.chromium.content_public.browser.LoadUrlParams;
@@ -48,19 +50,20 @@ import org.chromium.ui.base.WindowAndroid;
 import org.chromium.url.GURL;
 
 /** This class creates various kinds of new tabs and adds them to the right {@link TabModel}. */
-public class ChromeTabCreator extends TabCreator {
+public class ChromeTabCreator extends TabCreator
+        implements NeedsTabModel, NeedsTabModelOrderController {
     private final Activity mActivity;
+    private final WindowAndroid mNativeWindow;
+    private final Supplier<TabDelegateFactory> mTabDelegateFactorySupplier;
     private final OneshotSupplier<ProfileProvider> mProfileProviderSupplier;
     private final boolean mIncognito;
-
-    private WindowAndroid mNativeWindow;
-    private TabModel mTabModel;
-    private TabModelOrderController mOrderController;
-    private Supplier<TabDelegateFactory> mTabDelegateFactorySupplier;
     private final AsyncTabParamsManager mAsyncTabParamsManager;
     private final Supplier<TabModelSelector> mTabModelSelectorSupplier;
     private final Supplier<CompositorViewHolder> mCompositorViewHolderSupplier;
-    @Nullable private final DseNewTabUrlManager mDseNewTabUrlManager;
+    private final @Nullable DseNewTabUrlManager mDseNewTabUrlManager;
+
+    private TabModel mTabModel;
+    private TabModelOrderController mOrderController;
 
     public ChromeTabCreator(
             Activity activity,
@@ -113,6 +116,8 @@ public class ChromeTabCreator extends TabCreator {
                 return "NewIncognitoTab";
             case TabLaunchType.FROM_STARTUP:
                 return "Startup";
+            case TabLaunchType.FROM_START_SURFACE:
+                return "StartSurface";
             case TabLaunchType.FROM_TAB_GROUP_UI:
                 return "TabGroupUI";
             case TabLaunchType.FROM_LONGPRESS_BACKGROUND_IN_GROUP:
@@ -139,6 +144,10 @@ public class ChromeTabCreator extends TabCreator {
                 return "RecentTabsForeground";
             case TabLaunchType.FROM_COLLABORATION_BACKGROUND_IN_GROUP:
                 return "CollaborationBackgroundInGroup";
+            case TabLaunchType.FROM_BOOKMARK_BAR_BACKGROUND:
+                return "BookmarkBarBackground";
+            case TabLaunchType.FROM_REPARENTING_BACKGROUND:
+                return "ReparentingBackground";
             default:
                 assert false : "Unexpected serialization of tabLaunchType: " + tabLaunchType;
                 return "TypeUnknown";
@@ -294,10 +303,17 @@ public class ChromeTabCreator extends TabCreator {
             Tab tab;
             @TabCreationState int creationState = TabCreationState.LIVE_IN_FOREGROUND;
             if (asyncParams != null && asyncParams.getTabToReparent() != null) {
-                type = TabLaunchType.FROM_REPARENTING;
-
                 TabReparentingParams params = (TabReparentingParams) asyncParams;
                 tab = params.getTabToReparent();
+
+                @Nullable
+                TabGroupMetadata tabGroupMetadata = IntentHandler.getTabGroupMetadata(intent);
+                if (tabGroupMetadata != null && tabGroupMetadata.selectedTabId != tab.getId()) {
+                    type = TabLaunchType.FROM_REPARENTING_BACKGROUND;
+                } else {
+                    type = TabLaunchType.FROM_REPARENTING;
+                }
+
                 ReparentingTask.from(tab)
                         .finish(
                                 ReparentingDelegateFactory.createReparentingTaskDelegate(
@@ -308,7 +324,7 @@ public class ChromeTabCreator extends TabCreator {
             } else if (asyncParams != null && asyncParams.getWebContents() != null) {
                 openInForeground = true;
                 WebContents webContents = asyncParams.getWebContents();
-                // A WebContents was passed through the Intent.  Create a new Tab to hold it.
+                // A WebContents was passed through the Intent. Create a new Tab to hold it.
                 Intent parentIntent =
                         IntentUtils.safeGetParcelableExtra(
                                 intent, IntentHandler.EXTRA_PARENT_INTENT);
@@ -359,7 +375,9 @@ public class ChromeTabCreator extends TabCreator {
                 // foreground and for high-end devices.
                 TraceEvent.end("ChromeTabCreator.loadUrlWithSpareTab");
 
-                tab = WarmupManager.getInstance().takeSpareTab(getProfile(), type);
+                tab =
+                        WarmupManager.getInstance()
+                                .takeSpareTab(getProfile(), !openInForeground, type);
                 assert tab != null;
 
                 // Reparent the tab to its parent, updating the DelegateFactory and NativeWindow.
@@ -371,11 +389,10 @@ public class ChromeTabCreator extends TabCreator {
                                         mNativeWindow,
                                         createDefaultTabDelegateFactory()),
                                 null);
-                // Set tab to visible before loading the url. This will ensure metrics are recorded
-                // correctly with spare tab.
-                if (openInForeground) {
-                    tab.getWebContents().updateWebContentsVisibility(Visibility.VISIBLE);
-                }
+                RedirectHandlerTabHelper.updateIntentInTab(tab, intent);
+                // Makes WebContents visible before loading the URL to record metrics for SpareTab
+                // (Ref: https://crbug.com/40266649).
+                tab.getWebContents().updateWebContentsVisibility(Visibility.VISIBLE);
                 tab.loadUrl(loadUrlParams);
                 TraceEvent.end("ChromeTabCreator.loadUrlWithSpareTab");
             } else {
@@ -388,13 +405,9 @@ public class ChromeTabCreator extends TabCreator {
                                 .setDelegateFactory(delegateFactory)
                                 .setInitiallyHidden(!openInForeground)
                                 .build();
+                RedirectHandlerTabHelper.updateIntentInTab(tab, intent);
                 tab.loadUrl(loadUrlParams);
                 TraceEvent.end("ChromeTabCreator.loadUrl");
-            }
-            // When tab reparenting the |intent| is the reparenting intent, not the intent that
-            // created the tab.
-            if (type != TabLaunchType.FROM_REPARENTING) {
-                RedirectHandlerTabHelper.updateIntentInTab(tab, intent);
             }
             if (intent != null && intent.hasExtra(ServiceTabLauncher.LAUNCH_REQUEST_ID_EXTRA)) {
                 ServiceTabLauncher.onWebContentsForRequestAvailable(
@@ -411,13 +424,17 @@ public class ChromeTabCreator extends TabCreator {
     }
 
     @Override
-    public boolean createTabWithWebContents(
-            @Nullable Tab parent, WebContents webContents, @TabLaunchType int type, GURL url) {
+    public Tab createTabWithWebContents(
+            @Nullable Tab parent,
+            WebContents webContents,
+            @TabLaunchType int type,
+            GURL url,
+            boolean addTabToModel) {
         assert webContents != null;
 
-        // The parent tab was already closed.  Do not open child tabs.
+        // The parent tab was already closed. Do not open child tabs.
         int parentId = parent != null ? parent.getId() : Tab.INVALID_TAB_ID;
-        if (mTabModel.isClosurePending(parentId)) return false;
+        if (mTabModel.isClosurePending(parentId)) return null;
 
         // Measure tab creation duration for different launch types to understand tab creation
         // performance using an existing WebContents.
@@ -436,7 +453,7 @@ public class ChromeTabCreator extends TabCreator {
             TabDelegateFactory delegateFactory =
                     parent == null ? createDefaultTabDelegateFactory() : null;
             Tab tab;
-            @TabCreationState int creationState = 0;
+            @TabCreationState int creationState;
             if (webContents.getMainFrame() == null
                     || !webContents.getMainFrame().isRenderFrameLive()) {
                 // The webContents may not have a renderer. Treat it as FROZEN_FOR_LAZY_LOAD
@@ -466,8 +483,8 @@ public class ChromeTabCreator extends TabCreator {
                                 ? TabCreationState.LIVE_IN_FOREGROUND
                                 : TabCreationState.LIVE_IN_BACKGROUND;
             }
-            mTabModel.addTab(tab, position, type, creationState);
-            return true;
+            if (addTabToModel) mTabModel.addTab(tab, position, type, creationState);
+            return tab;
         }
     }
 
@@ -549,7 +566,11 @@ public class ChromeTabCreator extends TabCreator {
                                 i,
                                 intent);
                 TabAssociatedApp.from(newTab).setAppId(appId);
-                mTabModel.closeTabs(TabClosureParams.closeTab(tab).allowUndo(false).build());
+                mTabModel
+                        .getTabRemover()
+                        .closeTabs(
+                                TabClosureParams.closeTab(tab).allowUndo(false).build(),
+                                /* allowDialog= */ false);
                 return newTab;
             }
         }
@@ -657,8 +678,10 @@ public class ChromeTabCreator extends TabCreator {
                 break;
             case TabLaunchType.FROM_LONGPRESS_BACKGROUND:
             case TabLaunchType.FROM_LONGPRESS_BACKGROUND_IN_GROUP:
+            case TabLaunchType.FROM_COLLABORATION_BACKGROUND_IN_GROUP:
             case TabLaunchType.FROM_RECENT_TABS:
             case TabLaunchType.FROM_RECENT_TABS_FOREGROUND:
+            case TabLaunchType.FROM_BOOKMARK_BAR_BACKGROUND:
                 // On low end devices tabs are backgrounded in a frozen state, so we set the
                 // transition type to RELOAD to avoid handling intents when the tab is foregrounded.
                 // (https://crbug.com/758027)
@@ -673,20 +696,18 @@ public class ChromeTabCreator extends TabCreator {
         return IntentHandler.getTransitionTypeFromIntent(intent, transition);
     }
 
-    /**
-     * Sets the tab model and tab content manager to use.
-     * @param model           The new {@link TabModel} to use.
-     * @param orderController The controller for determining the order of tabs.
-     */
-    public void setTabModel(TabModel model, TabModelOrderController orderController) {
-        mTabModel = model;
-        mOrderController = orderController;
+    @Override
+    public void setTabModel(TabModel tabModel) {
+        mTabModel = tabModel;
     }
 
-    /**
-     * @return The default tab delegate factory to be used if creating new tabs w/o parents.
-     */
-    public TabDelegateFactory createDefaultTabDelegateFactory() {
+    @Override
+    public void setTabModelOrderController(TabModelOrderController tabModelOrderController) {
+        mOrderController = tabModelOrderController;
+    }
+
+    /** Returns the default tab delegate factory to be used if creating new tabs w/o parents. */
+    private @Nullable TabDelegateFactory createDefaultTabDelegateFactory() {
         return mTabDelegateFactorySupplier != null ? mTabDelegateFactorySupplier.get() : null;
     }
 }

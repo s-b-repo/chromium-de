@@ -22,8 +22,6 @@
 // recently added passkey.
 static constexpr base::TimeDelta kRecentlyAddedDelay = base::Seconds(5);
 
-BROWSER_USER_DATA_KEY_IMPL(CredentialProviderBrowserAgent)
-
 CredentialProviderBrowserAgent::CredentialProviderBrowserAgent(Browser* browser)
     : browser_(browser),
       model_(IOSPasskeyModelFactory::GetForProfile(
@@ -38,9 +36,13 @@ CredentialProviderBrowserAgent::CredentialProviderBrowserAgent(Browser* browser)
 
 CredentialProviderBrowserAgent::~CredentialProviderBrowserAgent() = default;
 
+void CredentialProviderBrowserAgent::SetInfobarAllowed(bool allowed) {
+  infobar_allowed_ = allowed;
+}
+
 void CredentialProviderBrowserAgent::DisplayInfoBar(
     const sync_pb::WebauthnCredentialSpecifics& passkey) {
-  if (!browser_) {
+  if (!browser_ || !infobar_allowed_) {
     return;
   }
 

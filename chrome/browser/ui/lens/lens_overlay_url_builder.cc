@@ -4,12 +4,16 @@
 
 #include "chrome/browser/ui/lens/lens_overlay_url_builder.h"
 
+#include <string>
+
 #include "base/base64url.h"
+#include "base/notreached.h"
 #include "base/strings/escape.h"
 #include "chrome/browser/browser_process.h"
 #include "components/language/core/common/language_util.h"
 #include "components/lens/lens_features.h"
 #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
+#include "net/base/url_search_params.h"
 #include "net/base/url_util.h"
 #include "third_party/lens_server_proto/lens_overlay_knowledge_intent_query.pb.h"
 #include "third_party/lens_server_proto/lens_overlay_knowledge_query.pb.h"
@@ -27,7 +31,7 @@ namespace {
 inline constexpr char kTextQueryParameterKey[] = "q";
 
 // Query parameter for denoting a search companion request.
-inline constexpr char kSearchCompanionParameterKey[] = "gsc";
+inline constexpr char kChromeSidePanelParameterKey[] = "gsc";
 
 // Query parameter for the search session id.
 inline constexpr char kSearchSessionIdParameterKey[] = "gsessionid";
@@ -35,11 +39,20 @@ inline constexpr char kSearchSessionIdParameterKey[] = "gsessionid";
 // Query parameter for the request id.
 inline constexpr char kRequestIdParameterKey[] = "vsrid";
 
+// The url query param key for visual input type, used for contextual queries.
+inline constexpr char kVisualInputTypeQueryParameterKey[] = "vit";
+
 // Query parameter for the mode.
 inline constexpr char kModeParameterKey[] = "udm";
+
+// Query parameter for the toolbelt mode.
+inline constexpr char kToolbeltModeParameterKey[] = "tbm";
+
 // Query parameter values for the mode.
+inline constexpr char kShoppingModeParameterValue[] = "28";
 inline constexpr char kUnimodalModeParameterValue[] = "26";
 inline constexpr char kMultimodalModeParameterValue[] = "24";
+inline constexpr char kMGTModeParameterValue[] = "50";
 
 // Query parameter for the language code.
 inline constexpr char kLanguageCodeParameterKey[] = "hl";
@@ -78,7 +91,8 @@ inline constexpr char kSecActQueryParamKey[] = "sec_act";
 // The list of query parameters to ignore when comparing search URLs.
 inline constexpr std::string kIgnoredSearchUrlQueryParameters[] = {
     kViewportWidthQueryParamKey, kViewportHeightQueryParamKey,
-    kXSRFTokenQueryParamKey, kSecActQueryParamKey};
+    kXSRFTokenQueryParamKey,     kSecActQueryParamKey,
+    kModeParameterKey,           kToolbeltModeParameterKey};
 
 // Query parameter for dark mode.
 inline constexpr char kDarkModeParameterKey[] = "cs";
@@ -89,11 +103,25 @@ inline constexpr char kDarkModeParameterDarkValue[] = "1";
 inline constexpr char kLensFootprintParameterKey[] = "lns_fp";
 inline constexpr char kLensFootprintParameterValue[] = "1";
 
+// Query parameter for the lens surface.
+inline constexpr char kLensSurfaceParameterKey[] = "lns_surface";
+inline constexpr char kLensSurfaceParameterLensOverlayValue[] = "42";
+
 // Url path for redirects from the results base URL.
 inline constexpr char kUrlRedirectPath[] = "/url";
 
 // Query parameter for the URL to redirect to.
 inline constexpr char kUrlQueryParameterKey[] = "url";
+
+// Query parameters to send to translate API for getting supported translate
+// languages.
+inline constexpr char kCountryQueryParameter[] = "country";
+inline constexpr char kDisplayLanguageQueryParameter[] = "display_language";
+inline constexpr char kClientIdQueryParameter[] = "client";
+
+// Query parameter value for client ID sent to translate API for getting
+// supported translate languages.
+inline constexpr char kClientIdQueryParameterValue[] = "lens-overlay";
 
 // Appends the url params from the map to the url.
 GURL AppendUrlParamsFromMap(
@@ -105,6 +133,25 @@ GURL AppendUrlParamsFromMap(
         url_with_params, param.first, param.second);
   }
   return url_with_params;
+}
+
+std::string CompressAndEncode(const std::string& serialized_proto) {
+  std::string compressed_proto;
+  compression::GzipCompress(serialized_proto, &compressed_proto);
+  std::string stickiness_signal_value;
+  base::Base64UrlEncode(compressed_proto,
+                        base::Base64UrlEncodePolicy::OMIT_PADDING,
+                        &stickiness_signal_value);
+  return stickiness_signal_value;
+}
+
+std::string GetURLRefWithoutTextFragment(const GURL& url) {
+  std::string url_ref = url.ref();
+  auto fragment_start = url_ref.find_first_of(":~:");
+  if (fragment_start != std::string::npos) {
+    url_ref.resize(fragment_start);
+  }
+  return url_ref;
 }
 
 }  // namespace
@@ -128,21 +175,28 @@ void AppendTranslateParamsToMap(std::map<std::string, std::string>& params,
 
   std::string serialized_proto;
   stickiness_signals.SerializeToString(&serialized_proto);
-  std::string compressed_proto;
-  compression::GzipCompress(serialized_proto, &compressed_proto);
-  std::string stickiness_signal_value;
-  base::Base64UrlEncode(compressed_proto,
-                        base::Base64UrlEncodePolicy::OMIT_PADDING,
-                        &stickiness_signal_value);
+  params[kSrpStickinessSignalKey] = CompressAndEncode(serialized_proto);
+}
 
-  params[kSrpStickinessSignalKey] = stickiness_signal_value;
+void AppendStickinessSignalForFormula(
+    std::map<std::string, std::string>& params,
+    const std::string& formula) {
+  lens::StickinessSignals stickiness_signals;
+  stickiness_signals.set_id_namespace(lens::StickinessSignals::EDUCATION_INPUT);
+  stickiness_signals.mutable_education_input_extension()
+      ->mutable_math_solver_query()
+      ->set_math_input_equation(formula);
+
+  std::string serialized_proto;
+  stickiness_signals.SerializeToString(&serialized_proto);
+  params[kSrpStickinessSignalKey] = CompressAndEncode(serialized_proto);
 }
 
 GURL AppendCommonSearchParametersToURL(const GURL& url_to_modify,
                                        bool use_dark_mode) {
   GURL new_url = url_to_modify;
   new_url = net::AppendOrReplaceQueryParameter(
-      new_url, kSearchCompanionParameterKey,
+      new_url, kChromeSidePanelParameterKey,
       lens::features::GetLensOverlayGscQueryParamValue());
   new_url = net::AppendOrReplaceQueryParameter(
       new_url, kLanguageCodeParameterKey,
@@ -196,6 +250,10 @@ GURL AppendInvocationSourceParamToURL(
     case lens::LensOverlayInvocationSource::kOmnibox:
       param_value = kInvocationSourceOmniboxIcon;
       break;
+    case lens::LensOverlayInvocationSource::kLVFShutterButton:
+    case lens::LensOverlayInvocationSource::kLVFGallery:
+    case lens::LensOverlayInvocationSource::kContextMenu:
+      NOTREACHED() << "Invocation source not supported.";
   }
   return net::AppendOrReplaceQueryParameter(
       url_to_modify, kInvocationSourceParameterKey, param_value);
@@ -231,6 +289,11 @@ GURL BuildTextOnlySearchURL(
     url_with_query_params = net::AppendOrReplaceQueryParameter(
         url_with_query_params, kLensModeParameterKey,
         kLensModeParameterTextValue);
+    if (lens::features::IsUpdatedClientContextEnabled()) {
+      url_with_query_params = net::AppendOrReplaceQueryParameter(
+          url_with_query_params, kLensSurfaceParameterKey,
+          kLensSurfaceParameterLensOverlayValue);
+    }
   }
   url_with_query_params =
       AppendCommonSearchParametersToURL(url_with_query_params, use_dark_mode);
@@ -277,6 +340,11 @@ GURL BuildLensSearchURL(
   url_with_query_params = net::AppendOrReplaceQueryParameter(
       url_with_query_params, kLensFootprintParameterKey,
       kLensFootprintParameterValue);
+  if (lens::features::IsUpdatedClientContextEnabled()) {
+    url_with_query_params = net::AppendOrReplaceQueryParameter(
+        url_with_query_params, kLensSurfaceParameterKey,
+        kLensSurfaceParameterLensOverlayValue);
+  }
 
   // The search url should use the search session id from the cluster info.
   url_with_query_params = net::AppendOrReplaceQueryParameter(
@@ -312,10 +380,36 @@ const std::string GetLensModeParameterValue(const GURL& url) {
   return param_value;
 }
 
+bool AreSearchUrlsEquivalent(const GURL& a, const GURL& b) {
+  // Check urls without query and reference (fragment) for equality first.
+  GURL::Replacements replacements;
+  replacements.ClearRef();
+  replacements.ClearQuery();
+  if (a.ReplaceComponents(replacements) != b.ReplaceComponents(replacements)) {
+    return false;
+  }
+
+  // Now, compare each query param individually to ensure equivalence. Remove
+  // params that should not contribute to differing search results.
+  net::UrlSearchParams a_search_params(
+      lens::RemoveIgnoredSearchURLParameters(a));
+  net::UrlSearchParams b_search_params(
+      lens::RemoveIgnoredSearchURLParameters(b));
+
+  // Sort params so they are in the same order during comparison.
+  a_search_params.Sort();
+  b_search_params.Sort();
+
+  // Check Search Params for equality
+  // All search params, in order, need to have the same keys and the same
+  // values.
+  return a_search_params.params() == b_search_params.params();
+}
+
 bool HasCommonSearchQueryParameters(const GURL& url) {
   // Needed to prevent memory leaks even though we do not use the output.
   std::string temp_output_string;
-  return net::GetValueForKeyInQuery(url, kSearchCompanionParameterKey,
+  return net::GetValueForKeyInQuery(url, kChromeSidePanelParameterKey,
                                     &temp_output_string) &&
          net::GetValueForKeyInQuery(url, kLanguageCodeParameterKey,
                                     &temp_output_string) &&
@@ -330,6 +424,16 @@ bool IsValidSearchResultsUrl(const GURL& url) {
          net::registry_controlled_domains::SameDomainOrHost(
              results_url, url,
              net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES);
+}
+
+bool ShouldOpenSearchURLInNewTab(const GURL& url) {
+  std::string param_value;
+  net::GetValueForKeyInQuery(url, kModeParameterKey, &param_value);
+  const bool is_shopping_mode = param_value == kShoppingModeParameterValue;
+  const bool is_mgt_mode = param_value == kMGTModeParameterValue;
+  return IsValidSearchResultsUrl(url) &&
+         (is_shopping_mode ||
+          (is_mgt_mode && !lens::features::ShouldShowMGTInSidePanel()));
 }
 
 GURL GetSearchResultsUrlFromRedirectUrl(const GURL& url) {
@@ -371,11 +475,57 @@ GURL RemoveIgnoredSearchURLParameters(const GURL& url) {
   return processed_url;
 }
 
+GURL RemoveSidePanelURLParameters(const GURL& url) {
+  GURL processed_url = url;
+  processed_url = net::AppendOrReplaceQueryParameter(
+      processed_url, kChromeSidePanelParameterKey, std::nullopt);
+  return processed_url;
+}
+
+GURL GetSidePanelNewTabUrl(const GURL& side_panel_url, std::string vsrid) {
+  if (side_panel_url.is_empty()) {
+    return GURL();
+  }
+  // Disable open in new tab for contextual queries.
+  std::string param_value;
+  net::GetValueForKeyInQuery(side_panel_url, kVisualInputTypeQueryParameterKey,
+                             &param_value);
+  if (!param_value.empty()) {
+    return GURL();
+  }
+
+  // Each new tab needs its own unique vsrid.
+  return net::AppendOrReplaceQueryParameter(side_panel_url,
+                                            kRequestIdParameterKey, vsrid);
+}
+
+GURL BuildTranslateLanguagesURL(std::string country, std::string language) {
+  GURL url = GURL(lens::features::GetLensOverlayTranslateEndpointURL());
+  url =
+      net::AppendOrReplaceQueryParameter(url, kCountryQueryParameter, country);
+  url = net::AppendOrReplaceQueryParameter(url, kDisplayLanguageQueryParameter,
+                                           language);
+  url = net::AppendOrReplaceQueryParameter(url, kClientIdQueryParameter,
+                                           kClientIdQueryParameterValue);
+  return url;
+}
+
 bool IsLensTextSelectionType(
     lens::LensOverlaySelectionType lens_selection_type) {
   return lens_selection_type == lens::SELECT_TEXT_HIGHLIGHT ||
          lens_selection_type == lens::SELECT_TRANSLATED_TEXT ||
-         lens_selection_type == lens::TRANSLATE_CHIP;
+         lens_selection_type == lens::TRANSLATE_CHIP ||
+         lens_selection_type == lens::SYMBOLIC_MATH_OBJECT;
+}
+
+bool URLsMatchWithoutTextFragment(const GURL& first_url,
+                                  const GURL& second_url) {
+  return first_url.scheme() == second_url.scheme() &&
+         first_url.host() == second_url.host() &&
+         first_url.path() == second_url.path() &&
+         first_url.query() == second_url.query() &&
+         GetURLRefWithoutTextFragment(first_url) ==
+             GetURLRefWithoutTextFragment(second_url);
 }
 
 }  // namespace lens

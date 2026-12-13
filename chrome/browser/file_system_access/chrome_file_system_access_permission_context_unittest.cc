@@ -53,6 +53,7 @@
 #include "url/origin.h"
 
 #if BUILDFLAG(IS_ANDROID)
+#include "base/android/build_info.h"
 #include "base/android/path_utils.h"
 #else
 #include "chrome/browser/permissions/one_time_permissions_tracker_observer.h"
@@ -406,7 +407,7 @@ class ChromeFileSystemAccessPermissionContextTest : public testing::Test {
     histograms.ExpectBucketCount(
         permissions::PermissionUmaUtil::GetOneTimePermissionEventHistogram(
             ContentSettingsType::FILE_SYSTEM_WRITE_GUARD),
-        static_cast<base::HistogramBase::Sample>(
+        static_cast<base::HistogramBase::Sample32>(
             permissions::OneTimePermissionEvent::EXPIRED_IN_BACKGROUND),
         1);
     EXPECT_EQ(grant1->GetStatus(), PermissionStatus::ASK);
@@ -448,7 +449,10 @@ class ChromeFileSystemAccessPermissionContextTest : public testing::Test {
   WebContents* web_contents() { return web_contents_.get(); }
 
   int process_id() {
-    return web_contents()->GetPrimaryMainFrame()->GetProcess()->GetID();
+    return web_contents()
+        ->GetPrimaryMainFrame()
+        ->GetProcess()
+        ->GetDeprecatedID();
   }
 
   content::GlobalRenderFrameHostId frame_id() {
@@ -496,9 +500,6 @@ class ChromeFileSystemAccessPermissionContextTest : public testing::Test {
   std::unique_ptr<TestingProfile> profile_;
   std::unique_ptr<WebContents> web_contents_;
   base::test::ScopedFeatureList scoped_feature_list_;
-#if BUILDFLAG(IS_CHROMEOS_LACROS)
-  web_app::test::ScopedSkipMainProfileCheck skip_main_profile_check_;
-#endif
 };
 
 class ChromeFileSystemAccessPermissionContextNoPersistenceTest
@@ -857,6 +858,27 @@ TEST_F(ChromeFileSystemAccessPermissionContextTest,
                 HandleType::kDirectory, UserAction::kOpen),
             SensitiveDirectoryResult::kAbort);
 }
+
+TEST_F(ChromeFileSystemAccessPermissionContextTest,
+       ConfirmSensitiveEntryAccess_BlockAllChildren_OuterBundlePath) {
+  // OuterBundlePath should be blocked.
+  base::FilePath outer_bundle_path = temp_dir_.GetPath();
+  ASSERT_FALSE(outer_bundle_path.empty());
+  base::ScopedPathOverride bundle_override(chrome::DIR_OUTER_BUNDLE,
+                                           outer_bundle_path, true, true);
+
+  EXPECT_EQ(ConfirmSensitiveEntryAccessSync(
+                permission_context(), PathInfo(outer_bundle_path),
+                HandleType::kDirectory, UserAction::kOpen),
+            SensitiveDirectoryResult::kAbort);
+
+  // Paths within the current application bundle should be blocked.
+  EXPECT_EQ(ConfirmSensitiveEntryAccessSync(
+                permission_context(),
+                PathInfo(outer_bundle_path.AppendASCII("test_folder")),
+                HandleType::kDirectory, UserAction::kOpen),
+            SensitiveDirectoryResult::kAbort);
+}
 #endif  // BUILDFLAG(IS_MAC)
 
 #if BUILDFLAG(IS_WIN)
@@ -929,15 +951,18 @@ TEST_F(ChromeFileSystemAccessPermissionContextTest,
 #if BUILDFLAG(IS_ANDROID)
 TEST_F(ChromeFileSystemAccessPermissionContextTest,
        ConfirmSensitiveEntryAccess_ContentUri) {
-  // This test runs under org.chromium.native_test.
   // Content-URI with an authority which matches the package name should fail.
   EXPECT_TRUE(IsOpenAbort(
       base::FilePath(
-          "content://org.chromium.native_test.fileprovider/cache/dir"),
+          base::StrCat({"content://",
+                        base::android::BuildInfo::GetInstance()->package_name(),
+                        ".fileprovider/cache/dir"})),
       HandleType::kDirectory));
   EXPECT_TRUE(IsOpenAbort(
       base::FilePath(
-          "content://org.chromium.native_test.fileprovider/cache/file"),
+          base::StrCat({"content://",
+                        base::android::BuildInfo::GetInstance()->package_name(),
+                        ".fileprovider/cache/file"})),
       HandleType::kFile));
 
   EXPECT_TRUE(IsOpenAllowed(base::FilePath("content://authority/dir"),

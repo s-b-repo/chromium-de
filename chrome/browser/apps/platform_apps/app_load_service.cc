@@ -59,12 +59,10 @@ void AppLoadService::RestartApplicationIfRunning(
 bool AppLoadService::LoadAndLaunch(const base::FilePath& extension_path,
                                    const base::CommandLine& command_line,
                                    const base::FilePath& current_dir) {
-  extensions::ExtensionService* extension_service =
-      ExtensionSystem::Get(context_)->extension_service();
   std::string extension_id;
-  if (!extensions::UnpackedInstaller::Create(extension_service)
-           ->LoadFromCommandLine(base::FilePath(extension_path), &extension_id,
-                                 true /* only_allow_apps */)) {
+  if (!extensions::UnpackedInstaller::Create(context_)->LoadFromCommandLine(
+          base::FilePath(extension_path), &extension_id,
+          true /* only_allow_apps */)) {
     return false;
   }
 
@@ -77,12 +75,10 @@ bool AppLoadService::LoadAndLaunch(const base::FilePath& extension_path,
 }
 
 bool AppLoadService::Load(const base::FilePath& extension_path) {
-  extensions::ExtensionService* extension_service =
-      ExtensionSystem::Get(context_)->extension_service();
   std::string extension_id;
-  return extensions::UnpackedInstaller::Create(extension_service)
-      ->LoadFromCommandLine(base::FilePath(extension_path), &extension_id,
-                            true /* only_allow_apps */);
+  return extensions::UnpackedInstaller::Create(context_)->LoadFromCommandLine(
+      base::FilePath(extension_path), &extension_id,
+      true /* only_allow_apps */);
 }
 
 // static
@@ -115,7 +111,7 @@ void AppLoadService::OnExtensionHostCompletedFirstLoad(
           extensions::AppLaunchSource::kSourceLoadAndLaunch);
       break;
     default:
-      NOTREACHED_IN_MIGRATION();
+      NOTREACHED();
   }
 
   post_reload_actions_.erase(it);
@@ -142,8 +138,8 @@ bool AppLoadService::WasUnloadedForReload(
     const extensions::UnloadedExtensionReason reason) {
   if (reason == extensions::UnloadedExtensionReason::DISABLE) {
     ExtensionPrefs* prefs = ExtensionPrefs::Get(context_);
-    return (prefs->GetDisableReasons(extension_id) &
-            extensions::disable_reason::DISABLE_RELOAD) != 0;
+    return prefs->HasDisableReason(extension_id,
+                                   extensions::disable_reason::DISABLE_RELOAD);
   }
   return false;
 }

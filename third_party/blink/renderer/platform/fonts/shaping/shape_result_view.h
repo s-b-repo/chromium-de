@@ -116,10 +116,7 @@ class PLATFORM_EXPORT ShapeResultView final
   ShapeResultView& operator=(const ShapeResultView&) = delete;
   ~ShapeResultView() = default;
 
-  void Trace(Visitor* visitor) const {
-    visitor->Trace(parts_);
-    visitor->Trace(primary_font_);
-  }
+  void Trace(Visitor* visitor) const { visitor->Trace(parts_); }
 
   ShapeResult* CreateShapeResult() const;
 
@@ -160,7 +157,6 @@ class PLATFORM_EXPORT ShapeResultView final
   // bounds.
   gfx::RectF ComputeInkBounds() const;
 
-  const SimpleFontData* PrimaryFont() const { return primary_font_.Get(); }
   void GetRunFontData(HeapVector<ShapeResult::RunFontData>*) const;
 
   void ExpandRangeToIncludePartialGlyphs(unsigned* from, unsigned* to) const;
@@ -169,7 +165,7 @@ class PLATFORM_EXPORT ShapeResultView final
     DISALLOW_NEW();
 
    public:
-    RunInfoPart(const ShapeResult::RunInfo* run,
+    RunInfoPart(const ShapeResultRun* run,
                 GlyphDataRange range,
                 unsigned start_index,
                 unsigned offset,
@@ -179,8 +175,8 @@ class PLATFORM_EXPORT ShapeResultView final
     PLATFORM_EXPORT void Trace(Visitor*) const;
 
     using const_iterator = const HarfBuzzRunGlyphData*;
-    const_iterator begin() const { return range_.begin; }
-    const_iterator end() const { return range_.end; }
+    const_iterator begin() const { return range_.begin(); }
+    const_iterator end() const { return range_.end(); }
     using const_reverse_iterator = std::reverse_iterator<const_iterator>;
     const_reverse_iterator rbegin() const {
       return const_reverse_iterator(end());
@@ -189,14 +185,14 @@ class PLATFORM_EXPORT ShapeResultView final
       return const_reverse_iterator(begin());
     }
     const HarfBuzzRunGlyphData& GlyphAt(unsigned index) const {
-      return *(range_.begin + index);
+      return *(range_.begin() + index);
     }
     template <bool has_non_zero_glyph_offsets>
     GlyphOffsetArray::iterator<has_non_zero_glyph_offsets> GetGlyphOffsets()
         const {
       return GlyphOffsetArray::iterator<has_non_zero_glyph_offsets>(range_);
     }
-    bool HasGlyphOffsets() const { return range_.offsets; }
+    bool HasGlyphOffsets() const { return range_.HasOffsets(); }
     // The end character index of |this| without considering offsets in
     // |ShapeResultView|. This is analogous to:
     //   GlyphAt(IsRtl() ? -1 : NumGlyphs()).character_index
@@ -212,7 +208,7 @@ class PLATFORM_EXPORT ShapeResultView final
     unsigned PreviousSafeToBreakOffset(unsigned offset) const;
 
     // Common signatures with RunInfo, to templatize algorithms.
-    const ShapeResult::RunInfo* GetRunInfo() const { return run_.Get(); }
+    const ShapeResultRun* GetRunInfo() const { return run_.Get(); }
     const GlyphDataRange& GetGlyphDataRange() const { return range_; }
     GlyphDataRange FindGlyphDataRange(unsigned start_character_index,
                                       unsigned end_character_index) const;
@@ -259,7 +255,7 @@ class PLATFORM_EXPORT ShapeResultView final
       return {{part_start, part_end}};
     }
 
-    Member<const ShapeResult::RunInfo> run_;
+    Member<const ShapeResultRun> run_;
     GlyphDataRange range_;
 
     // Start index for partial run, adjusted to ensure that runs are continuous.
@@ -288,13 +284,23 @@ class PLATFORM_EXPORT ShapeResultView final
                             float run_advance,
                             gfx::RectF* ink_bounds) const;
 
+  template <bool is_horizontal_run, bool has_glyph_offsets>
+  void ComputePartInkBoundsScalar(const ShapeResultView::RunInfoPart&,
+                                  float run_advance,
+                                  gfx::RectF* ink_bounds) const;
+#if defined(USE_SIMD_FOR_COMPUTING_GLYPH_BOUNDS)
+  template <bool is_horizontal_run, bool has_non_zero_glyph_offsets>
+  void ComputePartInkBoundsVectorized(const ShapeResultView::RunInfoPart&,
+                                      float run_advance,
+                                      gfx::RectF* ink_bounds) const;
+#endif  // defined(USE_SIMD_FOR_COMPUTING_GLYPH_BOUNDS)
+
   // Common signatures with ShapeResult, to templatize algorithms.
   base::span<const RunInfoPart> RunsOrParts() const { return parts_; }
 
   unsigned StartIndexOffsetForRun() const { return char_index_offset_; }
 
   HeapVector<RunInfoPart, 1> parts_;
-  Member<const SimpleFontData> const primary_font_;
 
   const unsigned start_index_;
 

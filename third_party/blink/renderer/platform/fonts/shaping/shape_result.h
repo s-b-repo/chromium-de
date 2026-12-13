@@ -36,6 +36,7 @@
 #include "base/containers/span.h"
 #include "base/dcheck_is_on.h"
 #include "base/types/strong_alias.h"
+#include "build/build_config.h"
 #include "third_party/blink/renderer/platform/fonts/canvas_rotation_in_vertical.h"
 #include "third_party/blink/renderer/platform/fonts/glyph.h"
 #include "third_party/blink/renderer/platform/fonts/opentype/open_type_math_stretch_data.h"
@@ -53,12 +54,18 @@
 #include "ui/gfx/geometry/rect_f.h"
 #include "ui/gfx/geometry/vector2d_f.h"
 
+#if defined(ARCH_CPU_X86_64) || defined(ARCH_CPU_ARM64)
+#define USE_SIMD_FOR_COMPUTING_GLYPH_BOUNDS 1
+#endif
+
 struct hb_buffer_t;
 
 namespace blink {
 
 struct CharacterRange;
 class Font;
+struct GlyphIndexResult;
+struct ShapeResultRun;
 template <typename TextContainerType>
 class PLATFORM_EXPORT ShapeResultSpacing;
 class TextRun;
@@ -136,21 +143,13 @@ typedef void (*GraphemeClusterCallback)(void* context,
 
 class PLATFORM_EXPORT ShapeResult : public GarbageCollected<ShapeResult> {
  public:
-  ShapeResult(const SimpleFontData*,
-              unsigned start_index,
-              unsigned num_characters,
-              TextDirection);
-  ShapeResult(const Font*,
-              unsigned start_index,
-              unsigned num_characters,
-              TextDirection);
+  ShapeResult(unsigned start_index, unsigned num_characters, TextDirection);
   ShapeResult(const ShapeResult&);
 
   void Trace(Visitor*) const;
 
   static ShapeResult* CreateEmpty(const ShapeResult& other) {
-    return MakeGarbageCollected<ShapeResult>(other.primary_font_.Get(), 0, 0,
-                                             other.Direction());
+    return MakeGarbageCollected<ShapeResult>(0, 0, other.Direction());
   }
   static const ShapeResult* CreateForTabulationCharacters(
       const Font* font,
@@ -181,7 +180,6 @@ class PLATFORM_EXPORT ShapeResult : public GarbageCollected<ShapeResult> {
   LayoutUnit SnappedWidth() const { return LayoutUnit::FromFloatCeil(width_); }
   unsigned NumCharacters() const { return num_characters_; }
   unsigned NumGlyphs() const { return num_glyphs_; }
-  const SimpleFontData* PrimaryFont() const { return primary_font_.Get(); }
   bool HasFallbackFonts(const SimpleFontData* primary_font) const;
 
   // TODO(eae): Remove start_x and return value once ShapeResultBuffer has been
@@ -414,11 +412,10 @@ class PLATFORM_EXPORT ShapeResult : public GarbageCollected<ShapeResult> {
   String ToString() const;
   void ToString(StringBuilder*) const;
 
-  struct RunInfo;
-  RunInfo* InsertRunForTesting(unsigned start_index,
-                               unsigned num_characters,
-                               TextDirection,
-                               Vector<uint16_t> safe_break_offsets = {});
+  ShapeResultRun* InsertRunForTesting(unsigned start_index,
+                                      unsigned num_characters,
+                                      TextDirection,
+                                      Vector<uint16_t> safe_break_offsets = {});
 #if DCHECK_IS_ON()
   void CheckConsistency() const;
 #endif
@@ -434,24 +431,6 @@ class PLATFORM_EXPORT ShapeResult : public GarbageCollected<ShapeResult> {
 
   template <typename Iterator>
   void AddUnsafeToBreak(Iterator offsets_begin, const Iterator offsets_end);
-
-  struct GlyphIndexResult {
-    STACK_ALLOCATED();
-
-   public:
-    // The total number of characters of runs_[0..run_index - 1].
-    unsigned characters_on_left_runs = 0;
-
-    // Those are the left and right character indexes of the group of glyphs
-    // that were selected by OffsetForPosition.
-    unsigned left_character_index = 0;
-    unsigned right_character_index = 0;
-
-    // The glyph origin of the glyph.
-    float origin_x = 0;
-    // The advance of the glyph.
-    float advance = 0;
-  };
 
   void OffsetForPosition(float target_x,
                          BreakGlyphsOption,
@@ -476,31 +455,44 @@ class PLATFORM_EXPORT ShapeResult : public GarbageCollected<ShapeResult> {
   float ApplySpacingImpl(ShapeResultSpacing<TextContainerType>&,
                          int text_start_offset = 0);
   template <bool is_horizontal_run>
-  void ComputeGlyphPositions(ShapeResult::RunInfo*,
+  void ComputeGlyphPositions(ShapeResultRun*,
                              unsigned start_glyph,
                              unsigned num_glyphs,
                              hb_buffer_t*);
-  // Inserts as many glyphs as possible as a RunInfo, and sets
+  // Inserts as many glyphs as possible as a ShapeResultRun, and sets
   // |next_start_glyph| to the start index of the remaining glyphs to be
   // inserted.
-  void InsertRun(ShapeResult::RunInfo*,
+  void InsertRun(ShapeResultRun*,
                  unsigned start_glyph,
                  unsigned num_glyphs,
                  unsigned* next_start_glyph,
                  hb_buffer_t*);
-  void InsertRun(ShapeResult::RunInfo*);
+  void InsertRun(ShapeResultRun*);
   void ReorderRtlRuns(unsigned run_size_before);
 
   template <bool is_horizontal_run, bool has_non_zero_glyph_offsets>
-  void ComputeRunInkBounds(const ShapeResult::RunInfo&,
+  void ComputeRunInkBounds(const ShapeResultRun&,
                            float run_advance,
                            gfx::RectF* ink_bounds) const;
 
+  template <bool is_horizontal_run, bool has_non_zero_glyph_offsets>
+  void ComputeRunInkBoundsScalar(const ShapeResultRun&,
+                                 float run_advance,
+                                 gfx::RectF* ink_bounds) const;
+#if defined(USE_SIMD_FOR_COMPUTING_GLYPH_BOUNDS)
+  template <bool is_horizontal_run, bool has_non_zero_glyph_offsets>
+  void ComputeRunInkBoundsVectorized(const ShapeResultRun&,
+                                     float run_advance,
+                                     gfx::RectF* ink_bounds) const;
+#endif  // defined(USE_SIMD_FOR_COMPUTING_GLYPH_BOUNDS)
+
   // Common signatures with ShapeResultView, to templatize algorithms.
-  const HeapVector<Member<RunInfo>>& RunsOrParts() const { return runs_; }
+  const HeapVector<Member<ShapeResultRun>>& RunsOrParts() const {
+    return runs_;
+  }
   unsigned StartIndexOffsetForRun() const { return 0; }
 
-  // The total width. This is the sum of `RunInfo::width_`.
+  // The total width. This is the sum of `ShapeResultRun::width_`.
   // It's mutable because `RecalcCharacterPositions()` recalculates this.
   // This should be in sync with `CharacterPositionData::width_`.
   mutable float width_ = 0;
@@ -510,24 +502,23 @@ class PLATFORM_EXPORT ShapeResult : public GarbageCollected<ShapeResult> {
   // TODO(eae): Remove once LayoutNG lands. https://crbug.com/591099
   Member<DeprecatedInkBounds> deprecated_ink_bounds_ = nullptr;
 
-  HeapVector<Member<RunInfo>> runs_;
+  HeapVector<Member<ShapeResultRun>> runs_;
 
   // Stores x-positions for quick mapping between offsets and x-positions.
-  // Unlike the RunInfo and GlyphData, which operates in glyph order, this
-  // class stores a map between character index and the total accumulated
+  // Unlike the ShapeResultRun and GlyphData, which operates in glyph order,
+  // this class stores a map between character index and the total accumulated
   // advance for each character. Allowing constant time mapping from character
   // index to x-position and O(log n) time, using binary search, from
   // x-position to character index.
   mutable HeapVector<ShapeResultCharacterData> character_position_;
-  Member<const SimpleFontData> primary_font_;
 
   unsigned start_index_ = 0;
   unsigned num_characters_ = 0;
   unsigned num_glyphs_ : 29 = 0;
 
   // Overall direction for the TextRun, dictates which order each individual
-  // sub run (represented by RunInfo structs in the m_runs vector) can have a
-  // different text direction.
+  // sub run (represented by ShapeResultRun structs in the m_runs vector) can
+  // have a different text direction.
   unsigned direction_ : 1 = static_cast<unsigned>(TextDirection::kLtr);
 
   // Tracks whether any runs contain glyphs with a y-offset != 0.
@@ -551,7 +542,7 @@ class PLATFORM_EXPORT ShapeResult : public GarbageCollected<ShapeResult> {
   float ForEachGlyphImpl(float initial_advance,
                          GlyphCallback,
                          void* context,
-                         const RunInfo& run) const;
+                         const ShapeResultRun& run) const;
 
   template <bool has_non_zero_glyph_offsets>
   float ForEachGlyphImpl(float initial_advance,
@@ -560,7 +551,7 @@ class PLATFORM_EXPORT ShapeResult : public GarbageCollected<ShapeResult> {
                          unsigned index_offset,
                          GlyphCallback,
                          void* context,
-                         const RunInfo& run) const;
+                         const ShapeResultRun& run) const;
 
   // Internal implementation of `ApplyTextAutoSpacing`. The iterator can be
   // Vector::iterator or Vector::reverse_iterator, depending on the text
@@ -575,5 +566,7 @@ PLATFORM_EXPORT std::ostream& operator<<(std::ostream&, const ShapeResult&);
 
 WTF_ALLOW_CLEAR_UNUSED_SLOTS_WITH_MEM_FUNCTIONS(blink::ShapeResult::ShapeRange)
 WTF_ALLOW_CLEAR_UNUSED_SLOTS_WITH_MEM_FUNCTIONS(blink::ShapeResult::RunFontData)
+WTF_ALLOW_MOVE_INIT_AND_COMPARE_WITH_MEM_FUNCTIONS(
+    blink::ShapeResultCharacterData)
 
 #endif  // THIRD_PARTY_BLINK_RENDERER_PLATFORM_FONTS_SHAPING_SHAPE_RESULT_H_

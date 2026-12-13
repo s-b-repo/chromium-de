@@ -2,11 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/351564777): Remove this and convert code to safer constructs.
-#pragma allow_unsafe_buffers
-#endif
-
 #include "third_party/blink/renderer/platform/text/character_property_data.h"
 
 #include <stdio.h>
@@ -90,7 +85,9 @@ class CharacterPropertyValues {
 
  private:
   void Initialize() {
-    memset(values_.get(), 0, sizeof(CharacterProperty) * kSize);
+    UNSAFE_TODO(memset(values_.get(), 0, sizeof(CharacterProperty) * kSize));
+
+    SetIsCJKIdeographOrSymbolForEmoji();
 
 #define SET(name)                                     \
   SetForRanges(name##Ranges, std::size(name##Ranges), \
@@ -104,6 +101,13 @@ class CharacterPropertyValues {
     SetForRanges(kIsHangulRanges, std::size(kIsHangulRanges),
                  CharacterProperty::kIsHangul);
     SetHanKerning();
+  }
+
+  // Set all characters that have the `UCHAR_EMOJI_PRESENTATION` property as CJK
+  // symbol characters.
+  void SetIsCJKIdeographOrSymbolForEmoji() {
+    SetForUnicodePattern("[:Emoji_Presentation:]",
+                         CharacterProperty::kIsCJKIdeographOrSymbol);
   }
 
   void SetHanKerning() {
@@ -122,14 +126,14 @@ class CharacterPropertyValues {
     Set(kMiddleDotCharacter, HanKerningCharType::kMiddle);
     Set(kHyphenationPointCharacter, HanKerningCharType::kMiddle);
     Set(kKatakanaMiddleDot, HanKerningCharType::kMiddle);
-    SetForUnicodeSet("[[:blk=CJK_Symbols:][:ea=F:] & [:gc=Ps:]]",
-                     HanKerningCharType::kOpen);
-    SetForUnicodeSet("[[:blk=CJK_Symbols:][:ea=F:] & [:gc=Pe:]]",
-                     HanKerningCharType::kClose);
-    SetForUnicodeSet("[[:gc=Ps:] - [:blk=CJK_Symbols:] - [:ea=F:]]",
-                     HanKerningCharType::kOpenNarrow);
-    SetForUnicodeSet("[[:gc=Pe:] - [:blk=CJK_Symbols:] - [:ea=F:]]",
-                     HanKerningCharType::kCloseNarrow);
+    SetForUnicodePattern("[[:blk=CJK_Symbols:][:ea=F:] & [:gc=Ps:]]",
+                         HanKerningCharType::kOpen);
+    SetForUnicodePattern("[[:blk=CJK_Symbols:][:ea=F:] & [:gc=Pe:]]",
+                         HanKerningCharType::kClose);
+    SetForUnicodePattern("[[:gc=Ps:] - [:blk=CJK_Symbols:] - [:ea=F:]]",
+                         HanKerningCharType::kOpenNarrow);
+    SetForUnicodePattern("[[:gc=Pe:] - [:blk=CJK_Symbols:] - [:ea=F:]]",
+                         HanKerningCharType::kCloseNarrow);
   }
 
   static CharacterProperty ToCharacterProperty(HanKerningCharType value) {
@@ -141,22 +145,27 @@ class CharacterPropertyValues {
         << static_cast<unsigned>(CharacterProperty::kHanKerningShift));
   }
 
-  void SetForUnicodeSet(const char* pattern, HanKerningCharType type) {
-    SetForUnicodeSet(pattern, ToCharacterProperty(type),
-                     CharacterProperty::kHanKerningShiftedMask);
+  void SetForUnicodePattern(const char* pattern, HanKerningCharType type) {
+    SetForUnicodePattern(pattern, ToCharacterProperty(type),
+                         CharacterProperty::kHanKerningShiftedMask);
   }
 
   // For `patterns`, see:
   // https://unicode-org.github.io/icu/userguide/strings/unicodeset.html#unicodeset-patterns
-  void SetForUnicodeSet(const char* pattern,
-                        CharacterProperty value,
-                        CharacterProperty mask) {
+  void SetForUnicodePattern(const char* pattern, CharacterProperty value) {
+    SetForUnicodePattern(pattern, value, value);
+  }
+
+  void SetForUnicodePattern(const char* pattern,
+                            CharacterProperty value,
+                            CharacterProperty mask) {
     UErrorCode error = U_ZERO_ERROR;
     icu::UnicodeSet set(icu::UnicodeString(pattern), error);
     CHECK_EQ(error, U_ZERO_ERROR);
     const int32_t range_count = set.getRangeCount();
     for (int32_t i = 0; i < range_count; ++i) {
       const UChar32 end = set.getRangeEnd(i);
+      CHECK_LE(end, kMaxCodepoint);
       for (UChar32 ch = set.getRangeStart(i); ch <= end; ++ch) {
         CHECK_EQ(static_cast<unsigned>(values_[ch] & mask), 0u);
         values_[ch] |= value;
@@ -168,11 +177,11 @@ class CharacterPropertyValues {
                     size_t length,
                     CharacterProperty value) {
     CHECK_EQ(length % 2, 0u);
-    const UChar32* end = ranges + length;
-    for (; ranges != end; ranges += 2) {
-      CHECK_LE(ranges[0], ranges[1]);
-      CHECK_LE(ranges[1], kMaxCodepoint);
-      for (UChar32 c = ranges[0]; c <= ranges[1]; c++) {
+    const UChar32* end = UNSAFE_TODO(ranges + length);
+    for (; ranges != end; UNSAFE_TODO(ranges += 2)) {
+      CHECK_LE(ranges[0], UNSAFE_TODO(ranges[1]));
+      CHECK_LE(UNSAFE_TODO(ranges[1]), kMaxCodepoint);
+      for (UChar32 c = ranges[0]; c <= UNSAFE_TODO(ranges[1]); c++) {
         values_[c] |= value;
       }
     }
@@ -181,8 +190,8 @@ class CharacterPropertyValues {
   void SetForValues(const UChar32* begin,
                     size_t length,
                     CharacterProperty value) {
-    const UChar32* end = begin + length;
-    for (; begin != end; begin++) {
+    const UChar32* end = UNSAFE_TODO(begin + length);
+    for (; begin != end; UNSAFE_TODO(begin++)) {
       CHECK_LE(*begin, kMaxCodepoint);
       values_[*begin] |= value;
     }
@@ -200,20 +209,21 @@ class CharacterPropertyValues {
 };
 
 static void GenerateUTrieSerialized(FILE* fp,
-                                    int32_t size,
+                                    size_t size,
                                     base::span<uint8_t> array) {
   fprintf(fp,
           "#include <cstdint>\n\n"
           "namespace blink {\n\n"
-          "extern const int32_t kSerializedCharacterDataSize = %d;\n"
+          "extern const int32_t kSerializedCharacterDataSize = %zu;\n"
           // The utrie2_openFromSerialized function requires character data to
           // be aligned to 4 bytes.
           "alignas(4) extern const uint8_t kSerializedCharacterData[] = {",
           size);
-  for (int32_t i = 0; i < size;) {
+  for (size_t i = 0; i < size;) {
     fprintf(fp, "\n   ");
-    for (int col = 0; col < 16 && i < size; col++, i++)
+    for (size_t col = 0; col < 16 && i < size; ++col, ++i) {
       fprintf(fp, " 0x%02X,", array[i]);
+    }
   }
   fprintf(fp,
           "\n};\n\n"
@@ -258,17 +268,20 @@ static void GenerateCharacterPropertyData(FILE* fp) {
 
   int32_t serialized_size =
       ucptrie_toBinary(immutable_trie.get(), nullptr, 0, &error);
+  CHECK_GE(serialized_size, 0);
   error = U_ZERO_ERROR;
 
-  auto serialized = base::HeapArray<uint8_t>::Uninit(serialized_size);
+  auto serialized =
+      base::HeapArray<uint8_t>::Uninit(static_cast<size_t>(serialized_size));
   // Ensure 32-bit alignment, as ICU requires that to the ucptrie_toBinary call.
   CHECK(!(reinterpret_cast<intptr_t>(serialized.data()) % 4));
 
   serialized_size = ucptrie_toBinary(immutable_trie.get(), serialized.data(),
                                      serialized.size(), &error);
+  CHECK_GE(serialized_size, 0);
   assert(error == U_ZERO_ERROR);
 
-  GenerateUTrieSerialized(fp, serialized_size, serialized);
+  GenerateUTrieSerialized(fp, static_cast<size_t>(serialized_size), serialized);
 }
 
 //
@@ -292,8 +305,8 @@ class LineBreakData {
   void FillFromIcu() {
     UErrorCode status = U_ZERO_ERROR;
     const icu::Locale locale("en");
-    icu::BreakIterator* break_iterator =
-        icu::BreakIterator::createLineInstance(locale, status);
+    std::unique_ptr<icu::BreakIterator> break_iterator(
+        icu::BreakIterator::createLineInstance(locale, status));
     CHECK_U_ERROR(status, "createLineInstance");
 
     for (UChar ch = kMinChar; ch <= kMaxChar; ++ch) {
@@ -382,7 +395,7 @@ class LineBreakData {
       if (ch != kMinChar && (ch - kMinChar) % 8 == 0) {
         fprintf(fp, "   ");
       }
-      fprintf(fp, ch < 0x7F ? " %c" : "%02X", ch);
+      UNSAFE_TODO(fprintf(fp, ch < 0x7F ? " %c" : "%02X", ch));
     }
     fprintf(fp, " */\n");
 
@@ -392,7 +405,7 @@ class LineBreakData {
       fprintf(fp, "/* %02X %c */ {B(", ch, ch < 0x7F ? ch : ' ');
       const char* prefix = "";
       for (int x = 0; x < kNumCharsRoundUp8; ++x) {
-        fprintf(fp, "%s%d", prefix, pair_[y][x]);
+        UNSAFE_TODO(fprintf(fp, "%s%d", prefix, pair_[y][x]));
         prefix = (x % 8 == 7) ? "),B(" : ",";
       }
       fprintf(fp, ")},\n");
@@ -427,7 +440,7 @@ class LineBreakData {
     CHECK_LE(ch1, kMaxChar);
     CHECK_GE(ch2, kMinChar);
     CHECK_LE(ch2, kMaxChar);
-    pair_[ch1 - kMinChar][ch2 - kMinChar] = value;
+    UNSAFE_TODO(pair_[ch1 - kMinChar][ch2 - kMinChar]) = value;
   }
 
   constexpr static UChar kMinChar = '!';
@@ -444,12 +457,12 @@ void InvokeGenerator(int index,
   if (index >= argc) {
     return;
   }
-  const char* path = argv[index];
+  const char* path = UNSAFE_TODO(argv[index]);
   if (!*path) {
     return;
   }
 
-  if (strcmp(path, "-") == 0) {
+  if (UNSAFE_TODO(strcmp(path, "-")) == 0) {
     (*generator)(stdout);
     return;
   }

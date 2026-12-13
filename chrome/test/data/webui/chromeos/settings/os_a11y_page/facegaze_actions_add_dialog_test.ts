@@ -4,13 +4,15 @@
 
 import 'chrome://os-settings/lazy_load.js';
 
-import {AddDialogPage, AssignedKeyCombo, ConflictingGestures, FaceGazeAddActionDialogElement, FaceGazeCommandPair, setShortcutInputProviderForTesting} from 'chrome://os-settings/lazy_load.js';
-import {CrButtonElement, CrSettingsPrefs, CrSliderElement, FaceGazeSubpageBrowserProxyImpl, IronListElement, Router, routes, SettingsPrefsElement} from 'chrome://os-settings/os_settings.js';
+import type {FaceGazeAddActionDialogElement} from 'chrome://os-settings/lazy_load.js';
+import {AddDialogPage, AssignedKeyCombo, ComplexActions, FaceGazeCommandPair, setShortcutInputProviderForTesting} from 'chrome://os-settings/lazy_load.js';
+import type {CrButtonElement, CrSliderElement, IronListElement, SettingsPrefsElement} from 'chrome://os-settings/os_settings.js';
+import {CrSettingsPrefs, FaceGazeSubpageBrowserProxyImpl, Router, routes} from 'chrome://os-settings/os_settings.js';
 import {FacialGesture} from 'chrome://resources/ash/common/accessibility/facial_gestures.js';
 import {MacroName} from 'chrome://resources/ash/common/accessibility/macro_names.js';
 import {VKey} from 'chrome://resources/ash/common/shortcut_input_ui/accelerator_keys.mojom-webui.js';
 import {FakeShortcutInputProvider} from 'chrome://resources/ash/common/shortcut_input_ui/fake_shortcut_input_provider.js';
-import {ShortcutInputElement} from 'chrome://resources/ash/common/shortcut_input_ui/shortcut_input.js';
+import type {ShortcutInputElement} from 'chrome://resources/ash/common/shortcut_input_ui/shortcut_input.js';
 import {Modifier} from 'chrome://resources/ash/common/shortcut_input_ui/shortcut_utils.js';
 import {webUIListenerCallback} from 'chrome://resources/js/cr.js';
 import {pressAndReleaseKeyOn} from 'chrome://resources/polymer/v3_0/iron-test-helpers/mock-interactions.js';
@@ -28,6 +30,11 @@ declare global {
     'facegaze-command-pair-added': CustomEvent<FaceGazeCommandPair>;
   }
 }
+
+const gestureAlreadyAssignedWarning = 'Selecting an already assigned ' +
+    'gesture will remove it from its original action';
+const gestureConflictsWarningPart = 'If possible, try picking a different ' +
+    'gesture';
 
 suite('<facegaze-actions-add-dialog>', () => {
   let faceGazeAddActionDialog: FaceGazeAddActionDialogElement;
@@ -97,6 +104,11 @@ suite('<facegaze-actions-add-dialog>', () => {
   function assertNullActionsList(): void {
     const actionList = getActionsList();
     assertNull(actionList);
+  }
+
+  function setActionsListSelection(macroName: MacroName) {
+    const actionList = assertActionsList();
+    actionList.selectedItem = macroName as Object;
   }
 
   function setActionsListSelectionToMouseClick() {
@@ -253,11 +265,18 @@ suite('<facegaze-actions-add-dialog>', () => {
     return previousButton;
   }
 
-  function getConflictingGestureContainer(): HTMLElement|null {
-    const text: HTMLElement|null =
+  function getWarningContainer(): HTMLElement|null {
+    const container: HTMLElement|null =
         faceGazeAddActionDialog.shadowRoot!.querySelector<HTMLElement>(
-            '#conflictingGestureContainer');
-    return text;
+            '#warningContainer');
+    return container;
+  }
+
+  function getComplexActionContainer(): HTMLElement|null {
+    const container: HTMLElement|null =
+        faceGazeAddActionDialog.shadowRoot!.querySelector<HTMLElement>(
+            '#complexActionContainer');
+    return container;
   }
 
   function getThresholdPreviousButton(): CrButtonElement {
@@ -964,7 +983,28 @@ suite('<facegaze-actions-add-dialog>', () => {
         assertEquals('30%', sliderBar.style.width);
       });
 
-  test('conflicting gesture text visible', async () => {
+  test(
+      'no warning text because conflicting gestures not assigned', async () => {
+        await initPage();
+        setActionsListSelectionToMouseClick();
+        const actionNextButton = getActionNextButton();
+        assertFalse(actionNextButton.disabled);
+        actionNextButton.click();
+        await flushTasks();
+
+        assertGesturesListNoSelection();
+
+        // No gestures are selected yet, so there should be no warning.
+        assertFalse(!!getWarningContainer());
+
+        for (const gesture of Object.values(FacialGesture)) {
+          setGesturesListSelection(gesture);
+          await flushTasks();
+          assertFalse(!!getWarningContainer());
+        }
+      });
+
+  test('warning text because gesture already assigned', async () => {
     await initPage();
     setActionsListSelectionToMouseClick();
     const actionNextButton = getActionNextButton();
@@ -974,38 +1014,127 @@ suite('<facegaze-actions-add-dialog>', () => {
 
     assertGesturesListNoSelection();
 
-    for (const gesture of Object.keys(ConflictingGestures)) {
-      // Ensure a valid string is displayed for all gestures that have
-      // conflicts.
-      setGesturesListSelection(gesture as FacialGesture);
+    // No gestures are selected yet, so there should be no warning.
+    let container = getWarningContainer();
+    assertFalse(!!container);
+
+    // Select an already assigned gesture.
+    faceGazeAddActionDialog.prefs.settings.a11y.face_gaze.gestures_to_macros
+        .value[FacialGesture.BROW_INNER_UP] = MacroName.MOUSE_CLICK_RIGHT;
+    setGesturesListSelection(FacialGesture.BROW_INNER_UP);
+
+    await flushTasks();
+
+    container = getWarningContainer();
+    assertTrue(!!container);
+    assertTrue(isVisible(container));
+    // Ensure that only the already assigned warning is visible.
+    assertTrue(container.innerText.includes(gestureAlreadyAssignedWarning));
+    assertFalse(container.innerText.includes(gestureConflictsWarningPart));
+  });
+
+  test(
+      'warning text because gesture already assigned and has conflicting gesture',
+      async () => {
+        await initPage();
+        setActionsListSelectionToMouseClick();
+        const actionNextButton = getActionNextButton();
+        assertFalse(actionNextButton.disabled);
+        actionNextButton.click();
+        await flushTasks();
+
+        assertGesturesListNoSelection();
+
+        // No gestures are selected yet, so there should be no warning.
+        let container = getWarningContainer();
+        assertFalse(!!container);
+
+        // Set gesture to macro bindings.
+        faceGazeAddActionDialog.prefs.settings.a11y.face_gaze.gestures_to_macros
+            .value[FacialGesture.MOUTH_SMILE] = MacroName.MOUSE_CLICK_RIGHT;
+        faceGazeAddActionDialog.prefs.settings.a11y.face_gaze.gestures_to_macros
+            .value[FacialGesture.MOUTH_UPPER_UP] =
+            MacroName.OPEN_FACEGAZE_SETTINGS;
+
+        // Select an already assigned gesture that also has conflicts assigned.
+        setGesturesListSelection(FacialGesture.MOUTH_SMILE);
+
+        await flushTasks();
+
+        container = getWarningContainer();
+        assertTrue(!!container);
+        assertTrue(isVisible(container));
+        // Ensure that both the already assigned warning and conflicting gesture
+        // warning are visible.
+        assertTrue(container.innerText.includes(gestureAlreadyAssignedWarning));
+        assertTrue(container.innerText.includes(gestureConflictsWarningPart));
+      });
+
+  test('warning text because conflicting gesture is assigned', async () => {
+    await initPage();
+    setActionsListSelectionToMouseClick();
+    const actionNextButton = getActionNextButton();
+    assertFalse(actionNextButton.disabled);
+    actionNextButton.click();
+    await flushTasks();
+
+    assertGesturesListNoSelection();
+
+    // No gestures are selected yet, so there should be no warning.
+    let container = getWarningContainer();
+    assertFalse(!!container);
+
+    // Set gesture to macro bindings.
+    faceGazeAddActionDialog.prefs.settings.a11y.face_gaze.gestures_to_macros
+        .value[FacialGesture.MOUTH_UPPER_UP] = MacroName.OPEN_FACEGAZE_SETTINGS;
+
+    // Select a gesture that has conflicts assigned.
+    setGesturesListSelection(FacialGesture.MOUTH_SMILE);
+
+    await flushTasks();
+
+    container = getWarningContainer();
+    assertTrue(!!container);
+    assertTrue(isVisible(container));
+    // Ensure that only the gesture conflict warning is visible.
+    assertTrue(container.innerText.includes(gestureConflictsWarningPart));
+    assertFalse(container.innerText.includes(gestureAlreadyAssignedWarning));
+  });
+
+  test('complex action text', async () => {
+    await initPage();
+    let container = getComplexActionContainer();
+    assertFalse(!!container);
+
+    for (const action of Object.keys(ComplexActions)) {
+      // JavaScript will convert integer keys into strings, so we need to cast
+      // `action` back to an integer (or more specifically, a MacroName);
+      setActionsListSelection(parseInt(action));
       await flushTasks();
 
-      const container = getConflictingGestureContainer();
+      container = getComplexActionContainer();
       assertTrue(!!container);
-      assertFalse(container.hidden);
-      assertTrue(Boolean(container.innerText));
+      assertTrue(isVisible(container));
+      assertTrue(container.innerText.includes('Use the gesture'));
     }
   });
 
-  test('conflicting gesture text hidden', async () => {
+  test('no complex action text', async () => {
     await initPage();
-    setActionsListSelectionToMouseClick();
-    const actionNextButton = getActionNextButton();
-    assertFalse(actionNextButton.disabled);
-    actionNextButton.click();
-    await flushTasks();
+    let container = getComplexActionContainer();
+    assertFalse(!!container);
 
-    assertGesturesListNoSelection();
+    const macros = [
+      MacroName.MOUSE_CLICK_LEFT,
+      MacroName.MOUSE_CLICK_RIGHT,
+      MacroName.MOUSE_CLICK_LEFT_DOUBLE,
+    ];
 
-    for (const gesture of Object.values(FacialGesture)) {
-      if (gesture in ConflictingGestures) {
-        continue;
-      }
-
-      // Ensure text is hidden for gestures that don't have conflicts.
-      setGesturesListSelection(gesture as FacialGesture);
+    for (const macro of macros) {
+      setActionsListSelection(macro);
       await flushTasks();
-      assertFalse(!!getConflictingGestureContainer());
+      container = getComplexActionContainer();
+      assertFalse(!!container);
     }
   });
 });

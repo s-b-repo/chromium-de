@@ -25,11 +25,12 @@ import org.chromium.chrome.browser.tab.EmptyTabObserver;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabObserver;
 import org.chromium.chrome.browser.tab_ui.TabContentManager;
-import org.chromium.chrome.browser.tabmodel.IncognitoStateProvider;
 import org.chromium.chrome.browser.tabmodel.TabCreatorManager;
 import org.chromium.chrome.browser.tabmodel.TabModelSelector;
+import org.chromium.chrome.browser.theme.ThemeColorProvider;
+import org.chromium.chrome.browser.undo_tab_close_snackbar.UndoBarThrottle;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetController;
-import org.chromium.components.browser_ui.widget.scrim.ScrimCoordinator;
+import org.chromium.components.browser_ui.widget.scrim.ScrimManager;
 import org.chromium.ui.modaldialog.ModalDialogManager;
 
 /**
@@ -123,8 +124,7 @@ public class TabGroupUiOneshotSupplier extends OneshotSupplierImpl<TabGroupUi> {
      * @param parentView The parent view of this UI.
      * @param browserControlsStateProvider The {@link BrowserControlsStateProvider} of the top
      *     controls.
-     * @param incognitoStateProvider Observable provider of incognito state.
-     * @param scrimCoordinator The {@link ScrimCoordinator} to control scrim view.
+     * @param scrimManager The {@link ScrimManager} to control scrim view.
      * @param omniboxFocusStateSupplier Supplier to access the focus state of the omnibox.
      * @param bottomSheetController The {@link BottomSheetController} for the current activity.
      * @param dataSharingTabManager The {@link} DataSharingTabManager managing communication between
@@ -133,6 +133,7 @@ public class TabGroupUiOneshotSupplier extends OneshotSupplierImpl<TabGroupUi> {
      * @param tabCreatorManager Manages creation of tabs.
      * @param layoutStateProviderSupplier Supplies the {@link LayoutStateProvider}.
      * @param modalDialogManager Used to show confirmation dialogs.
+     * @param undoBarThrottle Used to suppress the undo bar.
      */
     public TabGroupUiOneshotSupplier(
             ActivityTabProvider activityTabProvider,
@@ -140,15 +141,16 @@ public class TabGroupUiOneshotSupplier extends OneshotSupplierImpl<TabGroupUi> {
             Activity activity,
             ViewGroup parentView,
             BrowserControlsStateProvider browserControlsStateProvider,
-            IncognitoStateProvider incognitoStateProvider,
-            ScrimCoordinator scrimCoordinator,
+            ScrimManager scrimManager,
             ObservableSupplier<Boolean> omniboxFocusStateSupplier,
             BottomSheetController bottomSheetController,
             DataSharingTabManager dataSharingTabManager,
             TabContentManager tabContentManager,
             TabCreatorManager tabCreatorManager,
             OneshotSupplier<LayoutStateProvider> layoutStateProviderSupplier,
-            ModalDialogManager modalDialogManager) {
+            ModalDialogManager modalDialogManager,
+            ThemeColorProvider themeColorProvider,
+            UndoBarThrottle undoBarThrottle) {
         Runnable setter =
                 () -> {
                     var tabGroupUi =
@@ -157,8 +159,7 @@ public class TabGroupUiOneshotSupplier extends OneshotSupplierImpl<TabGroupUi> {
                                             activity,
                                             parentView,
                                             browserControlsStateProvider,
-                                            incognitoStateProvider,
-                                            scrimCoordinator,
+                                            scrimManager,
                                             omniboxFocusStateSupplier,
                                             bottomSheetController,
                                             dataSharingTabManager,
@@ -166,7 +167,9 @@ public class TabGroupUiOneshotSupplier extends OneshotSupplierImpl<TabGroupUi> {
                                             tabContentManager,
                                             tabCreatorManager,
                                             layoutStateProviderSupplier,
-                                            modalDialogManager);
+                                            modalDialogManager,
+                                            themeColorProvider,
+                                            undoBarThrottle);
                     set(tabGroupUi);
                     maybeDestroyTabGroupUiCreationController();
                 };

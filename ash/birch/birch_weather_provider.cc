@@ -22,6 +22,7 @@
 #include "base/check.h"
 #include "base/command_line.h"
 #include "base/functional/bind.h"
+#include "base/strings/utf_string_conversions.h"
 #include "chromeos/ash/components/geolocation/simple_geolocation_provider.h"
 #include "components/prefs/pref_service.h"
 #include "components/user_manager/user_names.h"
@@ -41,6 +42,12 @@ void BirchWeatherProvider::RequestBirchDataFetch() {
       !base::CommandLine::ForCurrentProcess()->HasSwitch(
           ash::switches::kEnableBirchWeatherApiForTestingOverride)) {
     // Avoid calling into the Weather API when the switch is set for testing.
+    Shell::Get()->birch_model()->SetWeatherItems({});
+    return;
+  }
+  if (!Shell::Get()->session_controller()->IsActiveUserSessionStarted() ||
+      Shell::Get()->session_controller()->IsActiveAccountManaged()) {
+    // Weather not allowed for managed accounts.
     Shell::Get()->birch_model()->SetWeatherItems({});
     return;
   }

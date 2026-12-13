@@ -5,10 +5,10 @@
 // Utilities that are used in multiple tests.
 
 import type {Bookmark, DocumentDimensions, LayoutOptions, PdfViewerElement, ViewerToolbarElement} from 'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/pdf_viewer_wrapper.js';
-import {Viewport} from 'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/pdf_viewer_wrapper.js';
+import {resetForTesting as resetMetricsForTesting, UserAction, Viewport} from 'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/pdf_viewer_wrapper.js';
 // <if expr="enable_pdf_ink2">
-import {AnnotationBrushType, BeforeUnloadProxyImpl, PluginController, PluginControllerEventType} from 'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/pdf_viewer_wrapper.js';
-import type {BeforeUnloadProxy, InkColorSelectorElement, InkSizeSelectorElement} from 'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/pdf_viewer_wrapper.js';
+import type {AnnotationBrush, BeforeUnloadProxy, InkBrushSelectorElement, InkColorSelectorElement, InkSizeSelectorElement, SelectableIconButtonElement, ViewerBottomToolbarDropdownElement} from 'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/pdf_viewer_wrapper.js';
+import {AnnotationBrushType, BeforeUnloadProxyImpl, Ink2Manager, PluginController, PluginControllerEventType} from 'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/pdf_viewer_wrapper.js';
 // </if>
 import {assert} from 'chrome://resources/js/assert.js';
 import {CrLitElement, html} from 'chrome://resources/lit/v3_0/lit.rollup.js';
@@ -174,7 +174,7 @@ export class MockPdfPluginElement extends HTMLEmbedElement {
   private messages_: any[] = [];
   // <if expr="enable_pdf_ink2">
   private messageReply_: Object|null = null;
-  private replyType_: string;
+  private replyType_: string = '';
   // </if>
 
   get messages(): any[] {
@@ -249,7 +249,7 @@ class TestBookmarksElement extends CrLitElement {
     };
   }
 
-  bookmarks: Bookmark[] = [];
+  accessor bookmarks: Bookmark[] = [];
 }
 
 declare global {
@@ -266,6 +266,39 @@ customElements.define(TestBookmarksElement.is, TestBookmarksElement);
  */
 export function createBookmarksForTest(): TestBookmarksElement {
   return document.createElement('test-bookmarks');
+}
+
+export class MockMetricsPrivate {
+  actionCounter: Map<UserAction, number> = new Map();
+
+  recordValue(metric: chrome.metricsPrivate.MetricType, value: number) {
+    chrome.test.assertEq('PDF.Actions', metric.metricName);
+    chrome.test.assertEq(
+        chrome.metricsPrivate.MetricTypeType.HISTOGRAM_LOG, metric.type);
+    chrome.test.assertEq(1, metric.min);
+    chrome.test.assertEq(UserAction.NUMBER_OF_ACTIONS, metric.max);
+    chrome.test.assertEq(UserAction.NUMBER_OF_ACTIONS + 1, metric.buckets);
+
+    const counter = this.actionCounter.get(value) || 0;
+    this.actionCounter.set(value, counter + 1);
+  }
+
+  assertCount(action: UserAction, count: number) {
+    chrome.test.assertEq(count, this.actionCounter.get(action) || 0);
+  }
+
+  reset() {
+    resetMetricsForTesting();
+    this.actionCounter.clear();
+  }
+}
+
+export function setupMockMetricsPrivate(): MockMetricsPrivate {
+  resetMetricsForTesting();
+  const mockMetricsPrivate = new MockMetricsPrivate();
+  chrome.metricsPrivate.recordValue =
+      mockMetricsPrivate.recordValue.bind(mockMetricsPrivate);
+  return mockMetricsPrivate;
 }
 
 /**
@@ -392,7 +425,7 @@ export async function ensureFullscreen(): Promise<void> {
     return;
   }
 
-  const toolbar = viewer.shadowRoot!.querySelector('viewer-toolbar');
+  const toolbar = viewer.shadowRoot.querySelector('viewer-toolbar');
   assert(toolbar);
   toolbar.dispatchEvent(new CustomEvent('present-click'));
   await eventToPromise('fullscreenchange', viewer.$.scroller);
@@ -453,15 +486,121 @@ export function setupTestMockPluginForInk(): MockPdfPluginElement {
   return mockPlugin;
 }
 
+// Sets up zoomable viewport and a dummy plugin for Ink. This combines the
+// functionality of getZoomableViewport() and setupTestMockPluginForInk(), which
+// are mutually exclusive since they both attempt to call setContent() on the
+// viewport. Returns a reference to the new viewport and plugin.
+export function setupTestViewportAndMockPluginForInk():
+    {viewport: Viewport, mockPlugin: MockPdfPluginElement} {
+  // Clear the DOM and create dummy content.
+  document.body.innerHTML = '';
+  const dummyContent = document.createElement('div');
+  document.body.appendChild(dummyContent);
+
+  // Create the viewport.
+  const mockWindow = new MockElement(100, 100, null);
+  const mockSizer = new MockSizer();
+  const viewport = new Viewport(
+      mockWindow as unknown as HTMLElement, mockSizer as unknown as HTMLElement,
+      dummyContent, /*scrollbarWidth=*/ 0, /*defaultZoom=*/ 1);
+  viewport.setZoomFactorRange([0.25, 0.4, 0.5, 1, 2]);
+  const documentDimensions = new MockDocumentDimensions(0, 0);
+  documentDimensions.addPage(90, 90);
+  viewport.setDocumentDimensions(documentDimensions);
+
+  // Create mock plugin.
+  const mockPlugin = createMockPdfPluginForTest();
+  mockPlugin.id = 'plugin';
+  mockPlugin.src = 'data:text/plain,plugin-content';
+  mockPlugin.setMessageReply('getAnnotationBrush', {
+    data: {
+      type: AnnotationBrushType.PEN,
+      size: 3,
+      color: {r: 0, g: 0, b: 0},
+    },
+  });
+
+  // Initialize controller. This also calls setContent() on the viewport.
+  const controller = PluginController.getInstance();
+  controller.init(mockPlugin, viewport, () => false, () => null);
+
+  // Initialize the ink manager and update its viewport parameters with the
+  // new dummy viewport.
+  const manager = Ink2Manager.getInstance();
+  manager.setViewport(viewport);
+  manager.viewportChanged();
+
+  // Use setViewportChangedCallback to subscribe the manager to viewport
+  // changes. In prod these are piped through the top level pdf-viewer element.
+  viewport.setViewportChangedCallback(() => manager.viewportChanged());
+
+  return {viewport, mockPlugin};
+}
+
+/**
+ * Sets the reply to any getAnnotationBrush messages to `mockPlugin`.
+ * @param mockPlugin The mock plugin receiving and replying to messages.
+ * @param type The brush type in the reply message.
+ * @param size The brush size in the reply message.
+ * @param color The brush color in the reply message.
+ */
+export function setGetAnnotationBrushReply(
+    mockPlugin: MockPdfPluginElement, type: AnnotationBrushType, size?: number,
+    color?: {r: number, g: number, b: number}) {
+  mockPlugin.setMessageReply('getAnnotationBrush', {data: {type, size, color}});
+}
+
+/**
+ * Tests that the current annotation brush matches `expectedBrush`. Clears all
+ * messages from `mockPlugin` after, otherwise subsequent calls would continue
+ * to find and use the same message.
+ * @param mockPlugin The mock plugin receiving messages.
+ * @param expectedBrush The expected brush that the current annotation brush
+ * should match.
+ */
+export function assertAnnotationBrush(
+    mockPlugin: MockPdfPluginElement, expectedBrush: AnnotationBrush) {
+  const setAnnotationBrushMessage =
+      mockPlugin.findMessage('setAnnotationBrush');
+  chrome.test.assertTrue(setAnnotationBrushMessage !== undefined);
+  chrome.test.assertEq('setAnnotationBrush', setAnnotationBrushMessage.type);
+  chrome.test.assertEq(expectedBrush.type, setAnnotationBrushMessage.data.type);
+  const hasColor = expectedBrush.color !== undefined;
+  chrome.test.assertEq(
+      hasColor, setAnnotationBrushMessage.data.color !== undefined);
+  if (hasColor) {
+    chrome.test.assertEq(
+        expectedBrush.color!.r, setAnnotationBrushMessage.data.color.r);
+    chrome.test.assertEq(
+        expectedBrush.color!.g, setAnnotationBrushMessage.data.color.g);
+    chrome.test.assertEq(
+        expectedBrush.color!.b, setAnnotationBrushMessage.data.color.b);
+  }
+  chrome.test.assertEq(expectedBrush.size, setAnnotationBrushMessage.data.size);
+
+  mockPlugin.clearMessages();
+}
+
+/**
+ * @param parentElement The parent element containing the
+ *     InkBrushSelectorElement.
+ * @returns The non-null brush type selector.
+ */
+export function getBrushSelector(parentElement: HTMLElement):
+    InkBrushSelectorElement {
+  return getRequiredElement(parentElement, 'ink-brush-selector');
+}
+
+
 /**
  * Helper to get a non-empty list of brush size buttons.
  * @param selector The ink size selector element.
  * @returns A list of exactly 5 size buttons.
  */
 export function getSizeButtons(selector: InkSizeSelectorElement):
-    NodeListOf<HTMLElement> {
+    NodeListOf<SelectableIconButtonElement> {
   const sizeButtons =
-      selector.shadowRoot!.querySelectorAll<HTMLElement>('cr-icon-button');
+      selector.shadowRoot.querySelectorAll('selectable-icon-button');
   assert(sizeButtons);
   assert(sizeButtons.length === 5);
   return sizeButtons;
@@ -474,10 +613,10 @@ export function getSizeButtons(selector: InkSizeSelectorElement):
  * @param buttonIndex The expected selected size button.
  */
 export function assertSelectedSize(
-    sizeButtons: NodeListOf<HTMLElement>, buttonIndex: number) {
+    sizeButtons: NodeListOf<SelectableIconButtonElement>, buttonIndex: number) {
   for (let i = 0; i < sizeButtons.length; ++i) {
-    const buttonSelected = sizeButtons[i].dataset['selected'];
-    chrome.test.assertEq(i === buttonIndex ? 'true' : 'false', buttonSelected);
+    const buttonSelected = sizeButtons[i]!.checked;
+    chrome.test.assertEq(i === buttonIndex, buttonSelected);
   }
 }
 
@@ -488,7 +627,7 @@ export function assertSelectedSize(
  */
 export function getColorButtons(selector: InkColorSelectorElement):
     NodeListOf<HTMLElement> {
-  const colorButtons = selector.shadowRoot!.querySelectorAll('input');
+  const colorButtons = selector.shadowRoot.querySelectorAll('input');
   assert(colorButtons);
   return colorButtons;
 }
@@ -503,8 +642,29 @@ export function assertSelectedColor(
     colorButtons: NodeListOf<HTMLElement>, buttonIndex: number) {
   for (let i = 0; i < colorButtons.length; ++i) {
     chrome.test.assertEq(
-        i === buttonIndex, colorButtons[i].hasAttribute('checked'));
+        i === buttonIndex, colorButtons[i]!.hasAttribute('checked'));
   }
 }
 
+/**
+ * Tests that `element` have the correct tooltip and aria labels.
+ * @param element The element that has labels.
+ * @param label The expected tooltip and aria label.
+ */
+export function assertLabels(element: HTMLElement, label: string) {
+  chrome.test.assertEq(label, element.ariaLabel);
+  chrome.test.assertEq(label, element.title);
+}
+
+export async function clickDropdownButton(
+    dropdown: ViewerBottomToolbarDropdownElement) {
+  const dropdownButton = getRequiredElement(dropdown, 'cr-button');
+  dropdownButton.click();
+  await microtasksFinished();
+}
+
+export function assertDeepEquals(
+    value1: object|any[]|undefined|null, value2: object|any[]|undefined|null) {
+  chrome.test.assertTrue(chrome.test.checkDeepEq(value1, value2));
+}
 // </if>

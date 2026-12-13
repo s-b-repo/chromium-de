@@ -18,7 +18,9 @@ import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 
+import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.annotation.StringRes;
 import androidx.annotation.VisibleForTesting;
 
 import org.chromium.base.Log;
@@ -27,6 +29,7 @@ import org.chromium.chrome.browser.readaloud.player.InteractionHandler;
 import org.chromium.chrome.browser.readaloud.player.PlayerProperties;
 import org.chromium.chrome.browser.readaloud.player.R;
 import org.chromium.chrome.browser.readaloud.player.TouchDelegateUtil;
+import org.chromium.chrome.modules.readaloud.PlaybackArgs.PlaybackMode;
 import org.chromium.chrome.modules.readaloud.PlaybackListener;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetContent;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetController;
@@ -160,6 +163,14 @@ public class ExpandedPlayerSheetContent implements BottomSheetContent {
 
     public void hide() {
         mBottomSheetController.hideContent(this, /* animate= */ true);
+    }
+
+    void setPlaybackMode(PlaybackMode playbackMode) {
+      // TODO(crbug.com/401256755): Implement with actual logic.
+    }
+
+    void setPlaybackModeSelectionEnabled(boolean enabled) {
+      // TODO(crbug.com/401256755): Implement with actual logic.
     }
 
     void setTitle(String title) {
@@ -338,29 +349,29 @@ public class ExpandedPlayerSheetContent implements BottomSheetContent {
     }
 
     @Override
-    public int getSheetContentDescriptionStringId() {
+    public @NonNull String getSheetContentDescription(Context context) {
         // "'Listen to this page' player."
         // Automatically appended: "Swipe down to close."
-        return R.string.readaloud_player_name;
+        return context.getString(R.string.readaloud_player_name);
     }
 
     @Override
-    public int getSheetHalfHeightAccessibilityStringId() {
+    public @StringRes int getSheetHalfHeightAccessibilityStringId() {
         Log.e(
                 TAG,
                 "Tried to get half height accessibility string, but half height isn't supported.");
         assert false;
-        return 0;
+        return Resources.ID_NULL;
     }
 
     @Override
-    public int getSheetFullHeightAccessibilityStringId() {
+    public @StringRes int getSheetFullHeightAccessibilityStringId() {
         // "Read Aloud player opened at full height."
         return R.string.readaloud_player_opened_at_full_height;
     }
 
     @Override
-    public int getSheetClosedAccessibilityStringId() {
+    public @StringRes int getSheetClosedAccessibilityStringId() {
         // "Read Aloud player minimized."
         return R.string.readaloud_player_minimized;
     }

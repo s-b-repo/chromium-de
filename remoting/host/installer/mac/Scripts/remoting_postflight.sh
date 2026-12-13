@@ -18,6 +18,8 @@ ENABLED_FILE_BACKUP="$ENABLED_FILE.backup"
 HOST_BUNDLE_NAME=@@HOST_BUNDLE_NAME@@
 HOST_SERVICE_BINARY="$HELPERTOOLS/$HOST_BUNDLE_NAME/Contents/MacOS/remoting_me2me_host_service"
 HOST_LEGACY_BUNDLE_NAME=@@HOST_LEGACY_BUNDLE_NAME@@
+NATIVE_MESSAGING_HOST_BUNDLE_NAME=@@NATIVE_MESSAGING_HOST_BUNDLE_NAME@@
+REMOTE_ASSISTANCE_HOST_BUNDLE_NAME=@@REMOTE_ASSISTANCE_HOST_BUNDLE_NAME@@
 HOST_EXE="$HELPERTOOLS/$HOST_BUNDLE_NAME/Contents/MacOS/remoting_me2me_host"
 USERS_TMP_FILE="$HOST_SERVICE_BINARY.users"
 
@@ -122,21 +124,35 @@ fi
 rm -rf "$HELPERTOOLS/$HOST_LEGACY_BUNDLE_NAME"
 ln -s "$HELPERTOOLS/$HOST_BUNDLE_NAME" "$HELPERTOOLS/$HOST_LEGACY_BUNDLE_NAME"
 
-# Load the service for each user for whom the service was unloaded in the
+# Create symlinks to icudtl.dat for sub-bundles. They need the same file in the
+# Resources directory, so we use symlink to save space.
+rm -f "$HELPERTOOLS/$HOST_BUNDLE_NAME/Contents/MacOS/$NATIVE_MESSAGING_HOST_BUNDLE_NAME/Contents/Resources/icudtl.dat"
+ln -s "$HELPERTOOLS/$HOST_BUNDLE_NAME/Contents/Resources/icudtl.dat" \
+    "$HELPERTOOLS/$HOST_BUNDLE_NAME/Contents/MacOS/$NATIVE_MESSAGING_HOST_BUNDLE_NAME/Contents/Resources/icudtl.dat"
+rm -f "$HELPERTOOLS/$HOST_BUNDLE_NAME/Contents/MacOS/$REMOTE_ASSISTANCE_HOST_BUNDLE_NAME/Contents/Resources/icudtl.dat"
+ln -s "$HELPERTOOLS/$HOST_BUNDLE_NAME/Contents/Resources/icudtl.dat" \
+    "$HELPERTOOLS/$HOST_BUNDLE_NAME/Contents/MacOS/$REMOTE_ASSISTANCE_HOST_BUNDLE_NAME/Contents/Resources/icudtl.dat"
+
+# Load the broker service. It must be loaded unconditionally, since the ME2ME
+# native messaging host won't load it. The service is on-demand and won't be
+# started until a host process connects to
+# chromoting.agent_process_broker_mojo_ipc.
+logger Loading broker service
+launchctl load -w $BROKER_PLIST
+
+# Load the host service for each user for whom the service was unloaded in the
 # preflight script (this includes the root user, in case only the login screen
 # is being remoted and this is a Keystone-triggered update).
-# Also, in case this is a fresh install, load the service for the user running
+# Also, in case this is a fresh install (where $USER is not "root", but the
+# script still has root privileges), load the host service for the user running
 # the installer, so they don't have to log out and back in again.
 if [[ -n "$USER" && "$USER" != "root" ]]; then
   id -u "$USER" >> "$USERS_TMP_FILE"
 fi
 
 if [[ -r "$USERS_TMP_FILE" ]]; then
-  logger Starting broker service
-  launchctl load -w $BROKER_PLIST
-
   for uid in $(sort "$USERS_TMP_FILE" | uniq); do
-    logger Starting service for user "$uid".
+    logger Starting host service for user "$uid".
 
     load="launchctl load -w -S Aqua $PLIST"
     start="launchctl start $SERVICE_NAME"
