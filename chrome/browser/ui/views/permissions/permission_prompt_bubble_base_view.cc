@@ -47,6 +47,22 @@ DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(PermissionPromptBubbleBaseView,
 DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(PermissionPromptBubbleBaseView,
                                       kAllowOnceButtonElementId);
 
+namespace {
+std::string GetPermissionActionString(
+    PermissionPromptBubbleBaseView::PermissionDialogButton button) {
+  switch (button) {
+    case PermissionPromptBubbleBaseView::PermissionDialogButton::kAccept:
+      return "Accepted";
+    case PermissionPromptBubbleBaseView::PermissionDialogButton::kAcceptOnce:
+      return "AcceptedOnce";
+    case PermissionPromptBubbleBaseView::PermissionDialogButton::kDeny:
+      return "Denied";
+    default:
+      NOTREACHED();
+  }
+}
+}  // namespace
+
 PermissionPromptBubbleBaseView::PermissionPromptBubbleBaseView(
     Browser* browser,
     base::WeakPtr<permissions::PermissionPrompt::Delegate> delegate,
@@ -73,7 +89,8 @@ PermissionPromptBubbleBaseView::PermissionPromptBubbleBaseView(
 PermissionPromptBubbleBaseView::~PermissionPromptBubbleBaseView() = default;
 
 void PermissionPromptBubbleBaseView::CreatePermissionButtons(
-    const std::u16string& allow_always_text) {
+    const std::u16string& allow_always_text,
+    const std::u16string& block_text) {
   if (is_one_time_permission_) {
     SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
 
@@ -105,16 +122,12 @@ void PermissionPromptBubbleBaseView::CreatePermissionButtons(
                                      kAllowButtonElementId);
     allow_always_button->SetID(GetViewId(PermissionDialogButton::kAccept));
 
-    int block_message_id =
-        permissions::feature_params::kUseStrongerPromptLanguage.Get()
-            ? IDS_PERMISSION_NEVER_ALLOW
-            : IDS_PERMISSION_DONT_ALLOW;
     auto block_button = std::make_unique<views::MdTextButton>(
         base::BindRepeating(&PermissionPromptBubbleBaseView::
                                 FilterUnintenedEventsAndRunCallbacks,
                             base::Unretained(this),
                             GetViewId(PermissionDialogButton::kDeny)),
-        l10n_util::GetStringUTF16(block_message_id));
+        block_text);
     block_button->SetProperty(views::kElementIdentifierKey,
                               kBlockButtonElementId);
     block_button->SetID(GetViewId(PermissionDialogButton::kDeny));
@@ -168,7 +181,7 @@ void PermissionPromptBubbleBaseView::CreateExtraTextLabel(
                                          VIEW_ID_PERMISSION_PROMPT_EXTRA_TEXT)
                               .Build();
   extra_text_label->SetTextStyle(views::style::STYLE_BODY_3);
-  extra_text_label->SetEnabledColorId(kColorPermissionPromptRequestText);
+  extra_text_label->SetEnabledColor(kColorPermissionPromptRequestText);
   AddChildView(std::move(extra_text_label));
 }
 
@@ -231,13 +244,19 @@ bool PermissionPromptBubbleBaseView::ShouldShowCloseButton() const {
 
 void PermissionPromptBubbleBaseView::ClosingPermission() {
   DCHECK_EQ(prompt_style_, PermissionPromptStyle::kBubbleOnly);
+
   if (delegate_) {
+    permissions::PermissionUmaUtil::RecordActionBrowserAlwaysActive(
+        request_type(), "Dismissed", record_browser_always_active_value());
     delegate_->Dismiss();
   }
 }
 
 void PermissionPromptBubbleBaseView::RunButtonCallback(int button_id) {
   PermissionDialogButton button = GetPermissionDialogButton(button_id);
+  permissions::PermissionUmaUtil::RecordActionBrowserAlwaysActive(
+      request_type(), GetPermissionActionString(button),
+      record_browser_always_active_value());
   BrowserView* browser_view = BrowserView::GetBrowserViewForBrowser(browser());
   if (browser_view && browser_view->GetLocationBarView()->GetChipController() &&
       browser_view->GetLocationBarView()
@@ -275,7 +294,7 @@ void PermissionPromptBubbleBaseView::RunButtonCallback(int button_id) {
       delegate_->Deny();
       return;
   }
-  NOTREACHED_IN_MIGRATION();
+  NOTREACHED();
 }
 
 std::u16string PermissionPromptBubbleBaseView::GetPermissionFragmentForTesting()

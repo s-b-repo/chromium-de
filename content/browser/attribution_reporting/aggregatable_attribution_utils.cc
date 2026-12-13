@@ -7,40 +7,41 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <algorithm>
 #include <iterator>
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "base/check.h"
-#include "base/feature_list.h"
+#include "base/containers/flat_tree.h"
 #include "base/functional/overloaded.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/numerics/checked_math.h"
 #include "base/numerics/clamped_math.h"
 #include "base/numerics/safe_conversions.h"
-#include "base/ranges/algorithm.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/time/time.h"
 #include "base/values.h"
+#include "components/attribution_reporting/aggregatable_named_budget_defs.h"
 #include "components/attribution_reporting/aggregatable_trigger_config.h"
 #include "components/attribution_reporting/aggregatable_trigger_data.h"
 #include "components/attribution_reporting/aggregatable_utils.h"
 #include "components/attribution_reporting/aggregatable_values.h"
 #include "components/attribution_reporting/aggregation_keys.h"
 #include "components/attribution_reporting/constants.h"
-#include "components/attribution_reporting/features.h"
 #include "components/attribution_reporting/filters.h"
 #include "components/attribution_reporting/source_registration_time_config.mojom.h"
 #include "components/attribution_reporting/source_type.mojom-forward.h"
 #include "components/attribution_reporting/suitable_origin.h"
 #include "content/browser/aggregation_service/aggregatable_report.h"
-#include "content/browser/aggregation_service/aggregation_service_features.h"
+#include "content/browser/attribution_reporting/aggregatable_named_budget_pair.h"
 #include "content/browser/attribution_reporting/attribution_info.h"
 #include "content/browser/attribution_reporting/attribution_report.h"
+#include "content/browser/attribution_reporting/stored_source.h"
 #include "net/base/schemeful_site.h"
-#include "third_party/abseil-cpp/absl/types/variant.h"
 #include "third_party/blink/public/mojom/aggregation_service/aggregatable_report.mojom.h"
 
 namespace content {
@@ -58,22 +59,14 @@ std::string SerializeTimeRoundedDownToWholeDayInSeconds(base::Time time) {
                               base::Time::kMillisecondsPerSecond);
 }
 
-bool IsAggregatableFilteringIdsEnabled() {
-  return base::FeatureList::IsEnabled(
-             attribution_reporting::features::
-                 kAttributionReportingAggregatableFilteringIds) &&
-         base::FeatureList::IsEnabled(
-             kPrivacySandboxAggregationServiceFilteringIds);
-}
-
 }  // namespace
 
 std::vector<blink::mojom::AggregatableReportHistogramContribution>
 CreateAggregatableHistogram(
     const attribution_reporting::FilterData& source_filter_data,
     attribution_reporting::mojom::SourceType source_type,
-    const base::Time& source_time,
-    const base::Time& trigger_time,
+    base::Time source_time,
+    base::Time trigger_time,
     const attribution_reporting::AggregationKeys& keys,
     const std::vector<attribution_reporting::AggregatableTriggerData>&
         aggregatable_trigger_data,
@@ -105,7 +98,6 @@ CreateAggregatableHistogram(
 
   std::vector<blink::mojom::AggregatableReportHistogramContribution>
       contributions;
-  const bool filtering_id_enabled = IsAggregatableFilteringIdsEnabled();
   for (const auto& aggregatable_value : aggregatable_values) {
     if (source_filter_data.Matches(source_type, source_time, trigger_time,
                                    aggregatable_value.filters())) {
@@ -117,14 +109,9 @@ CreateAggregatableHistogram(
           continue;
         }
 
-        std::optional<uint64_t> filtering_id;
-        if (filtering_id_enabled) {
-          filtering_id = value->second.filtering_id();
-        }
-
         contributions.emplace_back(
             key, base::checked_cast<int32_t>(value->second.value()),
-            filtering_id);
+            value->second.filtering_id());
       }
       break;
     }
@@ -177,7 +164,7 @@ CreateAggregatableHistogram(
 std::optional<AggregatableReportRequest> CreateAggregatableReportRequest(
     const AttributionReport& report) {
   const auto* aggregatable_data =
-      absl::get_if<AttributionReport::AggregatableData>(&report.data());
+      std::get_if<AttributionReport::AggregatableData>(&report.data());
   DCHECK(aggregatable_data);
 
   std::vector<blink::mojom::AggregatableReportHistogramContribution>
@@ -205,19 +192,6 @@ std::optional<AggregatableReportRequest> CreateAggregatableReportRequest(
   SetAttributionDestination(
       additional_fields, net::SchemefulSite(attribution_info.context_origin));
 
-  std::optional<size_t> filtering_id_max_bytes;
-  if (IsAggregatableFilteringIdsEnabled()) {
-    filtering_id_max_bytes = aggregatable_data->aggregatable_trigger_config()
-                                 .aggregatable_filtering_id_max_bytes()
-                                 .value();
-  } else {
-    // We clear the filtering ids to avoid hitting `FilteringIdsFitInMaxBytes()`
-    // invalidly in case that filtering ids were unexpectedly set in the db for
-    // some reason like db corruption.
-    for (auto& contribution : contributions) {
-      contribution.filtering_id.reset();
-    }
-  }
   return AggregatableReportRequest::Create(
       AggregationServicePayloadContents(
           AggregationServicePayloadContents::Operation::kHistogram,
@@ -229,14 +203,13 @@ std::optional<AggregatableReportRequest> CreateAggregatableReportRequest(
               : std::nullopt,
           /*max_contributions_allowed=*/
           attribution_reporting::kMaxAggregationKeysPerSource,
-          filtering_id_max_bytes),
+          aggregatable_data->aggregatable_trigger_config()
+              .aggregatable_filtering_id_max_bytes()
+              .value()),
       AggregatableReportSharedInfo(
           report.initial_report_time(), report.external_report_id(),
           report.reporting_origin(), debug_mode, std::move(additional_fields),
-          filtering_id_max_bytes.has_value()
-              ? AttributionReport::AggregatableData::
-                    kVersionWithFlexibleContributionFiltering
-              : AttributionReport::AggregatableData::kVersion,
+          AttributionReport::AggregatableData::kVersion,
           AttributionReport::AggregatableData::kApiIdentifier),
       // The returned request cannot be serialized due to the null `delay_type`.
       /*delay_type=*/std::nullopt);
@@ -256,6 +229,23 @@ base::CheckedNumeric<int64_t> GetTotalAggregatableValues(
 void SetAttributionDestination(base::Value::Dict& dict,
                                const net::SchemefulSite& destination) {
   dict.Set("attribution_destination", destination.Serialize());
+}
+
+StoredSource::AggregatableNamedBudgets ConvertNamedBudgetsMap(
+    const attribution_reporting::AggregatableNamedBudgetDefs& reg_budgets) {
+  StoredSource::AggregatableNamedBudgets::container_type named_budgets;
+  const auto& reg_budget_map = reg_budgets.budgets();
+  named_budgets.reserve(reg_budget_map.size());
+
+  for (const auto& [name, original_budget] : reg_budget_map) {
+    // Budget already validated from parsing.
+    auto budget_pair = AggregatableNamedBudgetPair::Create(
+        original_budget, /*remaining_budget=*/original_budget);
+    DCHECK(budget_pair.has_value());
+    named_budgets.emplace_back(name, *std::move(budget_pair));
+  };
+  return StoredSource::AggregatableNamedBudgets(base::sorted_unique,
+                                                std::move(named_budgets));
 }
 
 }  // namespace content

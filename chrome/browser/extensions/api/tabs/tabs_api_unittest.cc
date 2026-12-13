@@ -2,13 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/40285824): Remove this and convert code to safer constructs.
-#pragma allow_unsafe_buffers
-#endif
-
 #include "chrome/browser/extensions/api/tabs/tabs_api.h"
 
+#include <array>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -29,6 +25,8 @@
 #include "chrome/browser/ui/browser.h"
 #include "chrome/browser/ui/browser_list.h"
 #include "chrome/browser/ui/tabs/saved_tab_groups/saved_tab_group_utils.h"
+#include "chrome/browser/ui/tabs/split_tab_collection.h"
+#include "chrome/browser/ui/tabs/split_tab_visual_data.h"
 #include "chrome/browser/ui/tabs/tab_group.h"
 #include "chrome/browser/ui/tabs/tab_group_model.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
@@ -127,8 +125,6 @@ class TabsApiUnitTest : public ExtensionServiceTestBase {
         browser()->profile());
   }
 
-  void MaybeSaveLocalTabGroup(const tab_groups::LocalTabGroupID& local_id);
-
 #if BUILDFLAG(IS_CHROMEOS)
   aura::Window* root_window() { return test_helper_.GetContext(); }
 #endif
@@ -184,21 +180,6 @@ void TabsApiUnitTest::TearDown() {
 #if BUILDFLAG(IS_CHROMEOS)
   test_helper_.TearDown();
 #endif
-}
-
-void TabsApiUnitTest::MaybeSaveLocalTabGroup(
-    const tab_groups::LocalTabGroupID& local_id) {
-  if (tab_groups::IsTabGroupsSaveV2Enabled()) {
-    // In V2, all tab groups are automatically saved by default. For this
-    // reason, there is no need to manually save the group again.
-    return;
-  }
-
-  tab_groups::SavedTabGroup saved_group =
-      tab_groups::SavedTabGroupUtils::CreateSavedTabGroupFromLocalId(local_id);
-  sync_service()->SaveGroup(std::move(saved_group));
-
-  ASSERT_TRUE(sync_service()->GetGroup(local_id));
 }
 
 bool TabsApiUnitTest::CommitPendingLoadForController(
@@ -320,13 +301,16 @@ TEST_F(TabsApiUnitTest, IsTabStripEditable) {
 }
 
 TEST_F(TabsApiUnitTest, QueryWithoutTabsPermission) {
-  GURL tab_urls[] = {GURL("http://www.google.com"),
-                     GURL("http://www.example.com"),
-                     GURL("https://www.google.com")};
-  std::string tab_titles[] = {"", "Sample title", "Sample title"};
+  auto tab_urls = std::to_array<GURL>({
+      GURL("http://www.google.com"),
+      GURL("http://www.example.com"),
+      GURL("https://www.google.com"),
+  });
+  auto tab_titles =
+      std::to_array<std::string>({"", "Sample title", "Sample title"});
 
   // Add 3 web contentses to the browser.
-  content::WebContents* web_contentses[std::size(tab_urls)];
+  std::array<content::WebContents*, std::size(tab_urls)> web_contentses;
   for (size_t i = 0; i < std::size(tab_urls); ++i) {
     std::unique_ptr<content::WebContents> web_contents =
         content::WebContentsTester::CreateTestWebContents(profile(), nullptr);
@@ -371,13 +355,16 @@ TEST_F(TabsApiUnitTest, QueryWithoutTabsPermission) {
 }
 
 TEST_F(TabsApiUnitTest, QueryWithHostPermission) {
-  GURL tab_urls[] = {GURL("http://www.google.com"),
-                     GURL("http://www.example.com"),
-                     GURL("https://www.google.com/test")};
-  std::string tab_titles[] = {"", "Sample title", "Sample title"};
+  auto tab_urls = std::to_array<GURL>({
+      GURL("http://www.google.com"),
+      GURL("http://www.example.com"),
+      GURL("https://www.google.com/test"),
+  });
+  auto tab_titles =
+      std::to_array<std::string>({"", "Sample title", "Sample title"});
 
   // Add 3 web contentses to the browser.
-  content::WebContents* web_contentses[std::size(tab_urls)];
+  std::array<content::WebContents*, std::size(tab_urls)> web_contentses;
   for (size_t i = 0; i < std::size(tab_urls); ++i) {
     std::unique_ptr<content::WebContents> web_contents =
         content::WebContentsTester::CreateTestWebContents(profile(), nullptr);
@@ -593,8 +580,6 @@ TEST_F(TabsApiUnitTest, TabsUpdateSavedTabGroupTab) {
       ->GetTabGroup(group)
       ->SetVisualData(visual_data);
 
-  MaybeSaveLocalTabGroup(group);
-
   EXPECT_TRUE(
       ExtensionTabUtil::TabIsInSavedTabGroup(raw_contents, GetTabStripModel()));
 
@@ -617,11 +602,9 @@ TEST_F(TabsApiUnitTest, TabsUpdateSavedTabGroupTab) {
   {  // Reset the active states, and then test highlighted for a saved tab.
     GetTabStripModel()->ActivateTabAt(
         GetTabStripModel()->GetIndexOfWebContents(raw_non_updated_contents));
-    if (GetTabStripModel()->IsTabSelected(
-            GetTabStripModel()->GetIndexOfWebContents(raw_contents))) {
-      GetTabStripModel()->ToggleSelectionAt(
-          GetTabStripModel()->GetIndexOfWebContents(raw_contents));
-    }
+    GetTabStripModel()->DeselectTabAt(
+        GetTabStripModel()->GetIndexOfWebContents(raw_contents));
+
     scoped_refptr<const Extension> extension =
         ExtensionBuilder("UpdateTest").Build();
     auto function = base::MakeRefCounted<TabsUpdateFunction>();
@@ -638,11 +621,9 @@ TEST_F(TabsApiUnitTest, TabsUpdateSavedTabGroupTab) {
   {  // Reset the active states, and then test selected state for a saved tab.
     GetTabStripModel()->ActivateTabAt(
         GetTabStripModel()->GetIndexOfWebContents(raw_non_updated_contents));
-    if (GetTabStripModel()->IsTabSelected(
-            GetTabStripModel()->GetIndexOfWebContents(raw_contents))) {
-      GetTabStripModel()->ToggleSelectionAt(
-          GetTabStripModel()->GetIndexOfWebContents(raw_contents));
-    }
+    GetTabStripModel()->DeselectTabAt(
+        GetTabStripModel()->GetIndexOfWebContents(raw_contents));
+
     scoped_refptr<const Extension> extension =
         ExtensionBuilder("UpdateTest").Build();
     auto function = base::MakeRefCounted<TabsUpdateFunction>();
@@ -979,8 +960,6 @@ TEST_F(TabsApiUnitTest, TabsMoveSavedTabGroupTabAllowed) {
       ->GetTabGroup(group)
       ->SetVisualData(visual_data);
 
-  MaybeSaveLocalTabGroup(group);
-
   // Use the TabsUpdateFunction to navigate to chromium.org
   int tab_extension_id = sessions::SessionTabHelper::IdForTab(
                              GetTabStripModel()->GetWebContentsAt(0))
@@ -1242,7 +1221,6 @@ TEST_F(TabsApiUnitTest, TabsGroupForSavedTabGroupTab) {
 
   // group the first tab. make sure its saved.
   tab_groups::TabGroupId old_group = GetTabStripModel()->AddToNewGroup({0});
-  MaybeSaveLocalTabGroup(old_group);
 
   // with extensions group the 2 tabs into a new group.
   auto function = base::MakeRefCounted<TabsGroupFunction>();
@@ -1339,8 +1317,6 @@ TEST_F(TabsApiUnitTest, TabsUngroupSingleGroupForSavedTabGroup) {
       ->group_model()
       ->GetTabGroup(group)
       ->SetVisualData(visual_data);
-
-  MaybeSaveLocalTabGroup(group);
 
   auto function = base::MakeRefCounted<TabsUngroupFunction>();
   function->set_extension(extension);
@@ -1507,8 +1483,6 @@ TEST_F(TabsApiUnitTest, TabsGoForwardAndBackSavedTabGroupTab) {
       ->group_model()
       ->GetTabGroup(group)
       ->SetVisualData(visual_data);
-
-  MaybeSaveLocalTabGroup(group);
 
   {
     auto goback_function = base::MakeRefCounted<TabsGoBackFunction>();
@@ -1806,14 +1780,39 @@ TEST_F(TabsApiUnitTest, TabsDiscardSavedTabGroupTabNotAllowed) {
       ->GetTabGroup(group)
       ->SetVisualData(visual_data);
 
-  MaybeSaveLocalTabGroup(group);
-
   // The tab discard function should fail.
   auto function = base::MakeRefCounted<TabsDiscardFunction>();
   function->set_extension(extension);
   EXPECT_TRUE(api_test_utils::RunFunction(
       function.get(), base::StringPrintf("[%d]", tab_id), profile(),
       api_test_utils::FunctionMode::kNone));
+}
+
+TEST_F(TabsApiUnitTest, SplitTabsWithHighlightFunction) {
+  // Add a couple of web contents to the browser and mark them as split.
+  for (int i = 0; i < /*numTabs=*/2; ++i) {
+    std::unique_ptr<content::WebContents> contents(
+        content::WebContentsTester::CreateTestWebContents(profile(), nullptr));
+    CreateSessionServiceTabHelper(contents.get());
+    GetTabStripModel()->AppendWebContents(std::move(contents),
+                                          /*foreground=*/true);
+  }
+  GetTabStripModel()->ActivateTabAt(0);
+  GetTabStripModel()->AddToNewSplit({1},
+                                    split_tabs::SplitTabLayout::kHorizontal);
+
+  // Run extension to highlight tabs
+  auto extension = CreateTabsExtension();
+  std::string args = base::StringPrintf("[{\"tabs\": [%d]}]", 0);
+  scoped_refptr<TabsHighlightFunction> function =
+      base::MakeRefCounted<TabsHighlightFunction>();
+  function->set_extension(extension);
+  ASSERT_TRUE(api_test_utils::RunFunction(function.get(), args, profile(),
+                                          api_test_utils::FunctionMode::kNone));
+
+  // Check that both sides of the split are selected.
+  ASSERT_TRUE(GetTabStripModel()->selection_model().IsSelected(0));
+  ASSERT_TRUE(GetTabStripModel()->selection_model().IsSelected(1));
 }
 
 #if BUILDFLAG(IS_CHROMEOS)
@@ -1858,8 +1857,6 @@ TEST_F(TabsApiUnitTest,
       ->group_model()
       ->GetTabGroup(group)
       ->SetVisualData(visual_data);
-
-  MaybeSaveLocalTabGroup(group);
 
   // The tab discard function should not fail.
   auto function = base::MakeRefCounted<TabsDiscardFunction>();

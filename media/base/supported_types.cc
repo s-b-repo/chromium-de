@@ -10,7 +10,6 @@
 #include "base/no_destructor.h"
 #include "base/notreached.h"
 #include "build/build_config.h"
-#include "build/chromeos_buildflags.h"
 #include "media/base/media.h"
 #include "media/base/media_client.h"
 #include "media/base/media_switches.h"
@@ -67,6 +66,12 @@ GetSupplementalDecoderVideoProfileCache() {
 
 SupplementalProfileCache<AudioType>* GetSupplementalDecoderAudioTypeCache() {
   static base::NoDestructor<SupplementalProfileCache<AudioType>> cache;
+  return cache.get();
+}
+
+SupplementalProfileCache<VideoCodecProfile>*
+GetSupplementalEncoderVideoProfileCache() {
+  static base::NoDestructor<SupplementalProfileCache<VideoCodecProfile>> cache;
   return cache.get();
 }
 
@@ -229,27 +234,17 @@ bool IsDecoderHevcProfileSupported(const VideoType& type) {
   }
 
 #if BUILDFLAG(ENABLE_PLATFORM_HEVC)
-#if BUILDFLAG(PLATFORM_HAS_OPTIONAL_HEVC_SUPPORT)
-#if BUILDFLAG(IS_CHROMEOS_LACROS)
-  // TODO(b/171813538): For Lacros, the supplemental profile cache will be
-  // asking lacros-gpu, but we will be doing decoding in ash-gpu. Until the
-  // codec detection is plumbed through to ash-gpu we can do this extra check
-  // for HEVC support.
-  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
-          switches::kLacrosEnablePlatformHevc)) {
-    return true;
-  }
-#endif  // BUILDFLAG(IS_CHROMEOS_LACROS)
-#if BUILDFLAG(IS_CHROMEOS_ASH)
+#if BUILDFLAG(PLATFORM_HAS_OPTIONAL_HEVC_DECODE_SUPPORT)
+#if BUILDFLAG(IS_CHROMEOS)
   if (!base::FeatureList::IsEnabled(kPlatformHEVCDecoderSupport)) {
     return false;
   }
-#endif  // BUILDFLAG(IS_CHROMEOS_ASH)
+#endif  // BUILDFLAG(IS_CHROMEOS)
   return GetSupplementalDecoderVideoProfileCache()->IsProfileSupported(
       type.profile);
 #else
   return true;
-#endif  // BUIDFLAG(PLATFORM_HAS_OPTIONAL_HEVC_SUPPORT)
+#endif  // BUIDFLAG(PLATFORM_HAS_OPTIONAL_HEVC_DECODE_SUPPORT)
 #else
   return false;
 #endif  // BUILDFLAG(ENABLE_PLATFORM_HEVC)
@@ -284,10 +279,11 @@ bool IsDecoderVp9ProfileSupported(const VideoType& type) {
       return vpx_supports_hbd;
 #endif  // BUILDFLAG(IS_ANDROID)
     default:
-      NOTREACHED_IN_MIGRATION();
+      NOTREACHED();
   }
-#endif  // BUILDFLAG(ENABLE_LIBVPX)
+#else
   return false;
+#endif  // BUILDFLAG(ENABLE_LIBVPX)
 }
 
 bool IsDecoderAV1Supported(const VideoType& type) {
@@ -316,8 +312,8 @@ bool IsDecoderAACSupported(const AudioType& type) {
 }
 
 bool IsDecoderDolbyVisionProfileSupported(const VideoType& type) {
-#if BUILDFLAG(ENABLE_PLATFORM_HEVC) &&               \
-    BUILDFLAG(PLATFORM_HAS_OPTIONAL_HEVC_SUPPORT) && \
+#if BUILDFLAG(ENABLE_PLATFORM_HEVC) &&                      \
+    BUILDFLAG(PLATFORM_HAS_OPTIONAL_HEVC_DECODE_SUPPORT) && \
     BUILDFLAG(ENABLE_PLATFORM_DOLBY_VISION)
   return GetSupplementalDecoderVideoProfileCache()->IsProfileSupported(
       type.profile);
@@ -351,6 +347,75 @@ bool IsDecoderDolbyAc4Supported(const AudioType& type) {
         // BUILDFLAG(ENABLE_MOJO_AUDIO_DECODER) && BUILDFLAG(IS_WIN)
 }
 
+bool IsEncoderH264BuiltInVideoType(const VideoType& type) {
+#if BUILDFLAG(ENABLE_OPENH264) && BUILDFLAG(USE_PROPRIETARY_CODECS)
+  switch (type.profile) {
+    case H264PROFILE_BASELINE:
+    case H264PROFILE_MAIN:
+    case H264PROFILE_HIGH:
+    case H264PROFILE_EXTENDED:
+      return true;
+    case H264PROFILE_HIGH10PROFILE:
+    case H264PROFILE_HIGH422PROFILE:
+    case H264PROFILE_HIGH444PREDICTIVEPROFILE:
+    case H264PROFILE_SCALABLEBASELINE:
+    case H264PROFILE_SCALABLEHIGH:
+    case H264PROFILE_STEREOHIGH:
+    case H264PROFILE_MULTIVIEWHIGH:
+      // Although some of these profiles are supported by openH264, but we don't
+      // wire them for now.
+      return false;
+    default:
+      NOTREACHED();
+  }
+#else
+  return false;
+#endif  // BUILDFLAG(ENABLE_OPENH264) && BUILDFLAG(USE_PROPRIETARY_CODECS)
+}
+
+bool IsEncoderVp8BuiltInVideoType(const VideoType& type) {
+  return BUILDFLAG(ENABLE_LIBVPX);
+}
+
+bool IsEncoderVp9BuiltInVideoType(const VideoType& type) {
+#if BUILDFLAG(ENABLE_LIBVPX)
+  // High bit depth capabilities may be toggled via LibVPX config flags.
+  static const bool vpx_supports_hbd = (vpx_codec_get_caps(vpx_codec_vp9_dx()) &
+                                        VPX_CODEC_CAP_HIGHBITDEPTH) != 0;
+
+  switch (type.profile) {
+    // LibVPX always supports Profiles 0 and 1.
+    case VP9PROFILE_PROFILE0:
+    case VP9PROFILE_PROFILE1:
+      return true;
+    case VP9PROFILE_PROFILE2:
+    case VP9PROFILE_PROFILE3:
+      return vpx_supports_hbd;
+    default:
+      NOTREACHED();
+  }
+#else
+  return false;
+#endif  // BUILDFLAG(ENABLE_LIBVPX)
+}
+
+bool IsEncoderAv1BuiltInVideoType(const VideoType& type) {
+#if BUILDFLAG(ENABLE_LIBAOM)
+  switch (type.profile) {
+    case AV1PROFILE_PROFILE_MAIN:
+    case AV1PROFILE_PROFILE_HIGH:
+      return true;
+    case AV1PROFILE_PROFILE_PRO:
+      // We don't build libaom with high bit depth support.
+      return false;
+    default:
+      NOTREACHED();
+  }
+#else
+  return false;
+#endif  // BUILDFLAG(ENABLE_LIBAOM)
+}
+
 }  // namespace
 
 bool IsDecoderSupportedAudioType(const AudioType& type) {
@@ -363,6 +428,13 @@ bool IsDecoderSupportedVideoType(const VideoType& type) {
   if (auto* media_client = GetMediaClient())
     return media_client->IsDecoderSupportedVideoType(type);
   return IsDefaultDecoderSupportedVideoType(type);
+}
+
+bool IsEncoderSupportedVideoType(const VideoType& type) {
+  if (auto* media_client = GetMediaClient()) {
+    return media_client->IsEncoderSupportedVideoType(type);
+  }
+  return IsDefaultEncoderSupportedVideoType(type);
 }
 
 // TODO(chcunningham): Add platform specific logic for Android (move from
@@ -445,10 +517,76 @@ bool IsDefaultDecoderSupportedAudioType(const AudioType& type) {
   }
 }
 
+bool IsDefaultEncoderSupportedVideoType(const VideoType& type) {
+#if !BUILDFLAG(USE_PROPRIETARY_CODECS)
+  if (IsVideoCodecProprietary(type.codec)) {
+    return false;
+  }
+#endif
+
+  if (IsEncoderBuiltInVideoType(type)) {
+    return true;
+  }
+
+  if (IsEncoderOptionalVideoType(type)) {
+    return GetSupplementalEncoderVideoProfileCache()->IsProfileSupported(
+        type.profile);
+  }
+
+  return false;
+}
+
+bool IsEncoderBuiltInVideoType(const VideoType& type) {
+  switch (type.codec) {
+    case VideoCodec::kH264:
+      return IsEncoderH264BuiltInVideoType(type);
+    case VideoCodec::kVP8:
+      return IsEncoderVp8BuiltInVideoType(type);
+    case VideoCodec::kAV1:
+      return IsEncoderAv1BuiltInVideoType(type);
+    case VideoCodec::kVP9:
+      return IsEncoderVp9BuiltInVideoType(type);
+    case VideoCodec::kHEVC:
+    case VideoCodec::kTheora:
+    case VideoCodec::kDolbyVision:
+    case VideoCodec::kUnknown:
+    case VideoCodec::kVC1:
+    case VideoCodec::kMPEG2:
+    case VideoCodec::kMPEG4:
+      return false;
+  }
+}
+
+bool IsEncoderOptionalVideoType(const media::VideoType& type) {
+  if (IsEncoderBuiltInVideoType(type)) {
+    return false;
+  }
+  switch (type.codec) {
+    case media::VideoCodec::kH264:
+      // Android and iOS won't bundle OpenH264.
+      return BUILDFLAG(USE_PROPRIETARY_CODECS) && !BUILDFLAG(ENABLE_OPENH264);
+    case media::VideoCodec::kAV1:
+      // Android won't bundle libaom.
+      return !BUILDFLAG(ENABLE_LIBAOM);
+    case media::VideoCodec::kHEVC:
+      // HEVC only has platform encoder support.
+      return BUILDFLAG(PLATFORM_HAS_OPTIONAL_HEVC_ENCODE_SUPPORT);
+    case media::VideoCodec::kVP8:
+    case media::VideoCodec::kVP9:
+      return !BUILDFLAG(ENABLE_LIBVPX);
+    case media::VideoCodec::kTheora:
+    case media::VideoCodec::kDolbyVision:
+    case media::VideoCodec::kUnknown:
+    case media::VideoCodec::kVC1:
+    case media::VideoCodec::kMPEG2:
+    case media::VideoCodec::kMPEG4:
+      return false;
+  }
+}
+
 bool IsDecoderBuiltInVideoCodec(VideoCodec codec) {
 #if BUILDFLAG(ENABLE_FFMPEG_VIDEO_DECODERS) && BUILDFLAG(USE_PROPRIETARY_CODECS)
-  if (codec == VideoCodec::kH264 &&
-      base::FeatureList::IsEnabled(kBuiltInH264Decoder)) {
+  if (codec == VideoCodec::kH264) {
     return true;
   }
 #endif  // BUILDFLAG(ENABLE_FFMPEG_VIDEO_DECODERS) &&
@@ -465,6 +603,26 @@ bool IsDecoderBuiltInVideoCodec(VideoCodec codec) {
   return false;
 }
 
+bool MayHaveAndAllowSelectOSSoftwareEncoder(VideoCodec codec) {
+  // Allow OS software encoding when we don't have an equivalent
+  // software encoder.
+  constexpr bool kHasBundledH264Encoder = BUILDFLAG(ENABLE_OPENH264);
+  constexpr bool kHasOSSoftwareH264Encoder =
+      BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID);
+  constexpr bool kHasOSSoftwareHEVCEncoder =
+      BUILDFLAG(IS_MAC) && BUILDFLAG(ENABLE_HEVC_PARSER_AND_HW_DECODER);
+
+  switch (codec) {
+    case VideoCodec::kH264:
+      // Prefer the bundled encoder, if present.
+      return kHasOSSoftwareH264Encoder && !kHasBundledH264Encoder;
+    case VideoCodec::kHEVC:
+      return kHasOSSoftwareHEVCEncoder;
+    default:
+      return false;
+  }
+}
+
 void UpdateDefaultDecoderSupportedVideoProfiles(
     const base::flat_set<media::VideoCodecProfile>& profiles) {
   GetSupplementalDecoderVideoProfileCache()->UpdateCache(profiles);
@@ -473,6 +631,11 @@ void UpdateDefaultDecoderSupportedVideoProfiles(
 void UpdateDefaultDecoderSupportedAudioTypes(
     const base::flat_set<AudioType>& types) {
   GetSupplementalDecoderAudioTypeCache()->UpdateCache(types);
+}
+
+void UpdateDefaultEncoderSupportedVideoProfiles(
+    const base::flat_set<media::VideoCodecProfile>& profiles) {
+  GetSupplementalEncoderVideoProfileCache()->UpdateCache(profiles);
 }
 
 }  // namespace media

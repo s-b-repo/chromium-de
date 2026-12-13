@@ -4,6 +4,7 @@
 
 #include "chrome/browser/safe_browsing/chrome_password_protection_service.h"
 
+#include <algorithm>
 #include <memory>
 #include <string>
 
@@ -15,7 +16,6 @@
 #include "base/metrics/user_metrics_action.h"
 #include "base/observer_list.h"
 #include "base/rand_util.h"
-#include "base/ranges/algorithm.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
@@ -24,6 +24,7 @@
 #include "build/build_config.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
+#include "chrome/browser/enterprise/connectors/reporting/reporting_event_router_factory.h"
 #include "chrome/browser/history/history_service_factory.h"
 #include "chrome/browser/password_manager/account_password_store_factory.h"
 #include "chrome/browser/password_manager/password_reuse_manager_factory.h"
@@ -39,9 +40,11 @@
 #include "chrome/browser/signin/identity_manager_factory.h"
 #include "chrome/browser/sync/sync_service_factory.h"
 #include "chrome/browser/sync/user_event_service_factory.h"
+#include "chrome/common/chrome_features.h"
 #include "chrome/common/pref_names.h"
 #include "chrome/common/url_constants.h"
 #include "components/content_settings/core/browser/host_content_settings_map.h"
+#include "components/enterprise/connectors/core/reporting_event_router.h"
 #include "components/google/core/common/google_util.h"
 #include "components/omnibox/common/omnibox_features.h"
 #include "components/password_manager/core/browser/form_parsing/form_data_parser.h"
@@ -52,12 +55,12 @@
 #include "components/prefs/pref_change_registrar.h"
 #include "components/prefs/pref_service.h"
 #include "components/prefs/scoped_user_pref_update.h"
+#include "components/safe_browsing/content/browser/content_unsafe_resource_util.h"
 #include "components/safe_browsing/content/browser/password_protection/password_protection_commit_deferring_condition.h"
 #include "components/safe_browsing/content/browser/password_protection/password_protection_request_content.h"
 #include "components/safe_browsing/content/browser/safe_browsing_navigation_observer_manager.h"
 #include "components/safe_browsing/content/browser/triggers/trigger_throttler.h"
 #include "components/safe_browsing/content/browser/ui_manager.h"
-#include "components/safe_browsing/content/browser/unsafe_resource_util.h"
 #include "components/safe_browsing/content/browser/web_contents_key.h"
 #include "components/safe_browsing/content/browser/web_ui/safe_browsing_ui.h"
 #include "components/safe_browsing/core/browser/db/database_manager.h"
@@ -71,10 +74,12 @@
 #include "components/safe_browsing/core/common/safebrowsing_constants.h"
 #include "components/safe_browsing/core/common/utils.h"
 #include "components/security_interstitials/core/unsafe_resource.h"
+#include "components/security_interstitials/core/unsafe_resource_locator.h"
 #include "components/signin/public/base/consent_level.h"
 #include "components/signin/public/identity_manager/account_info.h"
 #include "components/signin/public/identity_manager/account_managed_status_finder.h"
 #include "components/signin/public/identity_manager/identity_manager.h"
+#include "components/signin/public/identity_manager/signin_constants.h"
 #include "components/strings/grit/components_strings.h"
 #include "components/sync/protocol/user_event_specifics.pb.h"
 #include "components/sync/service/sync_service.h"
@@ -131,6 +136,7 @@ using PasswordReuseEvent =
     safe_browsing::LoginReputationClientRequest::PasswordReuseEvent;
 using SafeBrowsingStatus =
     GaiaPasswordReuse::PasswordReuseDetected::SafeBrowsingStatus;
+using signin::constants::kNoHostedDomainFound;
 
 namespace safe_browsing {
 
@@ -170,9 +176,7 @@ PasswordReuseLookup::ReputationVerdict GetVerdictToLogFromResponse(
     case LoginReputationClientResponse::VERDICT_TYPE_UNSPECIFIED:
       return PasswordReuseLookup::VERDICT_UNSPECIFIED;
   }
-  NOTREACHED_IN_MIGRATION()
-      << "Unexpected response_verdict: " << response_verdict;
-  return PasswordReuseLookup::VERDICT_UNSPECIFIED;
+  NOTREACHED() << "Unexpected response_verdict: " << response_verdict;
 }
 
 // Given a |web_contents|, returns the navigation id of its last committed
@@ -425,8 +429,6 @@ bool ChromePasswordProtectionService::ShouldShowPasswordReusePageInfoBubble(
 safe_browsing::LoginReputationClientRequest::UrlDisplayExperiment
 ChromePasswordProtectionService::GetUrlDisplayExperiment() const {
   safe_browsing::LoginReputationClientRequest::UrlDisplayExperiment experiment;
-  experiment.set_simplified_url_display_enabled(
-      base::FeatureList::IsEnabled(safe_browsing::kSimplifiedUrlDisplay));
   // Delayed warnings parameters:
   experiment.set_delayed_warnings_enabled(
       base::FeatureList::IsEnabled(safe_browsing::kDelayedWarnings));
@@ -461,7 +463,7 @@ void ChromePasswordProtectionService::ShowModalWarning(
 
 #if BUILDFLAG(IS_ANDROID)
   (new PasswordReuseControllerAndroid(
-       web_contents, this, password_type,
+       web_contents, this, profile_->GetPrefs(), password_type,
        base::BindOnce(&ChromePasswordProtectionService::OnUserAction,
                       base::Unretained(this), web_contents, password_type,
                       outcome, verdict_type, verdict_token,
@@ -564,8 +566,8 @@ void ChromePasswordProtectionService::ShowInterstitial(
       base::NumberToString(static_cast<std::underlying_type_t<PasswordType>>(
           ConvertReusedPasswordAccountTypeToPasswordType(password_type)));
 
-  params.post_data = network::ResourceRequestBody::CreateFromBytes(
-      post_data.data(), post_data.size());
+  params.post_data = network::ResourceRequestBody::CreateFromCopyOfBytes(
+      base::as_byte_span(post_data));
   web_contents->OpenURL(params, /*navigation_handle_callback=*/{});
 
   LogWarningAction(WarningUIType::INTERSTITIAL, WarningAction::SHOWN,
@@ -605,8 +607,7 @@ void ChromePasswordProtectionService::OnUserAction(
       HandleResetPasswordOnInterstitial(web_contents, action);
       break;
     default:
-      NOTREACHED_IN_MIGRATION();
-      break;
+      NOTREACHED();
   }
 
 #if !BUILDFLAG(IS_ANDROID)
@@ -665,8 +666,10 @@ void ChromePasswordProtectionService::MaybeStartThreatDetailsCollection(
         SBThreatType::SB_THREAT_TYPE_SIGNED_IN_NON_SYNC_PASSWORD_REUSE;
   }
   resource.url = web_contents->GetLastCommittedURL();
-  resource.render_process_id = primary_main_frame_id.child_id;
-  resource.render_frame_token = primary_main_frame->GetFrameToken().value();
+  resource.rfh_locator =
+      security_interstitials::UnsafeResourceLocator::CreateForRenderFrameToken(
+          primary_main_frame_id.child_id,
+          primary_main_frame->GetFrameToken().value());
   resource.token = token;
   scoped_refptr<network::SharedURLLoaderFactory> url_loader_factory =
       profile_->GetDefaultStoragePartition()
@@ -679,8 +682,8 @@ void ChromePasswordProtectionService::MaybeStartThreatDetailsCollection(
       url_loader_factory, /*history_service=*/nullptr,
       SafeBrowsingNavigationObserverManagerFactory::GetForBrowserContext(
           profile_),
-      TriggerManager::GetSBErrorDisplayOptions(*profile_->GetPrefs(),
-                                               web_contents));
+      TriggerManager::GetDataCollectionPermissions(*profile_->GetPrefs(),
+                                                   web_contents));
 }
 
 void ChromePasswordProtectionService::MaybeFinishCollectingThreatDetails(
@@ -697,8 +700,8 @@ void ChromePasswordProtectionService::MaybeFinishCollectingThreatDetails(
       safe_browsing::TriggerType::GAIA_PASSWORD_REUSE,
       GetWebContentsKey(web_contents), base::Milliseconds(0), did_proceed,
       /*num_visits=*/0,
-      TriggerManager::GetSBErrorDisplayOptions(*profile_->GetPrefs(),
-                                               web_contents));
+      TriggerManager::GetDataCollectionPermissions(*profile_->GetPrefs(),
+                                                   web_contents));
 }
 
 void ChromePasswordProtectionService::MaybeLogPasswordReuseDetectedEvent(
@@ -914,9 +917,8 @@ void ChromePasswordProtectionService::MaybeLogPasswordReuseLookupEvent(
       break;
     case RequestOutcome::UNKNOWN:
     case RequestOutcome::DEPRECATED_NO_EXTENDED_REPORTING:
-      NOTREACHED_IN_MIGRATION()
-          << __FUNCTION__ << ": outcome: " << static_cast<int>(outcome);
-      break;
+      NOTREACHED() << __FUNCTION__
+                   << ": outcome: " << static_cast<int>(outcome);
   }
 }
 
@@ -1122,11 +1124,21 @@ void ChromePasswordProtectionService::OpenPasswordCheck(
 
     if (credentials_store.is_account_store &&
         credentials_store.is_profile_store) {
-      // If the compromised credential is saved in both stores, the safety
-      // check in menu Chrome settings will open so the user can review the
-      // compromised credentials in each of the stores.
-      checkup_launcher_->LaunchSafetyCheck(
-          env, web_contents->GetTopLevelNativeWindow());
+      // If the compromised credential is saved in both stores, Safety Hub in
+      // Chrome will open so the user can review the compromised credentials in
+      // both stores.
+
+      // TODO(crbug.com/397184847): While the local passwords module is not in
+      // the most recent version of Safety Check (also known as Safety Hub),
+      // show the old UI.
+      if (base::FeatureList::IsEnabled(
+              features::kSafetyHubLocalPasswordsModule)) {
+        checkup_launcher_->LaunchSafetyHub(
+            env, web_contents->GetTopLevelNativeWindow());
+      } else {
+        checkup_launcher_->LaunchSafetyCheck(
+            env, web_contents->GetTopLevelNativeWindow());
+      }
     } else {
       // In case the compromised credential is only saved in one of the stores,
       // checkup for that store will open.
@@ -1193,7 +1205,7 @@ void ChromePasswordProtectionService::HandleUserActionOnPageInfo(
     return;
   }
 
-  NOTREACHED_IN_MIGRATION();
+  NOTREACHED();
 }
 
 void ChromePasswordProtectionService::HandleResetPasswordOnInterstitial(
@@ -1253,7 +1265,7 @@ std::string ChromePasswordProtectionService::GetOrganizationName(
   if (base::FeatureList::IsEnabled(
           safe_browsing::kEnterprisePasswordReuseUiRefresh)) {
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
-    return GetPrefs()->GetString(prefs::kEnterpriseCustomLabel);
+    return GetPrefs()->GetString(prefs::kEnterpriseCustomLabelForProfile);
 #else
     return std::string();
 #endif
@@ -1298,26 +1310,42 @@ void ChromePasswordProtectionService::MaybeReportPasswordReuseDetected(
     // is called.
     std::string username_or_email =
         username.empty() ? GetAccountInfo().email : username;
-    auto* router =
+    auto* safe_browsing_event_router =
         extensions::SafeBrowsingPrivateEventRouterFactory::GetForProfile(
             profile_);
-    if (router) {
-      router->OnPolicySpecifiedPasswordReuseDetected(
+
+    if (safe_browsing_event_router) {
+      safe_browsing_event_router->OnPolicySpecifiedPasswordReuseDetected(
           main_frame_url, username_or_email, is_phishing_url, warning_shown);
+
       base::UmaHistogramBoolean(
           "PasswordProtection.GmailReportSent",
           base::EndsWith(username_or_email, "@gmail.com"));
+    }
+
+    auto* reporting_event_router = enterprise_connectors::
+        ReportingEventRouterFactory::GetForBrowserContext(profile_);
+    if (reporting_event_router) {
+      reporting_event_router->OnPasswordReuse(main_frame_url, username_or_email,
+                                              is_phishing_url, warning_shown);
     }
   }
 }
 
 void ChromePasswordProtectionService::ReportPasswordChanged() {
   if (!IsIncognito()) {
-    auto* router =
+    auto* safe_browsing_event_router =
         extensions::SafeBrowsingPrivateEventRouterFactory::GetForProfile(
             profile_);
-    if (router) {
-      router->OnPolicySpecifiedPasswordChanged(GetAccountInfo().email);
+    if (safe_browsing_event_router) {
+      safe_browsing_event_router->OnPolicySpecifiedPasswordChanged(
+          GetAccountInfo().email);
+    }
+
+    auto* reporting_event_router = enterprise_connectors::
+        ReportingEventRouterFactory::GetForBrowserContext(profile_);
+    if (reporting_event_router) {
+      reporting_event_router->OnPasswordChanged(GetAccountInfo().email);
     }
   }
 }
@@ -1661,8 +1689,8 @@ AccountInfo ChromePasswordProtectionService::GetAccountInfoForUsername(
 
   std::vector<CoreAccountInfo> signed_in_accounts =
       identity_manager->GetAccountsWithRefreshTokens();
-  auto account_iterator = base::ranges::find_if(
-      signed_in_accounts, [username](const auto& account) {
+  auto account_iterator =
+      std::ranges::find_if(signed_in_accounts, [username](const auto& account) {
         return password_manager::AreUsernamesSame(
             account.email,
             /*is_username1_gaia_account=*/true, username,
@@ -1681,20 +1709,6 @@ bool ChromePasswordProtectionService::IsInExcludedCountry() {
     return false;
   return base::Contains(GetExcludedCountries(),
                         variations_service->GetLatestCountry());
-}
-
-PasswordReuseEvent::SyncAccountType
-ChromePasswordProtectionService::GetSyncAccountType() const {
-  const AccountInfo account_info = GetAccountInfo();
-  if (!IsPrimaryAccountSignedIn()) {
-    return PasswordReuseEvent::NOT_SIGNED_IN;
-  }
-
-  // For gmail or googlemail account, the hosted_domain will always be
-  // kNoHostedDomainFound.
-  return account_info.hosted_domain == kNoHostedDomainFound
-             ? PasswordReuseEvent::GMAIL
-             : PasswordReuseEvent::GSUITE;
 }
 
 void ChromePasswordProtectionService::
@@ -1895,12 +1909,13 @@ void ChromePasswordProtectionService::RemovePhishedSavedPasswordCredential(
 }
 
 #if BUILDFLAG(IS_ANDROID)
-LoginReputationClientRequest::ReferringAppInfo
-ChromePasswordProtectionService::GetReferringAppInfo(
+ReferringAppInfo ChromePasswordProtectionService::GetReferringAppInfo(
     content::WebContents* web_contents) {
-  ReferringAppInfo info_struct =
-      safe_browsing::GetReferringAppInfo(web_contents);
-  LoginReputationClientRequest::ReferringAppInfo info_proto;
+  // Do not get WebAPK info for PhishGuard. We don't consume referring WebAPK
+  // data for password reuse events.
+  internal::ReferringAppInfo info_struct = safe_browsing::GetReferringAppInfo(
+      web_contents, /*get_webapk_info=*/false);
+  ReferringAppInfo info_proto;
   info_proto.set_referring_app_source(info_struct.referring_app_source);
   info_proto.set_referring_app_name(info_struct.referring_app_name);
   return info_proto;

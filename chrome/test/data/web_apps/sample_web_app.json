@@ -5,9 +5,9 @@
    "allowed_launch_protocols": [ "web+test_1234_0", "web+test_1234_1", "web+test_1234_2", "web+test_1234_3", "web+test_1234_4" ],
    "always_show_toolbar_in_fullscreen": true,
    "app_service_icon_url": "chrome://app-icon/ejhkbejlajgoplgondfmjmplbdjaofok/32",
-   "app_size_in_bytes": "3081384793",
+   "app_size_in_bytes": "3199527577",
    "background_color": "rgba(151,34,83,0.8823529411764706)",
-   "capture_links": "kNewClient",
+   "capture_links": "kNone",
    "current_os_integration_states": {
       "file_handling": [ {
          "accept": [ {
@@ -21,23 +21,23 @@
          "web+test0": "https://example.com/scope1234/start12340",
          "web+test1": "https://example.com/scope1234/start12341"
       },
-      "run_on_os_login": "windowed",
+      "run_on_os_login": "minimized",
       "shortcut_descriptions": {
          "description": "Description1234",
          "icon_size_to_timestamp_map": {
-            "32": "1970-01-02 04:11:26.189000 UTC"
+            "32": "1970-01-31 04:59:55.332000 UTC"
          },
          "title": "Name1234"
       },
       "shortcut_menus": [ {
          "icon_data_any": {
-            "16": "1970-02-04 17:47:46.335000 UTC"
+            "16": "1970-01-13 12:58:07.731000 UTC"
          },
          "icon_data_maskable": {
-            "16": "1970-02-04 17:47:46.335000 UTC"
+            "16": "1970-01-13 12:58:07.731000 UTC"
          },
          "icon_data_monochrome": {
-            "16": "1970-02-04 17:47:46.335000 UTC"
+            "16": "1970-01-13 12:58:07.731000 UTC"
          },
          "shortcut_launch_url": "https://example.com/scope1234/0",
          "shortcut_name": "shortcut_name0"
@@ -49,11 +49,12 @@
    },
    "dark_mode_background_color": "rgba(252,198,66,1)",
    "dark_mode_theme_color": "rgba(61,127,69,1)",
-   "data_size_in_bytes": "1083058796",
+   "data_size_in_bytes": "3081384793",
    "description": "Description1234",
    "disallowed_launch_protocols": [ "web+disallowed_1234_0", "web+disallowed_1234_1" ],
    "display_mode": "standalone",
    "display_override": [ "standalone", "fullscreen" ],
+   "diy_app_icons_masked_on_mac": true,
    "downloaded_icon_sizes": {
       "ANY": [ 256 ],
       "MASKABLE": [ 256 ],
@@ -163,12 +164,12 @@
    } ],
    "first_install_time": "1970-01-14 01:52:12.032000 UTC",
    "generated_icon_fix": {
-      "attempt_count": 16,
-      "last_attempt_time": "1970-01-26 13:12:59.808000 UTC",
+      "attempt_count": 13,
+      "last_attempt_time": "1970-01-04 11:45:24.967000 UTC",
       "source": "Retroactive",
-      "window_start_time": "1970-01-22 22:45:27.144000 UTC"
+      "window_start_time": "1970-02-12 14:58:19.416000 UTC"
    },
-   "install_state": "1",
+   "install_state": "2",
    "is_diy_app": true,
    "is_from_sync_and_pending_installation": true,
    "is_generated_icon": true,
@@ -187,8 +188,8 @@
          } ]
       },
       "isolated_web_app_location": {
-         "unowned_bundle": {
-            "path": "1234"
+         "proxy": {
+            "proxy_url": "https://proxy-1234.com"
          }
       },
       "pending_update_info": {
@@ -208,18 +209,19 @@
                "path": "1234"
             }
          },
-         "version": "3937585727.2427438178.28552270"
+         "version": "2427438178.28552270.2758188330"
       },
       "update_channel": "default",
       "update_manifest_url": "https://update-manifest.com/",
-      "version": "1083487731.1419818898.544974083"
+      "version": "2427438178.28552270.2758188330"
    },
    "last_badging_time": "1970-01-27 09:52:51.713000 UTC",
    "last_launch_time": "1970-01-02 14:58:07.045000 UTC",
-   "latest_install_source": "menu custom tab",
-   "latest_install_time": "1970-01-15 14:47:42.595000 UTC",
+   "latest_install_source": "internal default",
+   "latest_install_time": "1970-02-04 08:53:43.316000 UTC",
    "launch_handler": {
-      "client_mode": "kNavigateNew"
+      "client_mode": "kNavigateNew",
+      "client_mode_valid_and_specified": true
    },
    "launch_query_params": "322714900",
    "lock_screen_start_url": "https://example.com/scope1234/lock_screen_start_url3209113155",
@@ -287,42 +289,65 @@
       "matches_opaque_src": false
    } ],
    "protocol_handlers": [ {
-      "protocol": "web+test17396056590",
-      "url": "https://example.com/17396056590"
+      "protocol": "web+test30111629020",
+      "url": "https://example.com/30111629020"
    }, {
-      "protocol": "web+test17396056591",
-      "url": "https://example.com/17396056591"
+      "protocol": "web+test30111629021",
+      "url": "https://example.com/30111629021"
    }, {
-      "protocol": "web+test17396056592",
-      "url": "https://example.com/17396056592"
+      "protocol": "web+test30111629022",
+      "url": "https://example.com/30111629022"
    }, {
-      "protocol": "web+test17396056593",
-      "url": "https://example.com/17396056593"
+      "protocol": "web+test30111629023",
+      "url": "https://example.com/30111629023"
    }, {
-      "protocol": "web+test17396056594",
-      "url": "https://example.com/17396056594"
+      "protocol": "web+test30111629024",
+      "url": "https://example.com/30111629024"
    } ],
-   "run_on_os_login_mode": "windowed",
+   "related_applications": [ {
+      "id": "id3",
+      "platform": "f-droid",
+      "url": "https://example.com/3"
+   }, {
+      "id": "id2",
+      "platform": "play",
+      "url": "https://example.com/2"
+   }, {
+      "id": "id1",
+      "platform": "play",
+      "url": "https://example.com/1"
+   }, {
+      "id": "id0",
+      "platform": "f-droid",
+      "url": "https://example.com/0"
+   } ],
+   "run_on_os_login_mode": "minimized",
    "scope": "https://example.com/scope1234/",
    "scope_extensions": [ {
       "has_origin_wildcard": true,
-      "origin": "https://app-20773535220.com"
+      "origin": "https://app-20773535220.com",
+      "scope": "https://app-20773535220.com/"
    }, {
       "has_origin_wildcard": true,
-      "origin": "https://app-20773535221.com"
+      "origin": "https://app-20773535221.com",
+      "scope": "https://app-20773535221.com/"
    }, {
       "has_origin_wildcard": true,
-      "origin": "https://app-20773535222.com"
+      "origin": "https://app-20773535222.com",
+      "scope": "https://app-20773535222.com/"
    } ],
    "scope_extensions_validated": [ {
       "has_origin_wildcard": true,
-      "origin": "https://app-20773535220.com"
+      "origin": "https://app-20773535220.com",
+      "scope": "https://app-20773535220.com/"
    }, {
       "has_origin_wildcard": true,
-      "origin": "https://app-20773535221.com"
+      "origin": "https://app-20773535221.com",
+      "scope": "https://app-20773535221.com/"
    }, {
       "has_origin_wildcard": true,
-      "origin": "https://app-20773535222.com"
+      "origin": "https://app-20773535222.com",
+      "scope": "https://app-20773535222.com/"
    } ],
    "share_target": {
       "action": "https://example.com/path/target/986688382",
@@ -388,8 +413,8 @@
    } ],
    "sources": [ "System", "IwaShimlessRma", "Kiosk", "Policy", "IwaPolicy", "OEM", "SubApp", "WebAppStore", "OneDriveIntegration", "Sync", "UserInstalled", "IwaUserInstalled", "ApsDefault", "Default" ],
    "start_url": "https://example.com/scope1234/start1234",
-   "supported_links_offer_dismiss_count": -612267880,
-   "supported_links_offer_ignore_count": 1430602893,
+   "supported_links_offer_dismiss_count": 580345477,
+   "supported_links_offer_ignore_count": 1600328844,
    "sync_proto": {
       "icon_infos": [ {
          "purpose": "MONOCHROME",
@@ -410,49 +435,35 @@
       "home_tab": {
          "icons": [ {
             "purpose": [ "Maskable", "Monochrome" ],
-            "sizes": [ "242x90", "61x187" ],
+            "sizes": [ "420x363", "90x122", "187x111" ],
             "src": "https://example.com/image2.webp",
             "type": "image/webp"
          }, {
-            "purpose": [ "Monochrome", "Maskable" ],
-            "sizes": [ "308x356", "84x111" ],
+            "purpose": [ "Maskable", "Monochrome", "Any" ],
+            "sizes": [ "356x168", "111x75" ],
             "src": "https://example.com/image1.svg",
             "type": "image/svg+xml"
          }, {
-            "purpose": [ "Maskable", "Monochrome", "Any" ],
-            "sizes": [ "330x86", "175x147" ],
-            "src": "https://example.com/image0.webp",
-            "type": "image/webp"
+            "purpose": [ "Maskable", "Monochrome" ],
+            "sizes": [ "86x350", "147x143" ],
+            "src": "https://example.com/image0.svg",
+            "type": "image/svg+xml"
          } ],
          "scope_patterns": [ {
-            "pathname": "{prefix2:name2(.*)suffix2}?{prefix1:name1\\suffix1}?{prefix0:name0\\suffix0}+"
+            "pathname": "{prefix3:name3\\suffix3}+{prefix2:name2\\suffix2}+{prefix1:name1(.*)suffix1}+{prefix0:name0\\suffix0}?"
          }, {
-            "pathname": "{prefix3:name3\\suffix3}?{prefix2:name2\\suffix2}{prefix1:name1(.*)suffix1}?{prefix0:name0\\suffix0}"
+            "pathname": "{prefix4:name4(.*)suffix4}?{prefix3:name3(.*)suffix3}?{prefix2:name2(.*)suffix2}?{prefix1:name1\\suffix1}{prefix0:name0(.*)suffix0}+"
          }, {
-            "pathname": "{prefix2:name2\\suffix2}{prefix1:name1(.*)suffix1}+{prefix0:name0(.*)suffix0}?"
+            "pathname": "{prefix3:name3(.*)suffix3}?{prefix2:name2\\suffix2}?{prefix1:name1(.*)suffix1}+{prefix0:name0\\suffix0}"
          } ]
       },
       "new_tab_button": {
-         "url": "https://example.com/scope1234/new_tab_button_url4177755376"
+         "url": "https://example.com/scope1234/new_tab_button_url682992910"
       }
    },
    "theme_color": "rgba(220,247,174,0.6470588235294118)",
-   "url_handlers": [ {
-      "exclude_paths": [  ],
-      "has_origin_wildcard": true,
-      "origin": "https://app-30111629020.com",
-      "paths": [  ]
-   }, {
-      "exclude_paths": [  ],
-      "has_origin_wildcard": true,
-      "origin": "https://app-30111629021.com",
-      "paths": [  ]
-   }, {
-      "exclude_paths": [  ],
-      "has_origin_wildcard": true,
-      "origin": "https://app-30111629022.com",
-      "paths": [  ]
-   } ],
+   "update_token": "2229210051",
    "user_link_capturing_preference": "1",
+   "was_shortcut_app": true,
    "window_controls_overlay_enabled": false
 }

@@ -119,7 +119,7 @@ void DidGenerateCacheableMetadataInCacheStorageOnUI(
 
   cache_storage_control->AddReceiver(
       cross_origin_embedder_policy, mojo::NullRemote(),
-      document_isolation_policy,
+      document_isolation_policy, mojo::NullRemote(),
       storage::BucketLocator::ForDefaultBucket(code_cache_storage_key),
       storage::mojom::CacheStorageOwner::kCacheAPI,
       remote.BindNewPipeAndPassReceiver());
@@ -267,14 +267,14 @@ void CodeCacheHostImpl::FetchCachedCode(blink::mojom::CodeCacheType cache_type,
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   GeneratedCodeCache* code_cache = GetCodeCache(cache_type);
   if (!code_cache) {
-    std::move(callback).Run(base::Time(), std::vector<uint8_t>());
+    std::move(callback).Run(base::Time(), {});
     return;
   }
 
   std::optional<GURL> secondary_key =
       GetSecondaryKeyForCodeCache(url, render_process_id_, Operation::kRead);
   if (!secondary_key) {
-    std::move(callback).Run(base::Time(), std::vector<uint8_t>());
+    std::move(callback).Run(base::Time(), {});
     return;
   }
 

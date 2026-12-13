@@ -237,7 +237,7 @@ void MockPermissionService::RegisterPageEmbeddedPermissionControl(
 void MockPermissionService::RequestPageEmbeddedPermission(
     mojom::blink::EmbeddedPermissionRequestDescriptorPtr permissions,
     RequestPageEmbeddedPermissionCallback) {
-  NOTREACHED_IN_MIGRATION();
+  NOTREACHED();
 }
 
 void MockPermissionService::RequestPermission(
@@ -262,33 +262,33 @@ void MockPermissionService::RequestPermissions(
     Vector<PermissionDescriptorPtr> permissions,
     bool user_gesture,
     mojom::blink::PermissionService::RequestPermissionsCallback) {
-  NOTREACHED_IN_MIGRATION();
+  NOTREACHED();
 }
 
 void MockPermissionService::RevokePermission(PermissionDescriptorPtr permission,
                                              RevokePermissionCallback) {
-  NOTREACHED_IN_MIGRATION();
+  NOTREACHED();
 }
 
 void MockPermissionService::AddPermissionObserver(
     PermissionDescriptorPtr permission,
     mojom::blink::PermissionStatus last_known_status,
     mojo::PendingRemote<mojom::blink::PermissionObserver>) {
-  NOTREACHED_IN_MIGRATION();
+  NOTREACHED();
 }
 
 void MockPermissionService::AddPageEmbeddedPermissionObserver(
     PermissionDescriptorPtr permission,
     mojom::blink::PermissionStatus last_known_status,
     mojo::PendingRemote<mojom::blink::PermissionObserver>) {
-  NOTREACHED_IN_MIGRATION();
+  NOTREACHED();
 }
 
 void MockPermissionService::NotifyEventListener(
     PermissionDescriptorPtr permission,
     const String& event_type,
     bool is_added) {
-  NOTREACHED_IN_MIGRATION();
+  NOTREACHED();
 }
 // WakeLockTestingContext
 
@@ -333,8 +333,8 @@ MockPermissionService& WakeLockTestingContext::GetPermissionService() {
 void WakeLockTestingContext::WaitForPromiseFulfillment(
     ScriptPromise<WakeLockSentinel> promise) {
   base::RunLoop run_loop;
-  promise.React(GetScriptState(),
-                MakeGarbageCollected<ClosureOnResolve>(run_loop.QuitClosure()));
+  promise.Then(GetScriptState(),
+               MakeGarbageCollected<ClosureOnResolve>(run_loop.QuitClosure()));
   // Execute pending microtasks, otherwise it can take a few seconds for the
   // promise to resolve.
   GetScriptState()->GetContext()->GetMicrotaskQueue()->PerformCheckpoint(

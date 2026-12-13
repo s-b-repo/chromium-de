@@ -2,26 +2,25 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/351564777): Remove this and convert code to safer constructs.
-#pragma allow_unsafe_buffers
-#endif
-
 #include "device/vr/openxr/android/openxr_depth_sensor_android.h"
 
 #include <array>
+#include <concepts>
 #include <memory>
 #include <set>
 
 #include "base/containers/contains.h"
 #include "base/containers/fixed_flat_map.h"
 #include "base/containers/flat_set.h"
+#include "base/feature_list.h"
 #include "base/no_destructor.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/time/time.h"
+#include "base/trace_event/trace_event.h"
 #include "device/vr/openxr/openxr_extension_helper.h"
 #include "device/vr/openxr/openxr_util.h"
 #include "device/vr/openxr/openxr_view_configuration.h"
+#include "device/vr/public/cpp/features.h"
 #include "device/vr/public/mojom/vr_service.mojom.h"
 #include "device/vr/public/mojom/xr_session.mojom.h"
 #include "third_party/openxr/dev/xr_android.h"
@@ -147,7 +146,15 @@ inline size_t buffer_location(size_t col, size_t row, size_t row_size) {
 
 template <typename T>
 inline void WriteToSpanStart(base::span<uint8_t> output, T val) {
-  output.first<sizeof(T)>().copy_from(base::byte_span_from_ref(val));
+  base::span<const uint8_t> val_span;
+  if constexpr (std::floating_point<T>) {
+    // Floating point types do not have unique object representations, but this
+    // code does not appear to be hashing them, so allow it.
+    val_span = base::byte_span_from_ref(base::allow_nonunique_obj, val);
+  } else {
+    val_span = base::byte_span_from_ref(val);
+  }
+  output.first<sizeof(T)>().copy_from(val_span);
 }
 
 // Helper function to copy depth data on the CPU. This expects to receive the
@@ -164,6 +171,7 @@ void CopyDepthData(base::span<const float> input,
                    XrDepthViewANDROID depth_view,
                    const mojom::XRViewPtr& view,
                    FunctionType&& conversion_fn) {
+  TRACE_EVENT0("xr", "CopyDepthData");
   // We should've handled an invalid image_size before getting to this point.
   size_t num_pixels;
   CHECK(image_size.GetCheckedArea().AssignIfValid(&num_pixels));
@@ -193,15 +201,18 @@ void CopyDepthData(base::span<const float> input,
     for (size_t x = 0; x < width; x++) {
       // Assign a z value of 1 to convert from cartesian (screen) coordinates to
       // a homogeneous Euclidean (2D) coordinate space.
+      // Add a negative to the y coordinate because y=0 corresponds to the top
+      // of the image, i.e. 1 in clip space.
       const gfx::Point3F eye_screen_clip_coord{
-          ToClipSpace(ToTexCoord(x, width)), ToClipSpace(ToTexCoord(y, height)),
-          1};
+          ToClipSpace(ToTexCoord(x, width)),
+          -ToClipSpace(ToTexCoord(y, height)), 1};
       const gfx::Point3F depth_screen_clip_coord =
           depth_screen_from_eye_screen.MapPoint(eye_screen_clip_coord);
 
+      // Revert the -y to sample into the OpenXR depth texture.
       const gfx::PointF depth_screen_texture_coord(
           FromClipSpace(depth_screen_clip_coord.x()),
-          FromClipSpace(depth_screen_clip_coord.y()));
+          FromClipSpace(-depth_screen_clip_coord.y()));
 
       // If x or y is less than 0 it's out of bounds and we should ignore it.
       // We'll convert back to whole buffer coordinates before checking the
@@ -291,6 +302,20 @@ OpenXrDepthSensorAndroid::OpenXrDepthSensorAndroid(
     } else {
       depth_config_->depth_data_format = mojom::XRDepthDataFormat::kFloat32;
     }
+
+    // We can support all of the current depth types, so just grab the first if
+    // they were specified. If none were, use `raw` unless overridden by the
+    // feature flag. Note that this also allows us to simply use if/else when
+    // parsing the depth_type in this file.
+    static_assert(static_cast<int>(mojom::XRDepthType::kMaxValue) == 2);
+    if (!depth_options.depth_type_request.empty()) {
+      depth_config_->depth_type = depth_options.depth_type_request[0];
+    } else {
+      depth_config_->depth_type =
+          base::FeatureList::IsEnabled(features::kOpenXrAndroidSmoothDepth)
+              ? mojom::XRDepthType::kSmooth
+              : mojom::XRDepthType::kRaw;
+    }
   } else {
     DVLOG(1) << __func__ << " Cannot support depth";
   }
@@ -340,7 +365,7 @@ XrResult OpenXrDepthSensorAndroid::Initialize() {
     return XR_ERROR_INITIALIZATION_FAILED;
   }
 
-  auto it = base::ranges::find_if(
+  auto it = std::ranges::find_if(
       kResolutionPreferences.begin(), kResolutionPreferences.end(),
       [&supported_resolutions](
           const XrDepthCameraResolutionANDROID& resolution) {
@@ -357,8 +382,13 @@ XrResult OpenXrDepthSensorAndroid::Initialize() {
   XrDepthSwapchainCreateInfoANDROID swapchain_create_info{
       XR_TYPE_DEPTH_SWAPCHAIN_CREATE_INFO_ANDROID};
   swapchain_create_info.resolution = depth_camera_resolution_;
-  swapchain_create_info.createFlags =
-      XR_DEPTH_SWAPCHAIN_CREATE_RAW_DEPTH_IMAGE_BIT_ANDROID;
+  if (depth_config_->depth_type == mojom::XRDepthType::kSmooth) {
+    swapchain_create_info.createFlags =
+        XR_DEPTH_SWAPCHAIN_CREATE_SMOOTH_DEPTH_IMAGE_BIT_ANDROID;
+  } else {
+    swapchain_create_info.createFlags =
+        XR_DEPTH_SWAPCHAIN_CREATE_RAW_DEPTH_IMAGE_BIT_ANDROID;
+  }
   RETURN_IF_XR_FAILED(
       extension_helper_->ExtensionMethods().xrCreateDepthSwapchainANDROID(
           session_, &swapchain_create_info, &swapchain_));
@@ -409,6 +439,7 @@ void OpenXrDepthSensorAndroid::PopulateDepthData(
     DLOG(ERROR) << __func__ << " Incorrect eye configuration";
     return;
   }
+  TRACE_EVENT0("xr", "PopulateDepthData");
 
   XrDepthAcquireInfoANDROID acquire_info = {XR_TYPE_DEPTH_ACQUIRE_INFO_ANDROID};
   acquire_info.space = mojo_space_;
@@ -460,18 +491,33 @@ mojom::XRDepthDataPtr OpenXrDepthSensorAndroid::GetDepthDataForEye(
     return nullptr;
   }
 
-  XrDepthViewANDROID depth_view = acquire_result.views[GetDepthViewIndex(eye)];
-  size_t pixel_offset = GetDepthImageOffset(eye, num_pixels);
-  base::span<const float> raw_depth_image =
-      base::span(depth_image.rawDepthImage + pixel_offset, num_pixels);
+  auto depth_views = base::span(acquire_result.views);
+  XrDepthViewANDROID depth_view = depth_views[GetDepthViewIndex(eye)];
 
+  size_t pixel_offset = GetDepthImageOffset(eye, num_pixels);
+  auto* depth_image_ptr =
+      depth_config_->depth_type == mojom::XRDepthType::kSmooth
+          ? depth_image.smoothDepthImage
+          : depth_image.rawDepthImage;
+
+  // SAFETY: `num_pixels` is calculated above using checked multiplication
+  // based on the resolution that the Depth API was created with
+  // (`depth_camera_resolution_`). Per specification, the depth API returns a
+  // single array of two images (one for each eye), starting at the pointer for
+  // that data.
+  UNSAFE_BUFFERS(base::span<const float> full_depth_image_span =
+                     base::span(depth_image_ptr, 2 * num_pixels));
+
+  base::span<const float> depth_image_span =
+      full_depth_image_span.subspan(pixel_offset, num_pixels);
   mojom::XRDepthDataUpdatedPtr result = mojom::XRDepthDataUpdated::New();
   mojo_base::BigBuffer pixels(buffer_size);
   switch (depth_config_->depth_data_format) {
     case mojom::XRDepthDataFormat::kFloat32:
       // Results are already in meters.
+      result->raw_value_to_meters = 1;
       CHECK(GetByteSize(data_format) == sizeof(float));
-      CopyDepthData<float>(raw_depth_image, pixels, image_size, depth_view,
+      CopyDepthData<float>(depth_image_span, pixels, image_size, depth_view,
                            view, [](float val) { return val; });
       break;
     // Luminance alpha needs to be converted
@@ -482,7 +528,8 @@ mojom::XRDepthDataPtr OpenXrDepthSensorAndroid::GetDepthDataForEye(
 
       CHECK(GetByteSize(data_format) == sizeof(uint16_t));
       CopyDepthData<uint16_t>(
-          raw_depth_image, pixels, image_size, depth_view, view, [](float val) {
+          depth_image_span, pixels, image_size, depth_view, view,
+          [](float val) {
             // val is in meters, so convert to mm to avoid losing precision.
             return base::saturated_cast<uint16_t>(std::nearbyint(val * 1000));
           });

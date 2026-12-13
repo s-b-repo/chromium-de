@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <array>
+
 #ifdef UNSAFE_BUFFERS_BUILD
 // TODO(crbug.com/40285824): Remove this and convert code to safer constructs.
 #pragma allow_unsafe_buffers
@@ -11,6 +13,7 @@
 
 #include <stddef.h>
 
+#include <algorithm>
 #include <iterator>
 #include <memory>
 #include <string>
@@ -19,10 +22,10 @@
 #include "base/memory/raw_ptr.h"
 #include "base/metrics/field_trial.h"
 #include "base/metrics/field_trial_params.h"
-#include "base/ranges/algorithm.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/test/gtest_util.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
@@ -41,6 +44,7 @@
 #include "components/omnibox/browser/omnibox_prefs.h"
 #include "components/omnibox/browser/tab_matcher.h"
 #include "components/omnibox/browser/test_scheme_classifier.h"
+#include "components/omnibox/common/omnibox_feature_configs.h"
 #include "components/omnibox/common/omnibox_features.h"
 #include "components/prefs/pref_registry_simple.h"
 #include "components/prefs/testing_pref_service.h"
@@ -156,7 +160,7 @@ class AutocompleteResultTest : public testing::Test {
   AutocompleteResultTest() {
     variations::testing::ClearAllVariationParams();
 
-    // Create the list of mock providers. 5 is enough.
+    // Create the list of mock providers. 6 is enough.
     mock_provider_list_.push_back(new FakeAutocompleteProvider(
         AutocompleteProvider::Type::TYPE_HISTORY_QUICK));
     mock_provider_list_.push_back(new FakeAutocompleteProvider(
@@ -167,6 +171,8 @@ class AutocompleteResultTest : public testing::Test {
         AutocompleteProvider::Type::TYPE_ON_DEVICE_HEAD));
     mock_provider_list_.push_back(new FakeAutocompleteProvider(
         AutocompleteProvider::Type::TYPE_FEATURED_SEARCH));
+    mock_provider_list_.push_back(new FakeAutocompleteProvider(
+        AutocompleteProvider::Type::TYPE_UNSCOPED_EXTENSION));
 
     for (const auto& provider : mock_provider_list_)
       provider->done_ = false;
@@ -1142,7 +1148,7 @@ TEST_F(AutocompleteResultTest, SortAndCullWithDemotionsByType) {
   // Check the new ordering.  The history-title results should be omitted.
   // HistoryURL should still be first because type demotion is not applied to
   // the top match.
-  size_t expected_order[] = {0, 1, 3};
+  auto expected_order = std::to_array<size_t>({0, 1, 3});
 
   ASSERT_EQ(std::size(expected_order), result.size());
   for (size_t i = 0; i < std::size(expected_order); ++i) {
@@ -1973,7 +1979,7 @@ TEST_F(AutocompleteResultTest,
   result.GroupSuggestionsBySearchVsURL(std::next(result.matches_.begin()),
                                        result.matches_.end());
 
-  TestData expected_data[] = {
+  auto expected_data = std::to_array<TestData>({
       {0, 2, 400, true, {}, AutocompleteMatchType::HISTORY_TITLE},
       {1, 1, 800, false, {}, AutocompleteMatchType::CLIPBOARD_URL},
       {2, 1, 700, false, {}, AutocompleteMatchType::TILE_NAVSUGGEST},
@@ -1981,11 +1987,55 @@ TEST_F(AutocompleteResultTest,
       {5, 1, 900, false, {}, AutocompleteMatchType::SEARCH_SUGGEST},
       {6, 1, 800, false, {}, AutocompleteMatchType::SEARCH_SUGGEST},
       {4, 1, 1000, false, {}, AutocompleteMatchType::HISTORY_URL},
+  });
+
+  AssertResultMatches(result, base::span<TestData>(expected_data)
+                                  .first(AutocompleteResult::GetMaxMatches()));
+}
+
+#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+TEST_F(AutocompleteResultTest, GroupSuggestionsByExtension) {
+  const auto group1 = omnibox::GROUP_UNSCOPED_EXTENSION_1;
+  const auto group2 = omnibox::GROUP_UNSCOPED_EXTENSION_2;
+
+  TestData data[] = {
+      {0, 5, 400, false, {}, AutocompleteMatchType::HISTORY_TITLE, group1},
+      {1, 1, 800, false, {}, AutocompleteMatchType::CLIPBOARD_URL},
+      {2, 1, 700, false, {}, AutocompleteMatchType::TILE_NAVSUGGEST},
+      {3, 5, 600, false, {}, AutocompleteMatchType::HISTORY_TITLE, group2},
+      {4, 5, 1000, false, {}, AutocompleteMatchType::HISTORY_TITLE, group1},
+      {5, 2, 900, true, {}, AutocompleteMatchType::SEARCH_SUGGEST},
+      {6, 5, 800, false, {}, AutocompleteMatchType::HISTORY_TITLE, group2},
   };
 
-  AssertResultMatches(
-      result,
-      {expected_data, expected_data + AutocompleteResult::GetMaxMatches()});
+  omnibox::GroupConfigMap suggestion_groups_map;
+  suggestion_groups_map[group1].set_section(
+      omnibox::SECTION_UNSCOPED_EXTENSION_1);
+  suggestion_groups_map[group2].set_section(
+      omnibox::SECTION_UNSCOPED_EXTENSION_2);
+
+  ACMatches matches;
+  PopulateAutocompleteMatches(data, std::size(data), &matches);
+  AutocompleteInput input(u"a", metrics::OmniboxEventProto::OTHER,
+                          TestSchemeClassifier());
+  AutocompleteResultForTesting result;
+  result.MergeSuggestionGroupsMap(suggestion_groups_map);
+  result.AppendMatches(matches);
+
+  result.SortAndCull(input, &template_url_service(),
+                     triggered_feature_service());
+
+  TestData expected_data[] = {
+      {5, 2, 900, true, {}, AutocompleteMatchType::SEARCH_SUGGEST},
+      {1, 1, 800, false, {}, AutocompleteMatchType::CLIPBOARD_URL},
+      {2, 1, 700, false, {}, AutocompleteMatchType::TILE_NAVSUGGEST},
+      {4, 5, 1000, false, {}, AutocompleteMatchType::HISTORY_TITLE, group1},
+      {0, 5, 400, false, {}, AutocompleteMatchType::HISTORY_TITLE, group1},
+      {6, 5, 800, false, {}, AutocompleteMatchType::HISTORY_TITLE, group2},
+      {3, 5, 600, false, {}, AutocompleteMatchType::HISTORY_TITLE, group2},
+  };
+
+  AssertResultMatches(result, expected_data);
 }
 
 TEST_F(AutocompleteResultTest, SortAndCullMaxHistoryClusterSuggestions) {
@@ -2015,6 +2065,7 @@ TEST_F(AutocompleteResultTest, SortAndCullMaxHistoryClusterSuggestions) {
   ASSERT_EQ(result.size(), 1u);
   EXPECT_EQ(result.match_at(0)->type, AutocompleteMatchType::HISTORY_CLUSTER);
 }
+#endif
 
 TEST_F(AutocompleteResultTest, SortAndCullMaxURLMatches) {
   base::test::ScopedFeatureList feature_list;
@@ -2056,14 +2107,14 @@ TEST_F(AutocompleteResultTest, SortAndCullMaxURLMatches) {
 
     // Expect the search suggest to be moved about URL suggestions due to
     // the logic which groups searches and URLs together.
-    AutocompleteMatchType::Type expected_types[] = {
+    auto expected_types = std::to_array<AutocompleteMatchType::Type>({
         AutocompleteMatchType::SEARCH_WHAT_YOU_TYPED,
         AutocompleteMatchType::SEARCH_HISTORY,
         AutocompleteMatchType::SEARCH_SUGGEST,
         AutocompleteMatchType::HISTORY_URL,
         AutocompleteMatchType::HISTORY_TITLE,
         AutocompleteMatchType::URL_WHAT_YOU_TYPED,
-    };
+    });
     EXPECT_EQ(result.size(), AutocompleteResult::GetMaxMatches());
     for (size_t i = 0; i < result.size(); ++i)
       EXPECT_EQ(result.match_at(i)->type, expected_types[i]);
@@ -2094,14 +2145,14 @@ TEST_F(AutocompleteResultTest, SortAndCullMaxURLMatches) {
                        triggered_feature_service());
 
     EXPECT_EQ(result.size(), AutocompleteResult::GetMaxMatches());
-    AutocompleteMatchType::Type expected_types[] = {
+    auto expected_types = std::to_array<AutocompleteMatchType::Type>({
         AutocompleteMatchType::SEARCH_WHAT_YOU_TYPED,
         AutocompleteMatchType::SEARCH_HISTORY,
         AutocompleteMatchType::HISTORY_URL,
         AutocompleteMatchType::HISTORY_TITLE,
         AutocompleteMatchType::URL_WHAT_YOU_TYPED,
         AutocompleteMatchType::CLIPBOARD_URL,
-    };
+    });
     for (size_t i = 0; i < result.size(); ++i)
       EXPECT_EQ(result.match_at(i)->type, expected_types[i]) << i;
   }
@@ -2159,7 +2210,7 @@ TEST_F(AutocompleteResultTest, AttachesPedals) {
                std::string contents)
           : AutocompleteMatchTestData{url, type}, contents(contents) {}
     };
-    const TestData data[] = {
+    const auto data = std::to_array<TestData>({
         {"http://clear-history/", AutocompleteMatchType::SEARCH_SUGGEST,
          "clear history"},
         {"http://search-what-you-typed/",
@@ -2178,8 +2229,9 @@ TEST_F(AutocompleteResultTest, AttachesPedals) {
          "bookmark title"},
         {"http://entity-clear-history/",
          AutocompleteMatchType::SEARCH_SUGGEST_ENTITY, "clear history"},
-    };
-    PopulateAutocompleteMatchesFromTestData(data, std::size(data), &matches);
+    });
+    PopulateAutocompleteMatchesFromTestData(data.data(), std::size(data),
+                                            &matches);
     for (size_t i = 0; i < std::size(data); i++) {
       matches[i].contents = base::UTF8ToUTF16(data[i].contents);
     }
@@ -2318,7 +2370,8 @@ TEST_F(AutocompleteResultTest, CalculateNumMatchesPerUrlCountTest) {
       matches.push_back(m);
     }
     const size_t num_matches = AutocompleteResult::CalculateNumMatches(
-        false, matches, comparison_object);
+        false, AutocompleteInput::FeaturedKeywordMode::kFalse, matches,
+        comparison_object);
     EXPECT_EQ(num_matches, expected_num_matches);
   };
 
@@ -2330,6 +2383,60 @@ TEST_F(AutocompleteResultTest, CalculateNumMatchesPerUrlCountTest) {
   test("2", "0", "4", {search, url, search, search, search}, 2);
   test("2", "1", "4", {search, url, search, search, search}, 4);
   test("2", "1", "4", {search, url, search, url, search}, 3);
+}
+
+TEST_F(AutocompleteResultTest,
+       CalculateNumMatchesPerUrlCountWithUnscopedExtensions) {
+  CompareWithDemoteByType<AutocompleteMatch> comparison_object(
+      metrics::OmniboxEventProto::OTHER);
+  enum SuggestionType { search, url };
+
+  auto test = [this, comparison_object](
+                  std::string base_limit, std::string url_cutoff,
+                  std::string increased_limit,
+                  std::vector<std::pair<SuggestionType, int>>
+                      suggestion_and_provider_type,
+                  size_t expected_num_matches) {
+    base::test::ScopedFeatureList feature_list;
+    feature_list.InitWithFeaturesAndParameters(
+        {{omnibox::kDynamicMaxAutocomplete,
+          {{OmniboxFieldTrial::kDynamicMaxAutocompleteUrlCutoffParam,
+            url_cutoff},
+           {OmniboxFieldTrial::kDynamicMaxAutocompleteIncreasedLimitParam,
+            increased_limit}}},
+         {omnibox::kUIExperimentMaxAutocompleteMatches,
+          {{OmniboxFieldTrial::kUIMaxAutocompleteMatchesParam, base_limit}}}},
+        {});
+
+    ACMatches matches;
+    for (auto pair : suggestion_and_provider_type) {
+      AutocompleteMatch m;
+      m.relevance = 100;
+      if (pair.first) {
+        m.type = AutocompleteMatchType::URL_WHAT_YOU_TYPED;
+      }
+      m.provider = GetProvider(pair.second);
+      matches.push_back(m);
+    }
+    const size_t num_matches = AutocompleteResult::CalculateNumMatches(
+        false, AutocompleteInput::FeaturedKeywordMode::kFalse, matches,
+        comparison_object);
+    EXPECT_EQ(num_matches, expected_num_matches);
+  };
+
+  test("2", "0", "4", {{search, 2}, {search, 2}, {search, 5}}, 3);
+  test("2", "0", "4",
+       {{search, 2}, {search, 5}, {search, 2}, {search, 2}, {search, 2}}, 5);
+  test("2", "1", "4",
+       {{search, 2}, {url, 2}, {search, 5}, {search, 2}, {url, 2}}, 4);
+  test("2", "1", "3",
+       {{search, 2}, {search, 5}, {search, 5}, {search, 2}, {url, 2}}, 5);
+  test("2", "2", "4",
+       {{search, 5}, {url, 5}, {search, 5}, {url, 2}, {search, 2}, {search, 2}},
+       6);
+  test("2", "1", "4",
+       {{search, 5}, {search, 5}, {search, 2}, {url, 2}, {url, 2}, {url, 2}},
+       4);
 }
 
 TEST_F(AutocompleteResultTest, ClipboardSuggestionOnTopOfSearchSuggestionTest) {
@@ -2379,16 +2486,16 @@ TEST_F(AutocompleteResultTest, ClipboardSuggestionOnTopOfSearchSuggestionTest) {
 TEST_F(AutocompleteResultTest, MaybeCullTailSuggestions) {
   auto test = [&](std::vector<CullTailTestMatch> input_matches) {
     ACMatches matches;
-    base::ranges::transform(input_matches, std::back_inserter(matches),
-                            [&](const CullTailTestMatch& test_match) {
-                              AutocompleteMatch match;
-                              match.contents = test_match.id;
-                              match.type = test_match.type;
-                              match.allowed_to_be_default_match =
-                                  test_match.allowed_default;
-                              match.relevance = 1000;
-                              return match;
-                            });
+    std::ranges::transform(input_matches, std::back_inserter(matches),
+                           [&](const CullTailTestMatch& test_match) {
+                             AutocompleteMatch match;
+                             match.contents = test_match.id;
+                             match.type = test_match.type;
+                             match.allowed_to_be_default_match =
+                                 test_match.allowed_default;
+                             match.relevance = 1000;
+                             return match;
+                           });
 
     auto page_classification = metrics::OmniboxEventProto::PageClassification::
         OmniboxEventProto_PageClassification_OTHER;
@@ -2396,7 +2503,7 @@ TEST_F(AutocompleteResultTest, MaybeCullTailSuggestions) {
         &matches, {page_classification});
 
     std::vector<CullTailTestMatch> output_matches;
-    base::ranges::transform(
+    std::ranges::transform(
         matches, std::back_inserter(output_matches), [](const auto& match) {
           return CullTailTestMatch{match.contents, match.type,
                                    match.allowed_to_be_default_match};
@@ -2462,6 +2569,101 @@ TEST_F(AutocompleteResultTest, MaybeCullTailSuggestions) {
 }
 
 #if !(BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS))
+// Tests zps grouping for most visited sites and backfills with different
+// suggestion limits.
+TEST_F(AutocompleteResultTest, Desktop_MostVisitedSitesGrouping) {
+  omnibox_feature_configs::ScopedConfigForTesting<
+      omnibox_feature_configs::OmniboxUrlSuggestionsOnFocus>
+      scoped_config;
+  scoped_config.Get().enabled = true;
+  scoped_config.Get().max_suggestions = 8U;
+  scoped_config.Get().max_url_suggestions = 4U;
+  scoped_config.Get().max_search_suggestions = 4U;
+
+  const auto group1 = omnibox::GROUP_MOST_VISITED;
+  const auto group2 = omnibox::GROUP_PERSONALIZED_ZERO_SUGGEST;
+  TestData data[] = {
+      {0, 1, 500, false, {}, AutocompleteMatchType::HISTORY_URL, group1},
+      {1, 1, 490, false, {}, AutocompleteMatchType::HISTORY_URL, group1},
+      {2, 1, 480, false, {}, AutocompleteMatchType::HISTORY_URL, group1},
+      {3, 1, 470, false, {}, AutocompleteMatchType::HISTORY_URL, group1},
+      {4, 1, 460, false, {}, AutocompleteMatchType::HISTORY_URL, group1},
+      {5, 1, 450, false, {}, AutocompleteMatchType::HISTORY_URL, group2},
+      {6, 1, 440, false, {}, AutocompleteMatchType::HISTORY_URL, group2},
+      {7, 1, 430, false, {}, AutocompleteMatchType::HISTORY_URL, group2},
+      {8, 1, 420, false, {}, AutocompleteMatchType::HISTORY_URL, group2},
+      {9, 1, 420, false, {}, AutocompleteMatchType::HISTORY_URL, group2},
+  };
+  ACMatches matches;
+  PopulateAutocompleteMatches(data, std::size(data), &matches);
+
+  // Suggestion groups have the omnibox::SECTION_DEFAULT by default.
+  omnibox::GroupConfigMap suggestion_groups_map;
+  suggestion_groups_map[group1];
+  suggestion_groups_map[group2];
+
+  // Set up input for zero-prefix suggestions from the srp omnibox.
+  AutocompleteInput omnibox_srp_zps_input(
+      u"",
+      metrics::OmniboxEventProto::SEARCH_RESULT_PAGE_NO_SEARCH_TERM_REPLACEMENT,
+      TestSchemeClassifier());
+  omnibox_srp_zps_input.set_focus_type(
+      metrics::OmniboxFocusType::INTERACTION_FOCUS);
+
+  {
+    SCOPED_TRACE("Query from omnibox in srp");
+
+    AutocompleteResult result;
+    result.MergeSuggestionGroupsMap(suggestion_groups_map);
+    result.AppendMatches(matches);
+    result.SortAndCull(omnibox_srp_zps_input, &template_url_service(),
+                       triggered_feature_service());
+
+    // There should be 8 total suggestions, 4 from the group2 and 4 from group1.
+    // Group 1 should follow group 2 since this is a search results page.
+    const std::array<TestData, 8> expected_data{{
+        {5, 1, 450, false, {}, AutocompleteMatchType::HISTORY_URL, group2},
+        {6, 1, 440, false, {}, AutocompleteMatchType::HISTORY_URL, group2},
+        {7, 1, 430, false, {}, AutocompleteMatchType::HISTORY_URL, group2},
+        {8, 1, 420, false, {}, AutocompleteMatchType::HISTORY_URL, group2},
+        {0, 1, 500, false, {}, AutocompleteMatchType::HISTORY_URL, group1},
+        {1, 1, 490, false, {}, AutocompleteMatchType::HISTORY_URL, group1},
+        {2, 1, 480, false, {}, AutocompleteMatchType::HISTORY_URL, group1},
+        {3, 1, 470, false, {}, AutocompleteMatchType::HISTORY_URL, group1},
+    }};
+    AssertResultMatches(result, expected_data);
+  }
+
+  // Lower max suggestion and max url suggestion amount.
+  scoped_config.Get().max_suggestions = 6U;
+  scoped_config.Get().max_url_suggestions = 2U;
+  // This shouldn't be applied since search results backfill url results.
+  scoped_config.Get().max_search_suggestions = 2U;
+
+  // Set up input for zero-prefix suggestions from a web page.
+  AutocompleteInput web_zps_input(u"", metrics::OmniboxEventProto::OTHER,
+                                  TestSchemeClassifier());
+  web_zps_input.set_focus_type(metrics::OmniboxFocusType::INTERACTION_FOCUS);
+
+  {
+    SCOPED_TRACE("Query from web page");
+    AutocompleteResult result;
+    result.MergeSuggestionGroupsMap(suggestion_groups_map);
+    result.AppendMatches(matches);
+    result.SortAndCull(web_zps_input, &template_url_service(),
+                       triggered_feature_service());
+
+    // There should be 6 suggestions total, 2 from group1 (url) and 4 from
+    // group2 (search), since search suggestions backfill url suggestions.
+    const std::array<TestData, 4> expected_data{{
+        {0, 1, 500, false, {}, AutocompleteMatchType::HISTORY_URL, group1},
+        {1, 1, 490, false, {}, AutocompleteMatchType::HISTORY_URL, group1},
+        {5, 1, 450, false, {}, AutocompleteMatchType::HISTORY_URL, group2},
+        {6, 1, 440, false, {}, AutocompleteMatchType::HISTORY_URL, group2},
+    }};
+    AssertResultMatches(result, expected_data);
+  }
+}
 
 void VerifyTriggeredFeatures(
     OmniboxTriggeredFeatureService* triggered_feature_service,
@@ -2792,7 +2994,7 @@ TEST_F(AutocompleteResultTest, SplitActionsToSuggestions) {
                std::string contents)
           : AutocompleteMatchTestData{url, type}, contents(contents) {}
     };
-    const TestData data[] = {
+    const auto data = std::to_array<TestData>({
         {"http://clear-history/", AutocompleteMatchType::SEARCH_SUGGEST,
          "clear history"},
         {"http://search-what-you-typed/",
@@ -2801,8 +3003,9 @@ TEST_F(AutocompleteResultTest, SplitActionsToSuggestions) {
          "search history"},
         {"http://history-url/", AutocompleteMatchType::HISTORY_URL,
          "history url"},
-    };
-    PopulateAutocompleteMatchesFromTestData(data, std::size(data), &matches);
+    });
+    PopulateAutocompleteMatchesFromTestData(data.data(), std::size(data),
+                                            &matches);
     for (size_t i = 0; i < std::size(data); i++) {
       matches[i].contents = base::UTF8ToUTF16(data[i].contents);
     }
@@ -2852,6 +3055,26 @@ TEST_F(AutocompleteResultTest, SplitActionsToSuggestions) {
 }
 
 #endif  // !(BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS))
+
+TEST_F(AutocompleteResultTest, BadDestinationUrls) {
+  AutocompleteMatch empty_url_match;
+  empty_url_match.destination_url = GURL();
+  AutocompleteMatch invalid_scheme_match;
+  invalid_scheme_match.destination_url = GURL("bad_scheme");
+  AutocompleteMatch invalid_url_match;
+  invalid_url_match.destination_url = GURL("https://?k=v");
+
+  ACMatches invalid_matches;
+  invalid_matches.push_back(empty_url_match);
+  invalid_matches.push_back(invalid_scheme_match);
+  invalid_matches.push_back(invalid_url_match);
+
+  AutocompleteResult result;
+  EXPECT_DCHECK_DEATH(result.AppendMatches(invalid_matches));
+
+  // Result set of matches should remain empty.
+  EXPECT_TRUE(result.empty());
+}
 
 #if BUILDFLAG(IS_ANDROID)
 TEST_F(AutocompleteResultTest, Android_InspireMe) {
@@ -2933,40 +3156,24 @@ TEST_F(AutocompleteResultTest, Android_UndedupTopSearch) {
 
   struct UndedupTestData {
     std::string test_name;
-    bool promote_entities;
     std::vector<AutocompleteMatch> input;
     std::vector<AutocompleteMatch> expected_result;
   } test_cases[]{
-      {"no op with no matches", true, {}, {}},
-      {"no op with no entities / 1", true, {what_you_typed}, {what_you_typed}},
+      {"no op with no matches", {}, {}},
+      {"no op with no entities / 1", {what_you_typed}, {what_you_typed}},
       {"no op with no entities / 2",
-       true,
        {what_you_typed, search},
        {what_you_typed, search}},
       {"no op with entities with no actions",
-       true,
        {what_you_typed, entity_without_action},
        {what_you_typed, entity_without_action}},
       {"no op with entities with actions at low positions",
-       true,
        {what_you_typed, entity_with_action},
        {what_you_typed, entity_with_action}},
-
-      // Undedup and possibly rotate eligible cases.
-      {"no rotation when promotion is disabled with no actions at top position",
-       false,
-       {entity_without_action},
-       {search, entity_without_action}},
       {"no rotation when promotion is enabled with no actions at top position",
-       true,
        {entity_without_action},
        {search, entity_without_action}},
-      {"no rotation when promotion is disabled with actions at top position",
-       false,
-       {entity_with_action},
-       {search, entity_with_action}},
       {"rotation when promotion is enabled with actions at top position",
-       true,
        {entity_with_action},
        {entity_with_action, search}},
   };
@@ -2978,11 +3185,6 @@ TEST_F(AutocompleteResultTest, Android_UndedupTopSearch) {
   // matches we want to see.
   for (const auto& test_case : test_cases) {
     auto result = test_case.input;
-    base::test::ScopedFeatureList feature_list;
-    feature_list.InitAndEnableFeatureWithParameters(
-        omnibox::kActionsInSuggest,
-        {{OmniboxFieldTrial::kActionsInSuggestPromoteEntitySuggestion.name,
-          test_case.promote_entities ? "true" : "false"}});
     AutocompleteResult::UndedupTopSearchEntityMatch(&result);
 
     EXPECT_EQ(result.size(), test_case.expected_result.size());
@@ -3031,34 +3233,22 @@ TEST_F(AutocompleteResultTest, IOS_InspireMe) {
                                TestSchemeClassifier());
   zero_input.set_focus_type(metrics::OmniboxFocusType::INTERACTION_FOCUS);
 
-  {
-    SCOPED_TRACE("Trend suggestions are only available on iPhones");
-    base::test::ScopedFeatureList feature_list;
-    AutocompleteResult result;
-    result.MergeSuggestionGroupsMap(suggestion_groups_map);
-    result.AppendMatches(matches);
-    result.SortAndCull(zero_input, &template_url_service(),
-                       triggered_feature_service());
+  base::test::ScopedFeatureList feature_list;
+  AutocompleteResult result;
+  result.MergeSuggestionGroupsMap(suggestion_groups_map);
+  result.AppendMatches(matches);
+  result.SortAndCull(zero_input, &template_url_service(),
+                     triggered_feature_service());
 
-    if (ui::GetDeviceFormFactor() == ui::DEVICE_FORM_FACTOR_TABLET) {
-      // Ipads should keep the default config.
-      const std::array<TestData, 3> expected_data{{
-          {0, 1, 500, false, {}, AutocompleteMatchType::SEARCH_SUGGEST, group1},
-          {1, 1, 490, false, {}, AutocompleteMatchType::SEARCH_SUGGEST, group1},
-          {2, 1, 480, false, {}, AutocompleteMatchType::SEARCH_SUGGEST, group1},
-      }};
-      AssertResultMatches(result, expected_data);
-    } else {
-      const std::array<TestData, 5> expected_data{{
-          {0, 1, 500, false, {}, AutocompleteMatchType::SEARCH_SUGGEST, group1},
-          {1, 1, 490, false, {}, AutocompleteMatchType::SEARCH_SUGGEST, group1},
-          {2, 1, 480, false, {}, AutocompleteMatchType::SEARCH_SUGGEST, group1},
-          {3, 1, 470, false, {}, AutocompleteMatchType::SEARCH_SUGGEST, group2},
-          {4, 1, 460, false, {}, AutocompleteMatchType::SEARCH_SUGGEST, group2},
-      }};
-      AssertResultMatches(result, expected_data);
-    }
-  }
+  const std::array<TestData, 5> expected_data{{
+      {0, 1, 500, false, {}, AutocompleteMatchType::SEARCH_SUGGEST, group1},
+      {1, 1, 490, false, {}, AutocompleteMatchType::SEARCH_SUGGEST, group1},
+      {2, 1, 480, false, {}, AutocompleteMatchType::SEARCH_SUGGEST, group1},
+      {3, 1, 470, false, {}, AutocompleteMatchType::SEARCH_SUGGEST, group2},
+      {4, 1, 460, false, {}, AutocompleteMatchType::SEARCH_SUGGEST, group2},
+  }};
+
+  AssertResultMatches(result, expected_data);
 }
 #endif
 

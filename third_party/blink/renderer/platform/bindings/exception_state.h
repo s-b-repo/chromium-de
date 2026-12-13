@@ -31,14 +31,12 @@
 #ifndef THIRD_PARTY_BLINK_RENDERER_PLATFORM_BINDINGS_EXCEPTION_STATE_H_
 #define THIRD_PARTY_BLINK_RENDERER_PLATFORM_BINDINGS_EXCEPTION_STATE_H_
 
-#include <utility>
-
 #include "base/check.h"
 #include "base/compiler_specific.h"
 #include "base/dcheck_is_on.h"
+#include "base/location.h"
 #include "third_party/blink/renderer/platform/bindings/exception_code.h"
 #include "third_party/blink/renderer/platform/bindings/exception_context.h"
-#include "third_party/blink/renderer/platform/bindings/trace_wrapper_v8_reference.h"
 #include "third_party/blink/renderer/platform/platform_export.h"
 #include "third_party/blink/renderer/platform/wtf/allocator/allocator.h"
 #include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
@@ -66,28 +64,10 @@ class PLATFORM_EXPORT ExceptionState {
 
   // If `isolate` is nullptr, this ExceptionState will ignore all exceptions.
   explicit ExceptionState(v8::Isolate* isolate)
-      : context_(v8::ExceptionContext::kUnknown, nullptr, nullptr),
-        isolate_(isolate) {}
+      : ExceptionState(isolate, kEmptyContext) {}
 
   ExceptionState(v8::Isolate* isolate, const ExceptionContext& context)
       : context_(context), isolate_(isolate) {}
-
-  ExceptionState(v8::Isolate* isolate, ExceptionContext&& context)
-      : context_(std::move(context)), isolate_(isolate) {}
-
-  ExceptionState(v8::Isolate* isolate,
-                 v8::ExceptionContext context_type,
-                 const char* interface_name,
-                 const char* property_name)
-      : ExceptionState(
-            isolate,
-            ExceptionContext(context_type, interface_name, property_name)) {}
-
-  ExceptionState(v8::Isolate* isolate,
-                 v8::ExceptionContext context_type,
-                 const char* interface_name)
-      : ExceptionState(isolate,
-                       ExceptionContext(context_type, interface_name)) {}
 
   ExceptionState(const ExceptionState&) = delete;
   ExceptionState& operator=(const ExceptionState&) = delete;
@@ -135,19 +115,25 @@ class PLATFORM_EXPORT ExceptionState {
  protected:
   // Delegated constructor for NonThrowableExceptionState
   enum ForNonthrowable { kNonthrowable };
-  ExceptionState(const char* file, int line, ForNonthrowable)
-      : context_(
-            ExceptionContext(v8::ExceptionContext::kUnknown, nullptr, nullptr)),
-        isolate_(nullptr) {
 #if DCHECK_IS_ON()
-    file_ = file;
-    line_ = line;
-    assert_no_exceptions_ = true;
+  ExceptionState(const base::Location& location, ForNonthrowable)
+#else
+  explicit ExceptionState(ForNonthrowable)
 #endif
+      : context_(kEmptyContext),
+        isolate_(nullptr)
+#if DCHECK_IS_ON()
+        ,
+        location_(location),
+        assert_no_exceptions_(true)
+#endif
+  {
   }
 
   // Delegated constructor for DummyExceptionStateForTesting
   explicit ExceptionState(DummyExceptionStateForTesting& dummy_derived);
+
+  static constexpr ExceptionContext kEmptyContext;
 
  private:
   void SetExceptionInfo(ExceptionCode, const String&);
@@ -156,6 +142,9 @@ class PLATFORM_EXPORT ExceptionState {
   static CreateDOMExceptionFunction s_create_dom_exception_func_;
 
   // The context represents what Web API is currently being executed.
+  // In most cases, this is `kEmptyContext`. In the cases where
+  // the generated bindings provide a non-empty context, the caller is
+  // responsible for ensuring `context_` outlives this object.
   ExceptionContext context_;
 
   v8::Isolate* isolate_;
@@ -164,8 +153,7 @@ class PLATFORM_EXPORT ExceptionState {
   bool swallow_all_exceptions_ = false;
 
 #if DCHECK_IS_ON()
-  const char* file_ = "";
-  int line_ = 0;
+  base::Location location_;
   bool assert_no_exceptions_ = false;
 #endif
 };
@@ -187,12 +175,33 @@ class PassThroughException {
   ExceptionState exception_state_;
 };
 
+class IgnoreException {
+  STACK_ALLOCATED();
+
+ public:
+  explicit IgnoreException(v8::Isolate* isolate)
+      : exception_state_(nullptr), try_catch_(isolate) {}
+
+  operator ExceptionState&() & = delete;
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  operator ExceptionState&() && { return exception_state_; }
+
+ private:
+  ExceptionState exception_state_;
+  v8::TryCatch try_catch_;
+};
+
 // NonThrowableExceptionState never allow call sites to throw an exception.
 // Should be used if an exception must not be thrown.
 class PLATFORM_EXPORT NonThrowableExceptionState final : public ExceptionState {
  public:
-  NonThrowableExceptionState(const char* file = "", int line = 0)
-      : ExceptionState(file, line, kNonthrowable) {}
+#if DCHECK_IS_ON()
+  explicit NonThrowableExceptionState(
+      base::Location location = base::Location::Current())
+      : ExceptionState(location, kNonthrowable) {}
+#else
+  NonThrowableExceptionState() : ExceptionState(kNonthrowable) {}
+#endif
 };
 
 // DummyExceptionStateForTesting ignores all thrown exceptions. Syntactic sugar
@@ -229,7 +238,6 @@ class PLATFORM_EXPORT TryRethrowScope {
   }
 
   bool HasCaught() { return try_catch_.HasCaught(); }
-  void SwallowException() { return try_catch_.Reset(); }
   v8::Local<v8::Value> GetException() { return try_catch_.Exception(); }
 
   v8::TryCatch try_catch_;
@@ -240,21 +248,17 @@ class PLATFORM_EXPORT TryRethrowScope {
 // This can be used as a default value of an ExceptionState parameter like this:
 //
 //     Node* removeChild(Node*, ExceptionState& = IGNORE_EXCEPTION);
-#define IGNORE_EXCEPTION                                                     \
-  (::blink::ExceptionState(nullptr, v8::ExceptionContext::kUnknown, nullptr, \
-                           nullptr)                                          \
-       .ReturnThis())
-#define IGNORE_EXCEPTION_FOR_TESTING IGNORE_EXCEPTION
+#define IGNORE_EXCEPTION_FOR_TESTING \
+  (::blink::ExceptionState(nullptr).ReturnThis())
 
 // Syntax sugar for NonThrowableExceptionState.
 // This can be used as a default value of an ExceptionState parameter like this:
 //
 //     Node* removeChild(Node*, ExceptionState& = ASSERT_NO_EXCEPTION);
 #if DCHECK_IS_ON()
-#define ASSERT_NO_EXCEPTION \
-  (::blink::NonThrowableExceptionState(__FILE__, __LINE__).ReturnThis())
+#define ASSERT_NO_EXCEPTION (::blink::NonThrowableExceptionState().ReturnThis())
 #else
-#define ASSERT_NO_EXCEPTION IGNORE_EXCEPTION
+#define ASSERT_NO_EXCEPTION IGNORE_EXCEPTION_FOR_TESTING
 #endif
 }  // namespace blink
 

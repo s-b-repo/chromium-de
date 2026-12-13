@@ -41,8 +41,8 @@ class MODULES_EXPORT RespondWithObserver
     }
     has_started_ = true;
     auto next_promise =
-        script_promise.ThenTyped(script_state, on_fulfill,
-                                 MakeGarbageCollected<RespondWithReject>(this));
+        script_promise.Then(script_state, on_fulfill,
+                            MakeGarbageCollected<RespondWithReject>(this));
     // 3. `Add r to the extend lifetime promises.`
     // 4. `Increment the pending promises count by one.`
     // This is accomplised by WaitUntil().
@@ -71,12 +71,12 @@ class MODULES_EXPORT RespondWithObserver
   RespondWithObserver(ExecutionContext*, int event_id, WaitUntilObserver*);
 
   class RespondWithReject final
-      : public ThenCallable<IDLAny, RespondWithReject, IDLAny> {
+      : public ThenCallable<IDLAny, RespondWithReject, IDLPromise<IDLAny>> {
    public:
     explicit RespondWithReject(RespondWithObserver* observer)
         : observer_(observer) {}
     void Trace(Visitor* visitor) const final;
-    ScriptValue React(ScriptState*, ScriptValue);
+    ScriptPromise<IDLAny> React(ScriptState*, ScriptValue);
 
    private:
     Member<RespondWithObserver> observer_;

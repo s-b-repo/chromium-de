@@ -8,6 +8,7 @@
 #include "base/feature_list.h"
 #include "base/metrics/field_trial_params.h"
 
+// Feature flags for the segmentation platform. Don't remove these feature flags.
 namespace segmentation_platform::features {
 
 // Core feature flag for segmentation platform.
@@ -112,10 +113,11 @@ BASE_DECLARE_FEATURE(kSegmentationPlatformIosModuleRankerSplitBySurface);
 // Feature flag for enabling the URL visit resumption ranker.
 BASE_DECLARE_FEATURE(kSegmentationPlatformURLVisitResumptionRanker);
 
+// Feature flag for enabling the URL visit resumption ranker.
+BASE_DECLARE_FEATURE(kSegmentationPlatformEphemeralBottomRank);
+
 extern const char kEphemeralCardRankerForceShowCardParam[];
 extern const char kEphemeralCardRankerForceHideCardParam[];
-extern const char kPriceTrackingPromoForceOverride[];
-extern const char kSendTabPromoForceOverride[];
 
 // Feature flag for enabling the Ephemeral Card ranker.
 BASE_DECLARE_FEATURE(kSegmentationPlatformEphemeralCardRanker);
@@ -145,11 +147,33 @@ int GetTipsEphemeralCardModuleMaxImpressionCount();
 BASE_DECLARE_FEATURE(kSegmentationSurveyPage);
 extern const base::FeatureParam<bool> kSegmentationSurveyInternalsPage;
 
-#if BUILDFLAG(IS_ANDROID)
-// Feature flag for enabling the Educational tip module in the magic stack on
-// clank.
+// Feature flag for enabling the Educational tip module in the home modules on
+// chrome android.
 BASE_DECLARE_FEATURE(kEducationalTipModule);
-#endif  // BUILDFLAG(IS_ANDROID)
+// The maximum number of times the default browser promo card can be visible to
+// the user.
+extern const base::FeatureParam<int> kMaxDefaultBrowserCardImpressions;
+// The maximum number of times the tab group promo card can be visible to the
+// user.
+extern const base::FeatureParam<int> kMaxTabGroupCardImpressions;
+// The maximum number of times the tab group sync promo card can be visible to
+// the user.
+extern const base::FeatureParam<int> kMaxTabGroupSyncCardImpressions;
+// The maximum number of times the quick delete promo card can be visible to the
+// user.
+extern const base::FeatureParam<int> kMaxQuickDeleteCardImpressions;
+// The maximum number of times the auxiliary search promo card can be visible to
+// the user.
+
+BASE_DECLARE_FEATURE(kAndroidAppIntegrationModule);
+extern const base::FeatureParam<bool> kMaxAuxiliarySearchForceShow;
+extern const base::FeatureParam<int> kMaxAuxiliarySearchCardImpressions;
+
+// The maximum number of times the history sync promo card can be visible to the
+// user.
+extern const base::FeatureParam<int> kMaxHistorySyncCardImpressions;
+// Feature flag for enabling FedCM user segment.
+BASE_DECLARE_FEATURE(kSegmentationPlatformFedCmUser);
 
 }  // namespace segmentation_platform::features
 

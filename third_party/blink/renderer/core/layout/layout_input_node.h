@@ -21,6 +21,7 @@
 
 namespace blink {
 
+class BlockNode;
 class ComputedStyle;
 class Document;
 class LayoutObject;
@@ -193,18 +194,6 @@ class CORE_EXPORT LayoutInputNode {
 
   bool CreatesNewFormattingContext() const {
     return IsBlock() && box_->CreatesNewFormattingContext();
-  }
-
-  // Returns true if this node should pass its percentage resolution block-size
-  // to its children. Typically only quirks-mode, auto block-size, block nodes.
-  bool UseParentPercentageResolutionBlockSizeForChildren() const {
-    auto* layout_block = DynamicTo<LayoutBlock>(box_.Get());
-    if (IsBlock() && layout_block) {
-      return LayoutBoxUtils::SkipContainingBlockForPercentHeightCalculation(
-          layout_block);
-    }
-
-    return false;
   }
 
   // Returns intrinsic sizing information for replaced elements.

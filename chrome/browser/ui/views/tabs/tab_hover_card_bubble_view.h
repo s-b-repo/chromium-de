@@ -7,7 +7,7 @@
 
 #include <memory>
 #include <optional>
-#include <string>
+#include <string_view>
 #include <utility>
 
 #include "base/callback_list.h"
@@ -34,6 +34,7 @@ class ImageSkia;
 class Tab;
 class TabStyle;
 class FadeLabelView;
+struct TabRendererData;
 
 // Dialog that displays an informational hover card containing page information.
 class TabHoverCardBubbleView : public views::BubbleDialogDelegateView {
@@ -62,6 +63,10 @@ class TabHoverCardBubbleView : public views::BubbleDialogDelegateView {
   TabHoverCardBubbleView& operator=(const TabHoverCardBubbleView&) = delete;
   ~TabHoverCardBubbleView() override;
 
+  // Create the CollaborationMessagingRowData from TabRendererData.
+  CollaborationMessagingRowData GetCollaborationMessagingData(
+      const TabRendererData& tab_data);
+
   // Updates and formats title, alert state, domain, and preview image.
   void UpdateCardContent(const Tab* tab);
 
@@ -76,8 +81,8 @@ class TabHoverCardBubbleView : public views::BubbleDialogDelegateView {
   void SetPlaceholderImage();
 
   // Accessors used by tests.
-  std::u16string GetTitleTextForTesting() const;
-  std::u16string GetDomainTextForTesting() const;
+  std::u16string_view GetTitleTextForTesting() const;
+  std::u16string_view GetDomainTextForTesting() const;
   views::View* GetThumbnailViewForTesting();
   FooterView* GetFooterViewForTesting();
 

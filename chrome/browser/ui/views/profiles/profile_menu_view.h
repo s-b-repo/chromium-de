@@ -9,8 +9,10 @@
 
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
+#include "base/functional/callback_forward.h"
 #include "build/build_config.h"
 #include "chrome/browser/password_manager/web_app_profile_switcher.h"
 #include "chrome/browser/profiles/avatar_menu.h"
@@ -36,9 +38,16 @@ class Browser;
 
 // This bubble view is displayed when the user clicks on the avatar button.
 // It displays a list of profiles and allows users to switch between profiles.
+//
+// If `explicit_signin_access_point` is provided, it will be used as the access
+// point for the signin (or sync) flow. This is used to track the real source of
+// the signin (or sync), e.g. history sync opt-in identity pill promo.
 class ProfileMenuView : public ProfileMenuViewBase {
  public:
-  ProfileMenuView(views::Button* anchor_button, Browser* browser);
+  ProfileMenuView(views::Button* anchor_button,
+                  Browser* browser,
+                  std::optional<signin_metrics::AccessPoint>
+                      explicit_signin_access_point = std::nullopt);
   ~ProfileMenuView() override;
 
   ProfileMenuView(const ProfileMenuView&) = delete;
@@ -46,7 +55,6 @@ class ProfileMenuView : public ProfileMenuViewBase {
 
   // ProfileMenuViewBase:
   void BuildMenu() override;
-  gfx::ImageSkia GetSyncIcon() const override;
 
  private:
   friend class ProfileMenuViewExtensionsTest;
@@ -59,6 +67,7 @@ class ProfileMenuView : public ProfileMenuViewBase {
   std::u16string GetAccessibleWindowTitle() const override;
 
   // Button/link actions.
+  void OnProfileManagementButtonClicked();
   void OnManageGoogleAccountButtonClicked();
   void OnPasswordsButtonClicked();
   void OnCreditCardsButtonClicked();
@@ -84,25 +93,26 @@ class ProfileMenuView : public ProfileMenuViewBase {
   static bool close_on_deactivate_for_testing_;
 
   // Helper methods for building the menu.
+  void SetMenuTitleForAccessibility();
   void BuildGuestIdentity();
   void BuildAutofillSettingsButton();
-  void MaybeBuildCustomizeProfileButton();
+  void BuildCustomizeProfileButton();
   void MaybeBuildChromeAccountSettingsButton();
   void MaybeBuildManageGoogleAccountButton();
   void MaybeBuildCloseBrowsersButton();
   void MaybeBuildSignoutButton();
   void BuildFeatureButtons();
-  std::u16string GetIdentitySectionSubtitle(
-      const CoreAccountInfo& account_info) const;
+  IdentitySectionParams GetIdentitySectionParams(
+      const ProfileAttributesEntry& entry);
   void BuildIdentityWithCallToAction();
 
-  // TODO(crbug.com/370473765): Delete these functions after
-  // `switches::IsImprovedSigninUIOnDesktopEnabled()` is launched.
-  void BuildIdentity();
-  void BuildAutofillButtons();
-  void BuildSyncInfo();
+  // Gets the profiles to be displayed in the "Other profiles" section. Does not
+  // include the current profile.
+  void GetProfilesForOtherProfilesSection(
+      std::vector<ProfileAttributesEntry*>& available_profiles) const;
+  void BuildOtherProfilesSection(
+      const std::vector<ProfileAttributesEntry*>& available_profiles);
 
-  void BuildAvailableProfiles();
   void BuildProfileManagementFeatureButtons();
 
   std::u16string menu_title_;
@@ -111,6 +121,8 @@ class ProfileMenuView : public ProfileMenuViewBase {
   // A profile switcher object needed if the user triggers opening other
   // profile in a web app.
   std::optional<WebAppProfileSwitcher> app_profile_switcher_;
+
+  std::optional<signin_metrics::AccessPoint> explicit_signin_access_point_;
 };
 
 #endif  // CHROME_BROWSER_UI_VIEWS_PROFILES_PROFILE_MENU_VIEW_H_
