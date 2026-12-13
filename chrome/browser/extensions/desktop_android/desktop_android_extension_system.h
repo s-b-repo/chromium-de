@@ -33,7 +33,10 @@ class ValueStoreFactory;
 }
 
 namespace extensions {
+class AppSorting;
+class ChromeExtensionRegistrarDelegate;
 class ExtensionSystemProvider;
+class ManagementPolicy;
 
 ////////////////////////////////////////////////////////////////////////////////
 // S  T  O  P
@@ -87,7 +90,13 @@ class DesktopAndroidExtensionSystem : public ExtensionSystem {
   // KeyedService implementation:
   void Shutdown() override;
 
+  // DO NOT ADD MORE METHODS HERE.
+  // Calling methods directly on DesktopAndroidExtensionSystem results in code
+  // that is not portable between different OSes and is also incompatible with
+  // unit tests (which may use test versions of the ExtensionSystem).
   bool AddExtension(scoped_refptr<Extension> extension, std::string& error);
+
+  const Extension* LoadExtensionFromDirectory(const base::FilePath& file_path);
 
   // ExtensionSystem implementation:
   void InitForRegularProfile(bool extensions_enabled) override;
@@ -114,8 +123,6 @@ class DesktopAndroidExtensionSystem : public ExtensionSystem {
   void PerformActionBasedOnOmahaAttributes(
       const std::string& extension_id,
       const base::Value::Dict& attributes) override;
-  bool FinishDelayedInstallationIfReady(const std::string& extension_id,
-                                        bool install_immediately) override;
 
  private:
   raw_ptr<content::BrowserContext> browser_context_;  // Not owned.
@@ -123,11 +130,13 @@ class DesktopAndroidExtensionSystem : public ExtensionSystem {
   std::unique_ptr<ServiceWorkerManager> service_worker_manager_;
   std::unique_ptr<QuotaService> quota_service_;
   std::unique_ptr<UserScriptManager> user_script_manager_;
+  std::unique_ptr<AppSorting> app_sorting_;
+  std::unique_ptr<ManagementPolicy> management_policy_;
 
   scoped_refptr<value_store::ValueStoreFactory> store_factory_;
 
-  std::unique_ptr<ExtensionRegistrar::Delegate> registrar_delegate_;
-  std::unique_ptr<ExtensionRegistrar> registrar_;
+  std::unique_ptr<ChromeExtensionRegistrarDelegate> registrar_delegate_;
+  raw_ptr<ExtensionRegistrar> registrar_;  // Not owned
 
   // Signaled when the extension system has completed its startup tasks.
   base::OneShotEvent ready_;

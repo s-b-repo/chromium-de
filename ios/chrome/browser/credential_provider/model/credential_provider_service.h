@@ -47,7 +47,9 @@ class CredentialProviderService
  public:
   // Initializes the service.
   CredentialProviderService(
+      const std::string& profile_name,
       PrefService* prefs,
+      PrefService* local_state,
       scoped_refptr<password_manager::PasswordStoreInterface>
           profile_password_store,
       scoped_refptr<password_manager::PasswordStoreInterface>
@@ -93,10 +95,11 @@ class CredentialProviderService
   // Syncs the credential store to disk.
   void SyncStore();
 
-  // Saves the Gaia of the current user to the ios keychain for the Credential
-  // Provider Extension to use when creating new credentials. Returns whether
-  // writing the data to the ios keychain succeeded.
-  bool SaveGaia();
+  // Helper function for asynchronous portion of `SyncStore`.
+  void CompleteSync(NSArray<id<Credential>>* credentials);
+
+  // Returns the primary account's gaia id.
+  NSString* PrimaryAccountId() const;
 
   // Add credentials from `forms`. Currently simply calls either the legacy or
   // refactored version of this function.
@@ -134,6 +137,19 @@ class CredentialProviderService
   // syncing passwords.
   void UpdateUserEmail();
 
+  // Syncs whether or not the user is currently syncing passwords. (This
+  // includes account storage.)
+  void UpdatePasswordSyncSetting();
+
+  // Syncs whether or not automatic passkey upgrade is enabled.
+  void UpdateAutomaticPasskeyUpgradeSetting();
+
+  // Syncs whether or not PRF is enabled.
+  void UpdatePasskeyPRFSetting();
+
+  // Syncs whether or not the Passkeys M2 feature is enabled.
+  void UpdatePasskeysM2Availability();
+
   // PasswordStoreConsumer:
   void OnGetPasswordStoreResultsOrErrorFrom(
       password_manager::PasswordStoreInterface* store,
@@ -155,8 +171,9 @@ class CredentialProviderService
   // syncer::SyncServiceObserver:
   void OnStateChanged(syncer::SyncService* sync) override;
 
-  // Observer for when `saving_passwords_enabled_` changes.
-  void OnSavingPasswordsEnabledChanged();
+  // Observer for change in enabled or managed state of prefs that govern the
+  // CPE.
+  void OnPrefOrPolicyStatusChanged();
 
   // For each of the 2 PasswordStoreInterfaces (profile and account), returns
   // the corresponding in-memory store used for password deduplication. See
@@ -164,8 +181,19 @@ class CredentialProviderService
   MemoryCredentialStore* GetCredentialStore(
       password_manager::PasswordStoreInterface* store) const;
 
+  // Returns whether the profile used to create this CredentialProviderService
+  // is the last used profile. Always return true if the user isn't using multi
+  // profile.
+  bool IsLastUsedProfile() const;
+
+  // The name of the profile used to create this CredentialProviderService.
+  const std::string profile_name_;
+
   // The pref service.
   const raw_ptr<PrefService> prefs_;
+
+  // The local state. Used to query the last used profile.
+  const raw_ptr<PrefService> local_state_;
 
   // The interfaces for getting and manipulating a user's saved passwords.
   const scoped_refptr<password_manager::PasswordStoreInterface>
@@ -206,6 +234,16 @@ class CredentialProviderService
   // The preference associated with
   // password_manager::prefs::kCredentialsEnableService.
   BooleanPrefMember saving_passwords_enabled_;
+
+  // The preference associated with
+  // password_manager::prefs::kCredentialsEnablePasskeys. See
+  // `AppGroupUserDefaultsCredentialProviderSavingPasskeysEnabled` documentation
+  // for important caveats.
+  BooleanPrefMember saving_passkeys_enabled_;
+
+  // The preference associated with
+  // password_manager::prefs::kAutomaticPasskeyUpgrades.
+  BooleanPrefMember automatic_passkey_upgrades_enabled_;
 
   // Weak pointer factory.
   base::WeakPtrFactory<CredentialProviderService> weak_ptr_factory_{this};

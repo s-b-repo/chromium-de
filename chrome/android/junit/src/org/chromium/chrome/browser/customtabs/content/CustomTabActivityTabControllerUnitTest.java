@@ -33,12 +33,14 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.Mock;
-import org.mockito.MockitoAnnotations;
+import org.mockito.junit.MockitoJUnit;
+import org.mockito.junit.MockitoRule;
 import org.robolectric.annotation.Config;
 
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.util.Features;
-import org.chromium.base.test.util.JniMocker;
+import org.chromium.chrome.browser.content.WebContentsFactory;
+import org.chromium.chrome.browser.content.WebContentsFactoryJni;
 import org.chromium.chrome.browser.cookies.CookiesFetcher;
 import org.chromium.chrome.browser.cookies.CookiesFetcherJni;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
@@ -54,13 +56,13 @@ import org.chromium.net.NetId;
 @Config(
         manifest = Config.NONE,
         shadows = {ShadowUrlUtilities.class})
-@Features.EnableFeatures(ChromeFeatureList.CCT_PREWARM_TAB)
+@Features.EnableFeatures({ChromeFeatureList.CCT_PREWARM_TAB, ChromeFeatureList.CCT_EARLY_NAV})
 public class CustomTabActivityTabControllerUnitTest {
+    @Rule public final MockitoRule mMockitoRule = MockitoJUnit.rule();
+
     @Rule
     public final CustomTabActivityContentTestEnvironment env =
             new CustomTabActivityContentTestEnvironment();
-
-    @Rule public final JniMocker jniMocker = new JniMocker();
 
     private CustomTabActivityTabController mTabController;
 
@@ -70,12 +72,12 @@ public class CustomTabActivityTabControllerUnitTest {
     @Mock private Network mNetwork;
 
     @Mock private CookiesFetcher.Natives mCookiesFetcherJni;
+    @Mock private WebContentsFactory.Natives mWebContentsFactoryJni;
 
     private static final long TEST_TARGET_NETWORK = 1000;
 
     @Before
     public void setUp() {
-        MockitoAnnotations.initMocks(this);
         when(env.profileProvider.getOriginalProfile()).thenReturn(mProfile);
         when(env.profileProvider.getOffTheRecordProfile(eq(true))).thenReturn(mIncognitoProfile);
         when(mIncognitoProfile.isOffTheRecord()).thenReturn(true);
@@ -84,7 +86,8 @@ public class CustomTabActivityTabControllerUnitTest {
         mTabController = env.createTabController();
         PrivacyPreferencesManagerImpl.setInstanceForTesting(mPrivacyPreferencesManager);
 
-        jniMocker.mock(CookiesFetcherJni.TEST_HOOKS, mCookiesFetcherJni);
+        CookiesFetcherJni.setInstanceForTesting(mCookiesFetcherJni);
+        WebContentsFactoryJni.setInstanceForTesting(mWebContentsFactoryJni);
     }
 
     @Test
@@ -198,16 +201,18 @@ public class CustomTabActivityTabControllerUnitTest {
         Tab hiddenTab = env.prepareHiddenTab();
         mTabController.setUpInitialTab(hiddenTab);
         mTabController.finishNativeInitialization();
-        verify(env.reparentingTaskProvider.get(hiddenTab)).finish(any(), any());
+        verify(env.reparentingTask).finish(any(), any());
     }
 
     @Test
     public void usesWebContentsCreatedWithWarmRenderer_ByDefault() {
         WebContents webContents = mock(WebContents.class);
-        when(env.webContentsFactory.createWebContentsWithWarmRenderer(
+        when(mWebContentsFactoryJni.createWebContents(
                         /* profile= */ any(),
                         /* initiallyHidden= */ anyBoolean(),
-                        /* targetNetwork= */ anyLong()))
+                        /* initializeRenderer= */ eq(true),
+                        /* targetNetwork= */ anyLong(),
+                        any()))
                 .thenReturn(webContents);
         mTabController.setUpInitialTab(null);
         mTabController.finishNativeInitialization();
@@ -219,26 +224,32 @@ public class CustomTabActivityTabControllerUnitTest {
         when(env.intentDataProvider.getTargetNetwork()).thenReturn(TEST_TARGET_NETWORK);
         mTabController.setUpInitialTab(null);
         mTabController.finishNativeInitialization();
-        verify(env.webContentsFactory, never())
-                .createWebContentsWithWarmRenderer(
+        verify(mWebContentsFactoryJni, never())
+                .createWebContents(
                         /* profile= */ any(),
                         /* initiallyHidden= */ anyBoolean(),
-                        /* targetNetwork= */ not(eq(TEST_TARGET_NETWORK)));
-        verify(env.webContentsFactory)
-                .createWebContentsWithWarmRenderer(
+                        /* initializeRenderer= */ eq(true),
+                        /* targetNetwork= */ not(eq(TEST_TARGET_NETWORK)),
+                        any());
+        verify(mWebContentsFactoryJni)
+                .createWebContents(
                         /* profile= */ any(),
                         /* initiallyHidden= */ anyBoolean(),
-                        /* targetNetwork= */ eq(TEST_TARGET_NETWORK));
+                        /* initializeRenderer= */ eq(true),
+                        /* targetNetwork= */ eq(TEST_TARGET_NETWORK),
+                        any());
     }
 
     @Test
     public void createsWebContentsFromScratch_whenIntentDataProviderTargetsNetwork() {
         WebContents webContents = mock(WebContents.class);
         when(env.intentDataProvider.getTargetNetwork()).thenReturn(TEST_TARGET_NETWORK);
-        when(env.webContentsFactory.createWebContentsWithWarmRenderer(
+        when(mWebContentsFactoryJni.createWebContents(
                         /* profile= */ any(),
                         /* initiallyHidden= */ anyBoolean(),
-                        /* targetNetwork= */ eq(TEST_TARGET_NETWORK)))
+                        /* initializeRenderer= */ eq(true),
+                        /* targetNetwork= */ eq(TEST_TARGET_NETWORK),
+                        any()))
                 .thenReturn(webContents);
         mTabController.setUpInitialTab(null);
         mTabController.finishNativeInitialization();
@@ -331,5 +342,21 @@ public class CustomTabActivityTabControllerUnitTest {
         mTabController.setUpInitialTab(null);
         mTabController.finishNativeInitialization();
         verify(handler).setTabObserverRegistrar(env.tabObserverRegistrar);
+    }
+
+    @Test
+    public void usesTabFromIntent_IfAvailable() {
+        Tab tab = env.prepareTransferredTab();
+        mTabController.setUpInitialTab(null);
+        mTabController.finishNativeInitialization();
+        assertEquals(tab, env.tabProvider.getTab());
+    }
+
+    @Test
+    public void doesNotUseTabFromIntent_IfNotInAsyncParamsManager() {
+        Tab tab = env.prepareTransferredTab();
+        mTabController.setUpInitialTab(null);
+        mTabController.finishNativeInitialization();
+        assertEquals(tab, env.tabProvider.getTab());
     }
 }

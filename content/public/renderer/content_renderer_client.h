@@ -315,6 +315,9 @@ class CONTENT_EXPORT ContentRendererClient {
   // Allows embedder to describe customized video decoder capabilities.
   virtual bool IsDecoderSupportedVideoType(const media::VideoType& type);
 
+  // Allows embedder to describe customized video encoder capabilities.
+  virtual bool IsEncoderSupportedVideoType(const media::VideoType& type);
+
   // Return true if the bitstream format |codec| is supported by the audio sink.
   virtual bool IsSupportedBitstreamAudioCodec(media::AudioCodec codec);
 
@@ -452,7 +455,7 @@ class CONTENT_EXPORT ContentRendererClient {
   // `url`. This allows the embedder to customize the applied CSP.
   virtual void AppendContentSecurityPolicy(
       const blink::WebURL& url,
-      blink::WebVector<blink::WebContentSecurityPolicyHeader>* csp);
+      std::vector<blink::WebContentSecurityPolicyHeader>* csp);
 
   // Returns a RendererFactory to use as the "base" for a
   // RendererFactorySelector. Returns `nullptr` to get the default behaviour.

@@ -12,20 +12,22 @@
 #include <utility>
 
 #include "base/functional/callback.h"
+#include "base/memory/raw_ref.h"
+#include "base/time/time.h"
+#include "base/types/optional_ref.h"
 #include "base/unguessable_token.h"
 #include "content/common/content_export.h"
 #include "net/base/network_interfaces.h"
 #include "net/http/http_response_headers.h"
 #include "net/url_request/redirect_info.h"
 #include "services/network/public/cpp/resource_request.h"
+#include "services/network/public/cpp/simple_url_loader.h"
 #include "services/network/public/cpp/url_loader_completion_status.h"
+#include "services/network/public/mojom/url_loader.mojom-forward.h"
+#include "services/network/public/mojom/url_loader_completion_status.mojom-forward.h"
 #include "services/network/public/mojom/url_loader_factory.mojom-forward.h"
 #include "services/network/public/mojom/url_response_head.mojom.h"
 #include "url/gurl.h"
-
-namespace network {
-class SimpleURLLoader;
-}
 
 namespace auction_worklet {
 
@@ -65,6 +67,9 @@ class CONTENT_EXPORT AuctionDownloader {
   // When a URL appears in a network error message, it's truncated to never be
   // longed than this length.
   static constexpr size_t kMaxErrorUrlLength = 10 * 1024;
+
+  // Timeout for network requests it makes.
+  static constexpr base::TimeDelta kRequestTimeout = base::Seconds(30);
 
   // This handles how network requests get logged to devtools.
   class CONTENT_EXPORT NetworkEventsDelegate {
@@ -114,16 +119,95 @@ class CONTENT_EXPORT AuctionDownloader {
       MimeType mime_type,
       std::optional<std::string> post_body,
       std::optional<std::string> content_type,
+      std::optional<size_t> num_igs_for_trusted_bidding_signals_kvv1,
       ResponseStartedCallback response_started_callback,
       AuctionDownloaderCallback auction_downloader_callback,
       std::unique_ptr<NetworkEventsDelegate> network_events_delegate);
+
+  // Alternative constructor that allows adopting an in-progress request from
+  // `url_loader_client_endpoints`. The ResourceRequest should have been created
+  // with AuctionDownloader::MakeResourceRequest, and
+  // AuctionDownloader::NetworkTrafficAnnotation should have been used. The
+  // URLLoaderFactory will only be used if async revalidation is required.
+  AuctionDownloader(
+      network::mojom::URLLoaderFactory* url_loader_factory,
+      const GURL& source_url,
+      DownloadMode download_mode,
+      AuctionDownloader::MimeType mime_type,
+      network::mojom::URLLoaderClientEndpointsPtr url_loader_client_endpoints,
+      std::string request_id,
+      std::optional<size_t> num_igs_for_trusted_bidding_signals_kvv1,
+      ResponseStartedCallback response_started_callback,
+      AuctionDownloaderCallback auction_downloader_callback,
+      std::unique_ptr<NetworkEventsDelegate> network_events_delegate);
+
+  // Alternative constructor, for use when used in the browser process directly,
+  // rather than in conjunction with a AuctionURLLoaderFactoryProxy. Takes an
+  // initiator and ResourceRequest::TrustedParams. Creation of TrustedParams
+  // from an IPAddressSpace requires content/browser code, so this method can't
+  // take an IPAddressSpace and IsolationInfo and construct it from them.
+  AuctionDownloader(
+      network::mojom::URLLoaderFactory* url_loader_factory,
+      const GURL& source_url,
+      DownloadMode download_mode,
+      MimeType mime_type,
+      std::optional<std::string> post_body,
+      std::optional<std::string> content_type,
+      const url::Origin& request_initiator,
+      network::ResourceRequest::TrustedParams trusted_params,
+      AuctionDownloaderCallback auction_downloader_callback,
+      std::unique_ptr<NetworkEventsDelegate> network_events_delegate);
+
   explicit AuctionDownloader(const AuctionDownloader&) = delete;
   AuctionDownloader& operator=(const AuctionDownloader&) = delete;
   ~AuctionDownloader();
 
   const GURL& source_url() const { return source_url_; }
 
+  const std::string& request_id() const { return request_id_; }
+
+  // Make a resource request to be used with the constructor that adopts an
+  // in-progress load or to be used internally in this class.
+  static std::unique_ptr<network::ResourceRequest> MakeResourceRequest(
+      const GURL& source_url,
+      AuctionDownloader::MimeType mime_type,
+      bool post,
+      bool allow_stale_response,
+      base::optional_ref<const url::Origin> request_initiator,
+      std::optional<network::ResourceRequest::TrustedParams> trusted_params,
+      std::string_view request_id);
+
+  // Checks if the response is allowed for Protected Audience-related requests,
+  // based on the headers. Returns an error string and sets `status_out` on
+  // error.
+  static std::optional<std::string> CheckResponseAllowed(
+      const GURL& url,
+      const network::mojom::URLResponseHead& response_head,
+      network::URLLoaderCompletionStatus& status_out);
+
+  static std::string_view MimeTypeToStringForTesting(
+      AuctionDownloader::MimeType mime_type);
+
+  static net::NetworkTrafficAnnotationTag NetworkTrafficAnnotation();
+
  private:
+  // Delegated constructor used by public constructor calls.
+  AuctionDownloader(
+      network::mojom::URLLoaderFactory* url_loader_factory,
+      const GURL& source_url,
+      DownloadMode download_mode,
+      MimeType mime_type,
+      network::mojom::URLLoaderClientEndpointsPtr url_loader_client_endpoints,
+      std::optional<std::string> request_id,
+      std::optional<std::string> post_body,
+      std::optional<std::string> content_type,
+      std::optional<size_t> num_igs_for_trusted_bidding_signals_kvv1,
+      base::optional_ref<const url::Origin> request_initiator,
+      std::optional<network::ResourceRequest::TrustedParams> trusted_params,
+      ResponseStartedCallback response_started_callback,
+      AuctionDownloaderCallback auction_downloader_callback,
+      std::unique_ptr<NetworkEventsDelegate> network_events_delegate);
+
   void OnHeadersOnlyReceived(scoped_refptr<net::HttpResponseHeaders> headers);
 
   void OnBodyReceived(std::unique_ptr<std::string> body);
@@ -132,7 +216,8 @@ class CONTENT_EXPORT AuctionDownloader {
                   const net::RedirectInfo& redirect_info,
                   const network::mojom::URLResponseHead& response_head,
                   std::vector<std::string>* removed_headers);
-  void OnResponseStarted(const GURL& final_url,
+  void OnResponseStarted(base::Time request_time,
+                         const GURL& final_url,
                          const network::mojom::URLResponseHead& response_head);
 
   // Notifies tracing, devtools and callback of a failure and cancels any
@@ -144,10 +229,21 @@ class CONTENT_EXPORT AuctionDownloader {
                    int64_t encoded_data_length,
                    int64_t decoded_body_length);
 
+  // While revalidating a cached response, keep the SimpleURLLoader
+  // alive.
+  static void OnRevalidatedBodyReceived(
+      std::unique_ptr<network::SimpleURLLoader> simple_url_loader,
+      std::unique_ptr<std::string> body) {}
+
+  const raw_ref<network::mojom::URLLoaderFactory> url_loader_factory_;
   const GURL source_url_;
   const MimeType mime_type_;
+  const std::optional<size_t> num_igs_for_trusted_bidding_signals_kvv1_;
   // A UnguessableToken string to be used in devtools.
-  std::string request_id_;
+  const std::string request_id_;
+
+  // The time the response started, used for UMA.
+  std::optional<base::TimeTicks> response_started_time_;
 
   std::unique_ptr<network::SimpleURLLoader> simple_url_loader_;
   ResponseStartedCallback response_started_callback_;

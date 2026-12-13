@@ -28,11 +28,6 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/351564777): Remove this and convert code to safer constructs.
-#pragma allow_unsafe_buffers
-#endif
-
 #include "third_party/blink/renderer/platform/text/character.h"
 
 #include <unicode/uchar.h>
@@ -65,7 +60,7 @@ UCPTrie* CreateTrie() {
 
 unsigned GetProperty(UChar32 c, CharacterProperty property) {
   static const UCPTrie* trie = CreateTrie();
-  return UCPTRIE_FAST_GET(trie, UCPTRIE_16, c) &
+  return UNSAFE_TODO(UCPTRIE_FAST_GET(trie, UCPTRIE_16, c)) &
          static_cast<CharacterPropertyType>(property);
 }
 
@@ -248,6 +243,7 @@ bool Character::CanReceiveTextEmphasis(UChar32 c) {
 
   // Additional word-separator characters listed in CSS Text Level 3 Editor's
   // Draft 3 November 2010.
+  // https://www.w3.org/TR/css-text-3/#word-separator
   if (c == kEthiopicWordspaceCharacter ||
       c == kAegeanWordSeparatorLineCharacter ||
       c == kAegeanWordSeparatorDotCharacter ||
@@ -255,6 +251,19 @@ bool Character::CanReceiveTextEmphasis(UChar32 c) {
       c == kTibetanMarkIntersyllabicTshegCharacter ||
       c == kTibetanMarkDelimiterTshegBstarCharacter)
     return false;
+
+  // Punctuation
+  if (category &
+      (WTF::unicode::kPunctuation_Dash | WTF::unicode::kPunctuation_Open |
+       WTF::unicode::kPunctuation_Close | WTF::unicode::kPunctuation_Connector |
+       WTF::unicode::kPunctuation_Other |
+       WTF::unicode::kPunctuation_InitialQuote |
+       WTF::unicode::kPunctuation_FinalQuote)) {
+    return false;
+  }
+  // TODO(layout-dev): css/css-text-decor/text-emphasis-punctuation-3.html
+  // requires implementation for the following rule in the specification:
+  // > do not NFKD normalize to any of the following symbols:
 
   return true;
 }
@@ -323,10 +332,11 @@ static const UChar stretchy_operator_with_inline_axis[]{
 bool Character::IsVerticalMathCharacter(UChar32 text_content) {
   return text_content != kArabicMathematicalOperatorMeemWithHahWithTatweel &&
          text_content != kArabicMathematicalOperatorHahWithDal &&
-         !std::binary_search(stretchy_operator_with_inline_axis,
-                             stretchy_operator_with_inline_axis +
-                                 std::size(stretchy_operator_with_inline_axis),
-                             text_content);
+         !std::binary_search(
+             stretchy_operator_with_inline_axis,
+             UNSAFE_TODO(stretchy_operator_with_inline_axis +
+                         std::size(stretchy_operator_with_inline_axis)),
+             text_content);
 }
 
 }  // namespace blink

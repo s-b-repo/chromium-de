@@ -35,6 +35,7 @@
 #include <numeric>
 #include <tuple>
 
+#include "base/compiler_specific.h"
 #include "base/memory/values_equivalent.h"
 #include "third_party/blink/renderer/core/css/css_color_channel_keywords.h"
 #include "third_party/blink/renderer/core/css/css_custom_ident_value.h"
@@ -48,6 +49,8 @@
 #include "third_party/blink/renderer/core/css/resolver/style_resolver.h"
 #include "third_party/blink/renderer/core/css/try_tactic_transform.h"
 #include "third_party/blink/renderer/core/css_value_keywords.h"
+#include "third_party/blink/renderer/core/dom/document.h"
+#include "third_party/blink/renderer/core/dom/nth_index_cache.h"
 #include "third_party/blink/renderer/core/frame/web_feature.h"
 #include "third_party/blink/renderer/core/style/anchor_specifier_value.h"
 #include "third_party/blink/renderer/platform/geometry/calculation_expression_node.h"
@@ -221,32 +224,6 @@ static bool HasDoubleValue(CSSPrimitiveValue::UnitType type) {
 
 namespace {
 
-double TanDegrees(double degrees) {
-  // Use table values for tan() if possible.
-  // We pick a pretty arbitrary limit that should be safe.
-  if (degrees > -90000000.0 && degrees < 90000000.0) {
-    // Make sure 0, 45, 90, 135, 180, 225 and 270 degrees get exact results.
-    double n45degrees = degrees / 45.0;
-    int octant = static_cast<int>(n45degrees);
-    if (octant == n45degrees) {
-      constexpr std::array<double, 8> kTanN45 = {
-          /* 0deg */ 0.0,
-          /* 45deg */ 1.0,
-          /* 90deg */ std::numeric_limits<double>::infinity(),
-          /* 135deg */ -1.0,
-          /* 180deg */ 0.0,
-          /* 225deg */ 1.0,
-          /* 270deg */ -std::numeric_limits<double>::infinity(),
-          /* 315deg */ -1.0,
-      };
-      return kTanN45[octant & 7];
-    }
-  }
-  // Slow path for non-table cases.
-  double x = Deg2rad(degrees);
-  return std::tan(x);
-}
-
 const PixelsAndPercent CreateClampedSamePixelsAndPercent(float value) {
   return PixelsAndPercent(CSSValueClampingUtils::ClampLength(value),
                           CSSValueClampingUtils::ClampLength(value),
@@ -265,6 +242,11 @@ bool IsNaN(PixelsAndPercent value, bool allows_negative_percentage_reference) {
 std::optional<PixelsAndPercent> EvaluateValueIfNaNorInfinity(
     scoped_refptr<const blink::CalculationExpressionNode> value,
     bool allows_negative_percentage_reference) {
+  if (value->HasColorChannelKeyword()) {
+    // We cannot correctly evaluate for NaN or infinity until we know the
+    // color channel values to substitute in.
+    return std::nullopt;
+  }
   // |input| is not needed because this function is just for handling
   // inf and NaN.
   float evaluated_value = value->Evaluate(1, {});
@@ -328,8 +310,7 @@ bool CheckProgressFunctionTypes(
       break;
     }
     default:
-      NOTREACHED_IN_MIGRATION();
-      break;
+      NOTREACHED();
   }
   return true;
 }
@@ -370,9 +351,9 @@ enum class ProgressArgsSimplificationStatus {
 };
 
 // Either all the arguments are numerics and have the same unit type (e.g.
-// progress(1em from 0em to 1em)), or they are all numerics and can be resolved
-// to the canonical unit (e.g. progress(1deg from 0rad to 1deg)). Note: this
-// can't be eagerly simplified - progress(1em from 0px to 1em).
+// progress(1em, 0em, 1em)), or they are all numerics and can be resolved
+// to the canonical unit (e.g. progress(1deg, 0rad, 1deg)). Note: this
+// can't be eagerly simplified - progress(1em, 0px, 1em).
 ProgressArgsSimplificationStatus CanEagerlySimplifyProgressArgs(
     const CSSMathExpressionOperation::Operands& operands) {
   if (std::all_of(operands.begin(), operands.end(),
@@ -408,8 +389,9 @@ struct CSSMathExpressionNodeWithOperator {
   void Trace(Visitor* visitor) const { visitor->Trace(node); }
 };
 using UnitsVector = HeapVector<CSSMathExpressionNodeWithOperator>;
+using GCedUnitsVector = GCedHeapVector<CSSMathExpressionNodeWithOperator>;
 using UnitsVectorHashMap =
-    HeapHashMap<CSSPrimitiveValue::UnitType, Member<UnitsVector>>;
+    HeapHashMap<CSSPrimitiveValue::UnitType, Member<GCedUnitsVector>>;
 
 bool IsNumericNodeWithDoubleValue(const CSSMathExpressionNode* node) {
   return node->IsNumericLiteral() && HasDoubleValue(node->ResolvedUnitType());
@@ -446,7 +428,8 @@ CSSMathOperator MaybeChangeOperatorSignIfNesting(bool is_in_nesting,
 CSSMathExpressionNodeWithOperator MaybeReplaceNodeWithCombined(
     const CSSMathExpressionNode* node,
     CSSMathOperator op,
-    const UnitsHashMap& units_map) {
+    const UnitsHashMap& units_map,
+    bool is_multiply) {
   if (!node->IsNumericLiteral()) {
     return {op, node};
   }
@@ -454,10 +437,14 @@ CSSMathExpressionNodeWithOperator MaybeReplaceNodeWithCombined(
   auto it = units_map.find(unit_type);
   if (it != units_map.end()) {
     double value = it->value;
-    CSSMathOperator new_op =
-        value < 0.0f ? CSSMathOperator::kSubtract : CSSMathOperator::kAdd;
+    CSSMathOperator new_op = op;
+    if (!is_multiply) {
+      new_op =
+          value < 0.0f ? CSSMathOperator::kSubtract : CSSMathOperator::kAdd;
+      value = std::abs(value);
+    }
     CSSMathExpressionNode* new_node =
-        CSSMathExpressionNumericLiteral::Create(std::abs(value), unit_type);
+        CSSMathExpressionNumericLiteral::Create(value, unit_type);
     return {new_op, new_node};
   }
   return {op, node};
@@ -465,7 +452,8 @@ CSSMathExpressionNodeWithOperator MaybeReplaceNodeWithCombined(
 
 // This function combines numeric values that have double value and are of the
 // same unit type together in numeric_children and saves all the non add/sub
-// operation children and their correct simplified operator in all_children.
+// (or mul, if op is kMultiply) operation children and their correct simplified
+// operator in all_children.
 void CombineNumericChildrenFromNode(const CSSMathExpressionNode* root,
                                     CSSMathOperator op,
                                     UnitsHashMap& numeric_children,
@@ -474,7 +462,9 @@ void CombineNumericChildrenFromNode(const CSSMathExpressionNode* root,
   const CSSPrimitiveValue::UnitType unit_type = root->ResolvedUnitType();
   // Go deeper inside the operation node if possible.
   if (auto* operation = DynamicTo<CSSMathExpressionOperation>(root);
-      operation && operation->IsAddOrSubtract()) {
+      operation &&
+      (op == CSSMathOperator::kMultiply ? operation->IsMultiplyOrDivide()
+                                        : operation->IsAddOrSubtract())) {
     const CSSMathOperator operation_op = operation->OperatorType();
     is_in_nesting |= operation->IsNestedCalc();
     // Nest from the left (first op) to the right (second op).
@@ -490,16 +480,20 @@ void CombineNumericChildrenFromNode(const CSSMathExpressionNode* root,
   }
   // If we have numeric with double value - combine under one unit type.
   if (IsNumericNodeWithDoubleValue(root)) {
-    double value = op == CSSMathOperator::kAdd ? root->DoubleValue()
-                                               : -root->DoubleValue();
+    double value = op == CSSMathOperator::kSubtract ? -root->DoubleValue()
+                                                    : root->DoubleValue();
     if (auto it = numeric_children.find(unit_type);
         it != numeric_children.end()) {
-      it->value += value;
+      if (op == CSSMathOperator::kMultiply) {
+        it->value *= value;
+      } else {
+        it->value += value;
+      }
     } else {
       numeric_children.insert(unit_type, value);
     }
   }
-  // Save all non add/sub operations.
+  // Save all non add/sub (or non-mul, respectively) operations.
   all_children.emplace_back(op, root);
 }
 
@@ -513,7 +507,9 @@ void CollectNumericChildrenFromNode(const CSSMathExpressionNode* root,
                                     bool is_in_nesting = false) {
   // Go deeper inside the operation node if possible.
   if (auto* operation = DynamicTo<CSSMathExpressionOperation>(root);
-      operation && operation->IsAddOrSubtract()) {
+      operation &&
+      (op == CSSMathOperator::kMultiply ? operation->IsMultiplyOrDivide()
+                                        : operation->IsAddOrSubtract())) {
     const CSSMathOperator operation_op = operation->OperatorType();
     is_in_nesting |= operation->IsNestedCalc();
     // Nest from the left (first op) to the right (second op).
@@ -535,7 +531,7 @@ void CollectNumericChildrenFromNode(const CSSMathExpressionNode* root,
       it->value->emplace_back(op, root);
     } else {
       numeric_children.insert(
-          unit_type, MakeGarbageCollected<UnitsVector>(
+          unit_type, MakeGarbageCollected<GCedUnitsVector>(
                          1, CSSMathExpressionNodeWithOperator(op, root)));
     }
     return;
@@ -544,9 +540,10 @@ void CollectNumericChildrenFromNode(const CSSMathExpressionNode* root,
   complex_children.emplace_back(op, root);
 }
 
-CSSMathExpressionNode* AddNodeToSumNode(CSSMathExpressionNode* sum_node,
-                                        const CSSMathExpressionNode* node,
-                                        CSSMathOperator op) {
+CSSMathExpressionNode* AddNodeToSumOrProductNode(
+    CSSMathExpressionNode* sum_node,
+    const CSSMathExpressionNode* node,
+    CSSMathOperator op) {
   // If the sum node is nullptr, create and return the numeric literal node.
   if (!sum_node) {
     return MaybeNegateFirstNode(op, node)->Copy();
@@ -574,10 +571,11 @@ CSSMathExpressionNode* AddNodeToSumNode(CSSMathExpressionNode* sum_node,
                                                           sum_node->Category());
 }
 
-CSSMathExpressionNode* AddNodesVectorToSumNode(CSSMathExpressionNode* sum_node,
-                                               const UnitsVector& vector) {
+CSSMathExpressionNode* AddNodesVectorToSumOrProductNode(
+    CSSMathExpressionNode* sum_node,
+    const base::span<CSSMathExpressionNodeWithOperator>& vector) {
   for (const auto& [op, node] : vector) {
-    sum_node = AddNodeToSumNode(sum_node, node, op);
+    sum_node = AddNodeToSumOrProductNode(sum_node, node, op);
   }
   return sum_node;
 }
@@ -586,9 +584,9 @@ CSSMathExpressionNode* AddNodesVectorToSumNode(CSSMathExpressionNode* sum_node,
 // https://drafts.csswg.org/css-values-4/#sort-a-calculations-children
 // As in Blink the math expression tree is binary, we need to collect all the
 // elements of this tree together and create a new tree as a result.
-CSSMathExpressionNode* MaybeSortSumNode(
+CSSMathExpressionNode* MaybeSortSumOrProductNode(
     const CSSMathExpressionOperation* root) {
-  CHECK(root->IsAddOrSubtract());
+  CHECK(root->IsAddOrSubtract() || root->IsMultiplyOrDivide());
   CHECK_EQ(root->GetOperands().size(), 2u);
   // Hash map of vectors of numeric literal values with double value with the
   // same unit type.
@@ -598,22 +596,25 @@ CSSMathExpressionNode* MaybeSortSumNode(
   // Collect all the numeric literal with double value in one vector.
   // Note: using kAdd here as the operator for the first child
   // (e.g. a - b = +a - b, a + b = +a + b)
-  CollectNumericChildrenFromNode(root, CSSMathOperator::kAdd, numeric_children,
-                                 complex_children, false);
+  CollectNumericChildrenFromNode(root,
+                                 root->IsAddOrSubtract()
+                                     ? CSSMathOperator::kAdd
+                                     : CSSMathOperator::kMultiply,
+                                 numeric_children, complex_children, false);
   // Form the final node.
   CSSMathExpressionNode* final_node = nullptr;
   // From spec: If nodes contains a number, remove it from nodes and append it
   // to ret.
   if (auto it = numeric_children.find(CSSPrimitiveValue::UnitType::kNumber);
       it != numeric_children.end()) {
-    final_node = AddNodesVectorToSumNode(final_node, *it->value);
+    final_node = AddNodesVectorToSumOrProductNode(final_node, *it->value);
     numeric_children.erase(it);
   }
   // From spec: If nodes contains a percentage, remove it from nodes and append
   // it to ret.
   if (auto it = numeric_children.find(CSSPrimitiveValue::UnitType::kPercentage);
       it != numeric_children.end()) {
-    final_node = AddNodesVectorToSumNode(final_node, *it->value);
+    final_node = AddNodesVectorToSumOrProductNode(final_node, *it->value);
     numeric_children.erase(it);
   }
   // Now, sort the rest numeric values alphabatically.
@@ -622,8 +623,8 @@ CSSMathExpressionNode* MaybeSortSumNode(
   // ret.
   auto comp = [&](const CSSPrimitiveValue::UnitType& key_a,
                   const CSSPrimitiveValue::UnitType& key_b) {
-    return strcmp(CSSPrimitiveValue::UnitTypeToString(key_a),
-                  CSSPrimitiveValue::UnitTypeToString(key_b)) < 0;
+    return UNSAFE_TODO(strcmp(CSSPrimitiveValue::UnitTypeToString(key_a),
+                              CSSPrimitiveValue::UnitTypeToString(key_b))) < 0;
   };
   Vector<CSSPrimitiveValue::UnitType> keys;
   keys.reserve(numeric_children.size());
@@ -633,11 +634,11 @@ CSSMathExpressionNode* MaybeSortSumNode(
   std::sort(keys.begin(), keys.end(), comp);
   // Now, add those numeric nodes in the sorted order.
   for (const auto& unit_type : keys) {
-    final_node =
-        AddNodesVectorToSumNode(final_node, *numeric_children.at(unit_type));
+    final_node = AddNodesVectorToSumOrProductNode(
+        final_node, *numeric_children.at(unit_type));
   }
   // Now, add all the complex (non-numerics with double value) values.
-  final_node = AddNodesVectorToSumNode(final_node, complex_children);
+  final_node = AddNodesVectorToSumOrProductNode(final_node, complex_children);
   return final_node;
 }
 
@@ -645,9 +646,9 @@ CSSMathExpressionNode* MaybeSortSumNode(
 // https://drafts.csswg.org/css-values-4/#calc-simplification
 // As in Blink the math expression tree is binary, we need to collect all the
 // elements of this tree together and create a new tree as a result.
-CSSMathExpressionNode* MaybeSimplifySumNode(
+CSSMathExpressionNode* MaybeSimplifySumOrProductNode(
     const CSSMathExpressionOperation* root) {
-  CHECK(root->IsAddOrSubtract());
+  CHECK(root->IsAddOrSubtract() || root->IsMultiplyOrDivide());
   CHECK_EQ(root->GetOperands().size(), 2u);
   // Hash map of numeric literal values of the same type, that can be
   // combined together.
@@ -655,16 +656,18 @@ CSSMathExpressionNode* MaybeSimplifySumNode(
   // Vector of all non add/sub operation children.
   UnitsVector all_children;
   // Collect all the numeric literal values together.
-  // Note: using kAdd here as the operator for the first child
+  // Note: using kAdd/kMultiply here as the operator for the first child
   // (e.g. a - b = +a - b, a + b = +a + b)
-  CombineNumericChildrenFromNode(root, CSSMathOperator::kAdd, numeric_children,
-                                 all_children);
+  const bool is_multiply = root->IsMultiplyOrDivide();
+  CombineNumericChildrenFromNode(
+      root, is_multiply ? CSSMathOperator::kMultiply : CSSMathOperator::kAdd,
+      numeric_children, all_children);
   // Form the final node.
   HashSet<CSSPrimitiveValue::UnitType> used_units;
   CSSMathExpressionNode* final_node = nullptr;
   for (const auto& child : all_children) {
-    auto [op, node] =
-        MaybeReplaceNodeWithCombined(child.node, child.op, numeric_children);
+    auto [op, node] = MaybeReplaceNodeWithCombined(
+        child.node, child.op, numeric_children, is_multiply);
     CSSPrimitiveValue::UnitType unit_type = node->ResolvedUnitType();
     // Skip already used unit types, as they have been already combined.
     if (IsNumericNodeWithDoubleValue(node)) {
@@ -794,26 +797,6 @@ CSSMathExpressionNumericLiteral::ConvertLiteralsFromPercentageToNumber() const {
       value_->DoubleValue() / 100, CSSPrimitiveValue::UnitType::kNumber);
 }
 
-CSSPrimitiveValue::BoolStatus CSSMathExpressionNumericLiteral::ResolvesTo(
-    double value) const {
-  std::optional<double> maybe_value = ComputeValueInCanonicalUnit();
-  if (!maybe_value.has_value()) {
-    return CSSPrimitiveValue::BoolStatus::kUnresolvable;
-  }
-  return maybe_value.value() == value ? CSSPrimitiveValue::BoolStatus::kTrue
-                                      : CSSPrimitiveValue::BoolStatus::kFalse;
-}
-
-CSSPrimitiveValue::BoolStatus CSSMathExpressionNumericLiteral::IsNegative()
-    const {
-  std::optional<double> maybe_value = ComputeValueInCanonicalUnit();
-  if (!maybe_value.has_value()) {
-    return CSSPrimitiveValue::BoolStatus::kUnresolvable;
-  }
-  return maybe_value.value() < 0.0 ? CSSPrimitiveValue::BoolStatus::kTrue
-                                   : CSSPrimitiveValue::BoolStatus::kFalse;
-}
-
 String CSSMathExpressionNumericLiteral::CustomCSSText() const {
   return value_->CssText();
 }
@@ -828,26 +811,27 @@ CSSMathExpressionNumericLiteral::ToPixelsAndPercent(
                               /*has_explicit_percent=*/false);
     case kCalcPercent:
       DCHECK(value_->IsPercentage());
-      return PixelsAndPercent(0.0f, value_->GetDoubleValueWithoutClamping(),
+      return PixelsAndPercent(0.0f, value_->DoubleValue(),
                               /*has_explicit_pixels=*/false,
                               /*has_explicit_percent=*/true);
     case kCalcNumber:
       // TODO(alancutter): Stop treating numbers like pixels unconditionally
       // in calcs to be able to accomodate border-image-width
       // https://drafts.csswg.org/css-backgrounds-3/#the-border-image-width
-      return PixelsAndPercent(value_->GetFloatValue() * length_resolver.Zoom(),
-                              0.0f, /*has_explicit_pixels=*/true,
-                              /*has_explicit_percent=*/false);
+      return PixelsAndPercent(
+          ClampTo<float>(value_->ClampedDoubleValue()) * length_resolver.Zoom(),
+          0.0f, /*has_explicit_pixels=*/true,
+          /*has_explicit_percent=*/false);
     case kCalcAngle:
       // Treat angles as pixels to support calc() expressions on hue angles in
       // relative color syntax. This allows converting such expressions to
       // CalculationValues.
-      return PixelsAndPercent(value_->GetFloatValue(), 0.0f,
+      return PixelsAndPercent(ClampTo<float>(value_->ClampedDoubleValue()),
+                              0.0f,
                               /*has_explicit_pixels=*/true,
                               /*has_explicit_percent=*/false);
     default:
-      NOTREACHED_IN_MIGRATION();
-      return {};
+      NOTREACHED();
   }
 }
 
@@ -919,11 +903,9 @@ double CSSMathExpressionNumericLiteral::ComputeDouble(
     case kCalcIntrinsicSize:
     case kCalcOther:
     case kCalcIdent:
-      NOTREACHED_IN_MIGRATION();
-      break;
+      NOTREACHED();
   }
-  NOTREACHED_IN_MIGRATION();
-  return 0;
+  NOTREACHED();
 }
 
 double CSSMathExpressionNumericLiteral::ComputeLengthPx(
@@ -941,11 +923,9 @@ double CSSMathExpressionNumericLiteral::ComputeLengthPx(
     case kCalcResolution:
     case kCalcOther:
     case kCalcIdent:
-      NOTREACHED_IN_MIGRATION();
-      break;
+      NOTREACHED();
   }
-  NOTREACHED_IN_MIGRATION();
-  return 0;
+  NOTREACHED();
 }
 
 bool CSSMathExpressionNumericLiteral::AccumulateLengthArray(
@@ -1063,8 +1043,7 @@ static CalculationResultCategory DetermineCategory(
       break;
   }
 
-  NOTREACHED_IN_MIGRATION();
-  return kCalcOther;
+  NOTREACHED();
 }
 
 static CalculationResultCategory DetermineComparisonCategory(
@@ -1303,6 +1282,21 @@ CSSMathExpressionNode* CSSMathExpressionOperation::CreateArithmeticOperation(
     return nullptr;
   }
 
+  // Convert (a / b) to (a * b') (where b' is an Invert node, i.e., 1/b),
+  // except (1 / b) which becomes b'.
+  if (op == CSSMathOperator::kDivide) {
+    CSSMathExpressionNode* inverted_right_side =
+        CreateInvertFunction(right_side);
+
+    if (left_side->Category() == kCalcNumber && left_side->IsNumericLiteral() &&
+        left_side->DoubleValue() == 1.0) {
+      return inverted_right_side;
+    } else {
+      op = CSSMathOperator::kMultiply;
+      right_side = inverted_right_side;
+    }
+  }
+
   return MakeGarbageCollected<CSSMathExpressionOperation>(left_side, right_side,
                                                           op, new_category);
 }
@@ -1390,66 +1384,6 @@ static double ValueAsNumber(const CSSMathExpressionNode* node, bool& error) {
   return 0;
 }
 
-static bool SupportedCategoryForAtan2(
-    const CalculationResultCategory category) {
-  switch (category) {
-    case kCalcNumber:
-    case kCalcLength:
-    case kCalcPercent:
-    case kCalcTime:
-    case kCalcFrequency:
-    case kCalcAngle:
-      return true;
-    default:
-      return false;
-  }
-}
-
-static bool IsRelativeLength(CSSPrimitiveValue::UnitType type) {
-  return CSSPrimitiveValue::IsRelativeUnit(type) &&
-         CSSPrimitiveValue::IsLength(type);
-}
-
-static double ResolveAtan2(const CSSMathExpressionNode* y_node,
-                           const CSSMathExpressionNode* x_node,
-                           bool& error) {
-  const CalculationResultCategory category = y_node->Category();
-  if (category != x_node->Category() || !SupportedCategoryForAtan2(category)) {
-    error = true;
-    return 0;
-  }
-  CSSPrimitiveValue::UnitType y_type = y_node->ResolvedUnitType();
-  CSSPrimitiveValue::UnitType x_type = x_node->ResolvedUnitType();
-
-  // TODO(crbug.com/1392594): We ignore parameters in complex relative units
-  // (e.g., 1rem + 1px) until they can be supported.
-  if (y_type == CSSPrimitiveValue::UnitType::kUnknown ||
-      x_type == CSSPrimitiveValue::UnitType::kUnknown) {
-    error = true;
-    return 0;
-  }
-
-  if (IsRelativeLength(y_type) || IsRelativeLength(x_type)) {
-    // TODO(crbug.com/1392594): Relative length units are currently hard
-    // to resolve. We ignore the units for now, so that
-    // we can at least support the case where both operands have the same unit.
-    double y = y_node->DoubleValue();
-    double x = x_node->DoubleValue();
-    return std::atan2(y, x);
-  }
-  auto y = y_node->ComputeValueInCanonicalUnit();
-  auto x = x_node->ComputeValueInCanonicalUnit();
-  return std::atan2(y.value(), x.value());
-}
-
-// Helper function for parsing trigonometric functions' parameter
-static double ValueAsDegrees(const CSSMathExpressionNode* node, bool& error) {
-  if (node->Category() == kCalcAngle) {
-    return node->ComputeValueInCanonicalUnit().value();
-  }
-  return Rad2deg(ValueAsNumber(node, error));
-}
-
 static bool CanonicalizeRoundArguments(
     CSSMathExpressionOperation::Operands& nodes) {
   if (nodes.size() == 2) {
@@ -1486,69 +1420,98 @@ static bool ShouldSerializeRoundingStep(
   return false;
 }
 
-CSSMathExpressionNode*
-CSSMathExpressionOperation::CreateTrigonometricFunctionSimplified(
+namespace {
+
+bool ShouldConvertRad2DegForOperator(CSSMathOperator op) {
+  return op == CSSMathOperator::kSin || op == CSSMathOperator::kCos ||
+         op == CSSMathOperator::kTan;
+}
+
+CSSValueID TrigonometricCalculationOperatorToCSSValueID(
+    const CalculationOperator& op) {
+  switch (op) {
+    case CalculationOperator::kSin:
+      return CSSValueID::kSin;
+    case CalculationOperator::kCos:
+      return CSSValueID::kCos;
+    case CalculationOperator::kTan:
+      return CSSValueID::kTan;
+    case CalculationOperator::kAsin:
+      return CSSValueID::kAsin;
+    case CalculationOperator::kAcos:
+      return CSSValueID::kAcos;
+    case CalculationOperator::kAtan:
+      return CSSValueID::kAtan;
+    case CalculationOperator::kAtan2:
+      return CSSValueID::kAtan2;
+    default:
+      return CSSValueID::kInvalid;
+  }
+}
+
+CSSMathOperator TrigonometricFunctionIdToOperator(
+    const CSSValueID& function_id) {
+  switch (function_id) {
+    case CSSValueID::kSin:
+      return CSSMathOperator::kSin;
+    case CSSValueID::kCos:
+      return CSSMathOperator::kCos;
+    case CSSValueID::kTan:
+      return CSSMathOperator::kTan;
+    case CSSValueID::kAsin:
+      return CSSMathOperator::kAsin;
+    case CSSValueID::kAcos:
+      return CSSMathOperator::kAcos;
+    case CSSValueID::kAtan:
+      return CSSMathOperator::kAtan;
+    case CSSValueID::kAtan2:
+      return CSSMathOperator::kAtan2;
+    default:
+      return CSSMathOperator::kInvalid;
+  }
+}
+
+}  // namespace
+
+CSSMathExpressionNode* CSSMathExpressionOperation::CreateTrigonometricFunction(
     Operands&& operands,
     CSSValueID function_id) {
-  double value;
-  auto unit_type = CSSPrimitiveValue::UnitType::kUnknown;
-  bool error = false;
-  switch (function_id) {
-    case CSSValueID::kSin: {
-      DCHECK_EQ(operands.size(), 1u);
-      unit_type = CSSPrimitiveValue::UnitType::kNumber;
-      value = gfx::SinCosDegrees(ValueAsDegrees(operands[0], error)).sin;
-      break;
-    }
-    case CSSValueID::kCos: {
-      DCHECK_EQ(operands.size(), 1u);
-      unit_type = CSSPrimitiveValue::UnitType::kNumber;
-      value = gfx::SinCosDegrees(ValueAsDegrees(operands[0], error)).cos;
-      break;
-    }
-    case CSSValueID::kTan: {
-      DCHECK_EQ(operands.size(), 1u);
-      unit_type = CSSPrimitiveValue::UnitType::kNumber;
-      value = TanDegrees(ValueAsDegrees(operands[0], error));
-      break;
-    }
-    case CSSValueID::kAsin: {
-      DCHECK_EQ(operands.size(), 1u);
-      unit_type = CSSPrimitiveValue::UnitType::kDegrees;
-      value = Rad2deg(std::asin(ValueAsNumber(operands[0], error)));
-      DCHECK(value >= -90 && value <= 90 || std::isnan(value));
-      break;
-    }
-    case CSSValueID::kAcos: {
-      DCHECK_EQ(operands.size(), 1u);
-      unit_type = CSSPrimitiveValue::UnitType::kDegrees;
-      value = Rad2deg(std::acos(ValueAsNumber(operands[0], error)));
-      DCHECK(value >= 0 && value <= 180 || std::isnan(value));
-      break;
-    }
-    case CSSValueID::kAtan: {
-      DCHECK_EQ(operands.size(), 1u);
-      unit_type = CSSPrimitiveValue::UnitType::kDegrees;
-      value = Rad2deg(std::atan(ValueAsNumber(operands[0], error)));
-      DCHECK(value >= -90 && value <= 90 || std::isnan(value));
-      break;
-    }
-    case CSSValueID::kAtan2: {
-      DCHECK_EQ(operands.size(), 2u);
-      unit_type = CSSPrimitiveValue::UnitType::kDegrees;
-      value = Rad2deg(ResolveAtan2(operands[0], operands[1], error));
-      DCHECK(value >= -180 && value <= 180 || std::isnan(value));
-      break;
-    }
-    default:
-      return nullptr;
-  }
-
-  if (error) {
+  DCHECK(operands.size() == 1u && function_id != CSSValueID::kAtan2 ||
+         operands.size() == 2u);
+  CSSMathOperator op = TrigonometricFunctionIdToOperator(function_id);
+  if (op == CSSMathOperator::kInvalid) {
     return nullptr;
   }
-
-  DCHECK_NE(unit_type, CSSPrimitiveValue::UnitType::kUnknown);
+  bool is_number_output = ShouldConvertRad2DegForOperator(op);
+  bool sin_cos_tan_category_check =
+      is_number_output && (operands.front()->Category() == kCalcNumber ||
+                           operands.front()->Category() == kCalcAngle);
+  bool asin_acos_atan_check =
+      !is_number_output && operands.front()->Category() == kCalcNumber;
+  bool atan2_check =
+      op == CSSMathOperator::kAtan2 &&
+      operands.front()->Category() == operands.back()->Category();
+  if (!sin_cos_tan_category_check && !asin_acos_atan_check && !atan2_check) {
+    return nullptr;
+  }
+  if (!CanEagerlySimplify(operands)) {
+    CalculationResultCategory category =
+        is_number_output ? CalculationResultCategory::kCalcNumber
+                         : CalculationResultCategory::kCalcAngle;
+    return MakeGarbageCollected<CSSMathExpressionOperation>(
+        category, std::move(operands), op);
+  }
+  CSSPrimitiveValue::UnitType unit_type =
+      is_number_output ? CSSPrimitiveValue::UnitType::kNumber
+                       : CSSPrimitiveValue::UnitType::kDegrees;
+  double a = operands.front()->ComputeValueInCanonicalUnit().value();
+  if (is_number_output && operands.front()->Category() == kCalcNumber) {
+    a = Rad2deg(a);
+  }
+  std::optional<double> b = op == CSSMathOperator::kAtan2
+                                ? operands.back()->ComputeValueInCanonicalUnit()
+                                : std::nullopt;
+  double value = EvaluateTrigonometricFunction(op, a, b);
   return CSSMathExpressionNumericLiteral::Create(value, unit_type);
 }
 
@@ -1596,13 +1559,30 @@ CSSMathExpressionNode* CSSMathExpressionOperation::CreateExponentialFunction(
   switch (function_id) {
     case CSSValueID::kPow: {
       DCHECK_EQ(operands.size(), 2u);
-      double a = ValueAsNumber(operands[0], error);
-      double b = ValueAsNumber(operands[1], error);
-      value = std::pow(a, b);
+      CalculationResultCategory category =
+          DetermineComparisonCategory(operands);
+      if (category != kCalcNumber) {
+        return nullptr;
+      }
+      if (CanEagerlySimplify(operands)) {
+        std::optional<double> a = operands[0]->ComputeValueInCanonicalUnit();
+        std::optional<double> b = operands[1]->ComputeValueInCanonicalUnit();
+        CHECK(a.has_value());
+        CHECK(b.has_value());
+        value = std::pow(a.value(), b.value());
+      } else {
+        return MakeGarbageCollected<CSSMathExpressionOperation>(
+            category, std::move(operands), CSSMathOperator::kPow);
+      }
       break;
     }
     case CSSValueID::kSqrt: {
       DCHECK_EQ(operands.size(), 1u);
+      if (!CanEagerlySimplify(operands.front())) {
+        return MakeGarbageCollected<CSSMathExpressionOperation>(
+            operands.front()->Category(), std::move(operands),
+            CSSMathOperator::kSqrt);
+      }
       double a = ValueAsNumber(operands[0], error);
       value = std::sqrt(a);
       break;
@@ -1642,6 +1622,10 @@ CSSMathExpressionNode* CSSMathExpressionOperation::CreateExponentialFunction(
     }
     case CSSValueID::kExp: {
       DCHECK_EQ(operands.size(), 1u);
+      if (!CanEagerlySimplify(operands.front())) {
+        return MakeGarbageCollected<CSSMathExpressionOperation>(
+            kCalcNumber, std::move(operands), CSSMathOperator::kExp);
+      }
       double a = ValueAsNumber(operands[0], error);
       value = std::exp(a);
       break;
@@ -1697,9 +1681,33 @@ CSSMathExpressionNode* CSSMathExpressionOperation::CreateSignRelatedFunction(
           kCalcNumber, std::move(operands), CSSMathOperator::kSign);
     }
     default:
-      NOTREACHED_IN_MIGRATION();
-      return nullptr;
+      NOTREACHED();
   }
+}
+
+CSSMathExpressionNode* CSSMathExpressionOperation::CreateInvertFunction(
+    const CSSMathExpressionNode* operand) {
+  // https://drafts.csswg.org/css-values-4/#serialize-a-calculation-tree
+  //
+  // - If root’s child is a number (not a percentage or dimension)
+  //   return the reciprocal of the child’s value.
+  if (!operand->IsOperation() &&
+      operand->Category() == CalculationResultCategory::kCalcNumber) {
+    const std::optional<double> opt = operand->ComputeValueInCanonicalUnit();
+    if (opt.has_value() && opt.value() != 0) {
+      return CSSMathExpressionNumericLiteral::Create(
+          1.0 / opt.value(), CSSPrimitiveValue::UnitType::kNumber);
+    }
+  }
+
+  // - If root’s child is an Invert node, return the child’s child.
+  if (operand->IsOperation() &&
+      To<CSSMathExpressionOperation>(operand)->IsInvert()) {
+    return To<CSSMathExpressionOperation>(operand)->operands_[0]->Copy();
+  }
+
+  return MakeGarbageCollected<CSSMathExpressionOperation>(
+      kCalcNumber, Operands{operand}, CSSMathOperator::kInvert);
 }
 
 const CSSMathExpressionNode*
@@ -1730,7 +1738,7 @@ inline const CSSMathExpressionOperation* DynamicToCalcSize(
 inline bool CanArithmeticOperationBeSimplified(
     const CSSMathExpressionNode* left_side,
     const CSSMathExpressionNode* right_side) {
-  return !left_side->IsOperation() && !right_side->IsOperation();
+  return left_side->IsNumericLiteral() && right_side->IsNumericLiteral();
 }
 
 }  // namespace
@@ -1806,6 +1814,9 @@ CSSMathExpressionOperation::CreateArithmeticOperationSimplified(
   } else {
     // Simplify multiplying or dividing by a number for simplifiable types.
     DCHECK(op == CSSMathOperator::kMultiply || op == CSSMathOperator::kDivide);
+    if (right_category != kCalcNumber && op == CSSMathOperator::kDivide) {
+      return nullptr;
+    }
     const CSSMathExpressionNode* number_side =
         GetNumericLiteralSide(left_side, right_side);
     if (!number_side) {
@@ -1916,8 +1927,7 @@ bool BasisIsCanonical(const CSSMathExpressionNode* basis) {
   if (const auto* numeric_literal =
           DynamicTo<CSSMathExpressionNumericLiteral>(basis)) {
     const CSSNumericLiteralValue& value = numeric_literal->GetValue();
-    return value.IsPercentage() &&
-           value.IsHundred() == CSSMathFunctionValue::BoolStatus::kTrue;
+    return value.IsPercentage() && value.GetValueIfKnown() == 100.0;
   }
 
   if (const auto* keyword_literal =
@@ -2009,7 +2019,7 @@ CSSMathExpressionOperation::CreateArithmeticOperationAndSimplifyCalcSize(
     const CSSMathExpressionNode* right_side,
     CSSMathOperator op) {
   DCHECK(op == CSSMathOperator::kAdd || op == CSSMathOperator::kSubtract ||
-         op == CSSMathOperator::kMultiply || op == CSSMathOperator::kDivide);
+         op == CSSMathOperator::kMultiply);
 
   // Merge calc-size() expressions to keep calc-size() always at the top level.
   const CSSMathExpressionOperation* left_calc_size =
@@ -2116,7 +2126,9 @@ CSSMathExpressionOperation::CSSMathExpressionOperation(
           left_side->HasAnchorFunctions() || right_side->HasAnchorFunctions(),
           !left_side->IsScopedValue() || !right_side->IsScopedValue()),
       operands_({left_side, right_side}),
-      operator_(op) {}
+      operator_(op) {
+  DCHECK_NE(CSSMathOperator::kDivide, op);
+}
 
 bool CSSMathExpressionOperation::HasPercentage() const {
   if (Category() == kCalcPercent) {
@@ -2194,7 +2206,9 @@ CSSMathExpressionOperation::CSSMathExpressionOperation(
           AnyOperandHasAnchorFunctions(operands),
           AnyOperandNeedsTreeScopePopulation(operands)),
       operands_(std::move(operands)),
-      operator_(op) {}
+      operator_(op) {
+  DCHECK_NE(CSSMathOperator::kDivide, op);
+}
 
 CSSMathExpressionOperation::CSSMathExpressionOperation(
     CalculationResultCategory category,
@@ -2203,25 +2217,8 @@ CSSMathExpressionOperation::CSSMathExpressionOperation(
                             IsComparison(op),
                             false /*has_anchor_functions*/,
                             false),
-      operator_(op) {}
-
-CSSPrimitiveValue::BoolStatus CSSMathExpressionOperation::ResolvesTo(
-    double value) const {
-  std::optional<double> maybe_value = ComputeValueInCanonicalUnit();
-  if (!maybe_value.has_value()) {
-    return CSSPrimitiveValue::BoolStatus::kUnresolvable;
-  }
-  return maybe_value.value() == value ? CSSPrimitiveValue::BoolStatus::kTrue
-                                      : CSSPrimitiveValue::BoolStatus::kFalse;
-}
-
-CSSPrimitiveValue::BoolStatus CSSMathExpressionOperation::IsNegative() const {
-  std::optional<double> maybe_value = ComputeValueInCanonicalUnit();
-  if (!maybe_value.has_value()) {
-    return CSSPrimitiveValue::BoolStatus::kUnresolvable;
-  }
-  return maybe_value.value() < 0.0 ? CSSPrimitiveValue::BoolStatus::kTrue
-                                   : CSSPrimitiveValue::BoolStatus::kFalse;
+      operator_(op) {
+  DCHECK_NE(CSSMathOperator::kDivide, op);
 }
 
 std::optional<PixelsAndPercent> CSSMathExpressionOperation::ToPixelsAndPercent(
@@ -2248,8 +2245,7 @@ std::optional<PixelsAndPercent> CSSMathExpressionOperation::ToPixelsAndPercent(
       }
       break;
     }
-    case CSSMathOperator::kMultiply:
-    case CSSMathOperator::kDivide: {
+    case CSSMathOperator::kMultiply: {
       DCHECK_EQ(operands_.size(), 2u);
       const CSSMathExpressionNode* number_side =
           GetNumericLiteralSide(operands_[0], operands_[1]);
@@ -2269,6 +2265,9 @@ std::optional<PixelsAndPercent> CSSMathExpressionOperation::ToPixelsAndPercent(
       result.value() *= number;
       break;
     }
+    case CSSMathOperator::kInvert:
+      // 1/x can never give pixels.
+      return std::nullopt;
     case CSSMathOperator::kCalcSize:
       // While it looks like we might be able to handle some calc-size() cases
       // here, we don't want to do because it would be difficult to avoid a
@@ -2285,15 +2284,26 @@ std::optional<PixelsAndPercent> CSSMathExpressionOperation::ToPixelsAndPercent(
     case CSSMathOperator::kRoundToZero:
     case CSSMathOperator::kMod:
     case CSSMathOperator::kRem:
+    case CSSMathOperator::kSqrt:
+    case CSSMathOperator::kExp:
     case CSSMathOperator::kHypot:
     case CSSMathOperator::kAbs:
     case CSSMathOperator::kSign:
     case CSSMathOperator::kProgress:
     case CSSMathOperator::kMediaProgress:
     case CSSMathOperator::kContainerProgress:
+    case CSSMathOperator::kPow:
+    case CSSMathOperator::kSin:
+    case CSSMathOperator::kCos:
+    case CSSMathOperator::kTan:
+    case CSSMathOperator::kAsin:
+    case CSSMathOperator::kAcos:
+    case CSSMathOperator::kAtan:
+    case CSSMathOperator::kAtan2:
       return std::nullopt;
+    case CSSMathOperator::kDivide:
     case CSSMathOperator::kInvalid:
-      NOTREACHED_IN_MIGRATION();
+      NOTREACHED();
   }
   return result;
 }
@@ -2322,14 +2332,11 @@ CSSMathExpressionOperation::ToCalculationExpression(
           {operands_.front()->ToCalculationExpression(length_resolver),
            operands_.back()->ToCalculationExpression(length_resolver)},
           CalculationOperator::kMultiply);
-    case CSSMathOperator::kDivide:
-      DCHECK_EQ(operands_.size(), 2u);
+    case CSSMathOperator::kInvert:
+      DCHECK_EQ(operands_.size(), 1u);
       return CalculationExpressionOperationNode::CreateSimplified(
-          {operands_[0]->ToCalculationExpression(length_resolver),
-           CalculationExpressionOperationNode::CreateSimplified(
-               {operands_[1]->ToCalculationExpression(length_resolver)},
-               CalculationOperator::kInvert)},
-          CalculationOperator::kMultiply);
+          {operands_[0]->ToCalculationExpression(length_resolver)},
+          CalculationOperator::kInvert);
     case CSSMathOperator::kMin:
     case CSSMathOperator::kMax: {
       Vector<scoped_refptr<const CalculationExpressionNode>> operands;
@@ -2358,13 +2365,23 @@ CSSMathExpressionOperation::ToCalculationExpression(
     case CSSMathOperator::kRoundToZero:
     case CSSMathOperator::kMod:
     case CSSMathOperator::kRem:
+    case CSSMathOperator::kExp:
+    case CSSMathOperator::kSqrt:
     case CSSMathOperator::kHypot:
     case CSSMathOperator::kAbs:
     case CSSMathOperator::kSign:
     case CSSMathOperator::kProgress:
     case CSSMathOperator::kMediaProgress:
     case CSSMathOperator::kContainerProgress:
-    case CSSMathOperator::kCalcSize: {
+    case CSSMathOperator::kCalcSize:
+    case CSSMathOperator::kSin:
+    case CSSMathOperator::kCos:
+    case CSSMathOperator::kTan:
+    case CSSMathOperator::kAsin:
+    case CSSMathOperator::kAcos:
+    case CSSMathOperator::kAtan:
+    case CSSMathOperator::kAtan2:
+    case CSSMathOperator::kPow: {
       Vector<scoped_refptr<const CalculationExpressionNode>> operands;
       operands.reserve(operands_.size());
       for (const CSSMathExpressionNode* operand : operands_) {
@@ -2383,6 +2400,10 @@ CSSMathExpressionOperation::ToCalculationExpression(
         op = CalculationOperator::kMod;
       } else if (operator_ == CSSMathOperator::kRem) {
         op = CalculationOperator::kRem;
+      } else if (operator_ == CSSMathOperator::kExp) {
+        op = CalculationOperator::kExp;
+      } else if (operator_ == CSSMathOperator::kSqrt) {
+        op = CalculationOperator::kSqrt;
       } else if (operator_ == CSSMathOperator::kHypot) {
         op = CalculationOperator::kHypot;
       } else if (operator_ == CSSMathOperator::kAbs) {
@@ -2395,6 +2416,22 @@ CSSMathExpressionOperation::ToCalculationExpression(
         op = CalculationOperator::kMediaProgress;
       } else if (operator_ == CSSMathOperator::kContainerProgress) {
         op = CalculationOperator::kContainerProgress;
+      } else if (operator_ == CSSMathOperator::kPow) {
+        op = CalculationOperator::kPow;
+      } else if (operator_ == CSSMathOperator::kSin) {
+        op = CalculationOperator::kSin;
+      } else if (operator_ == CSSMathOperator::kCos) {
+        op = CalculationOperator::kCos;
+      } else if (operator_ == CSSMathOperator::kTan) {
+        op = CalculationOperator::kTan;
+      } else if (operator_ == CSSMathOperator::kAsin) {
+        op = CalculationOperator::kAsin;
+      } else if (operator_ == CSSMathOperator::kAcos) {
+        op = CalculationOperator::kAcos;
+      } else if (operator_ == CSSMathOperator::kAtan) {
+        op = CalculationOperator::kAtan;
+      } else if (operator_ == CSSMathOperator::kAtan2) {
+        op = CalculationOperator::kAtan2;
       } else {
         CHECK(operator_ == CSSMathOperator::kCalcSize);
         op = CalculationOperator::kCalcSize;
@@ -2402,9 +2439,9 @@ CSSMathExpressionOperation::ToCalculationExpression(
       return CalculationExpressionOperationNode::CreateSimplified(
           std::move(operands), op);
     }
+    case CSSMathOperator::kDivide:
     case CSSMathOperator::kInvalid:
-      NOTREACHED_IN_MIGRATION();
-      return nullptr;
+      NOTREACHED();
   }
 }
 
@@ -2413,7 +2450,12 @@ double CSSMathExpressionOperation::DoubleValue() const {
   Vector<double> double_values;
   double_values.reserve(operands_.size());
   for (const CSSMathExpressionNode* operand : operands_) {
-    double_values.push_back(operand->DoubleValue());
+    double value = operand->DoubleValue();
+    if (ShouldConvertRad2DegForOperator(operator_) &&
+        operand->Category() == kCalcNumber) {
+      value = Rad2deg(value);
+    }
+    double_values.push_back(value);
   }
   return Evaluate(double_values);
 }
@@ -2457,7 +2499,12 @@ std::optional<double> CSSMathExpressionOperation::ComputeValueInCanonicalUnit(
     if (!maybe_value.has_value()) {
       return std::nullopt;
     }
-    double_values.push_back(maybe_value.value());
+    double value = maybe_value.value();
+    if (ShouldConvertRad2DegForOperator(operator_) &&
+        operand->Category() == kCalcNumber) {
+      value = Rad2deg(maybe_value.value());
+    }
+    double_values.push_back(value);
   }
   return Evaluate(double_values);
 }
@@ -2467,8 +2514,13 @@ double CSSMathExpressionOperation::ComputeDouble(
   Vector<double> double_values;
   double_values.reserve(operands_.size());
   for (const CSSMathExpressionNode* operand : operands_) {
-    double_values.push_back(
-        CSSMathExpressionNode::ComputeDouble(operand, length_resolver));
+    double value =
+        CSSMathExpressionNode::ComputeDouble(operand, length_resolver);
+    if (ShouldConvertRad2DegForOperator(operator_) &&
+        operand->Category() == kCalcNumber) {
+      value = Rad2deg(value);
+    }
+    double_values.push_back(value);
   }
   return Evaluate(double_values);
 }
@@ -2513,11 +2565,9 @@ bool CSSMathExpressionOperation::AccumulateLengthArray(
         return operands_[0]->AccumulateLengthArray(
             length_array, multiplier * operands_[1]->DoubleValue());
       }
-    case CSSMathOperator::kDivide:
-      DCHECK_EQ(operands_.size(), 2u);
-      DCHECK_EQ(operands_[1]->Category(), kCalcNumber);
-      return operands_[0]->AccumulateLengthArray(
-          length_array, multiplier / operands_[1]->DoubleValue());
+    case CSSMathOperator::kInvert:
+      // We don't support this yet.
+      return false;
     case CSSMathOperator::kMin:
     case CSSMathOperator::kMax:
     case CSSMathOperator::kClamp:
@@ -2529,6 +2579,8 @@ bool CSSMathExpressionOperation::AccumulateLengthArray(
     case CSSMathOperator::kRoundToZero:
     case CSSMathOperator::kMod:
     case CSSMathOperator::kRem:
+    case CSSMathOperator::kExp:
+    case CSSMathOperator::kSqrt:
     case CSSMathOperator::kHypot:
     case CSSMathOperator::kAbs:
     case CSSMathOperator::kSign:
@@ -2538,10 +2590,18 @@ bool CSSMathExpressionOperation::AccumulateLengthArray(
     case CSSMathOperator::kCalcSize:
     case CSSMathOperator::kMediaProgress:
     case CSSMathOperator::kContainerProgress:
+    case CSSMathOperator::kPow:
+    case CSSMathOperator::kSin:
+    case CSSMathOperator::kCos:
+    case CSSMathOperator::kTan:
+    case CSSMathOperator::kAsin:
+    case CSSMathOperator::kAcos:
+    case CSSMathOperator::kAtan:
+    case CSSMathOperator::kAtan2:
       return false;
     case CSSMathOperator::kInvalid:
-      NOTREACHED_IN_MIGRATION();
-      return false;
+    case CSSMathOperator::kDivide:
+      NOTREACHED();
   }
 }
 
@@ -2561,20 +2621,28 @@ bool CSSMathExpressionOperation::IsComputationallyIndependent() const {
   return true;
 }
 
+bool CSSMathExpressionOperation::IsElementDependent() const {
+  for (const CSSMathExpressionNode* operand : operands_) {
+    if (operand->IsElementDependent()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 String CSSMathExpressionOperation::CustomCSSText() const {
   switch (operator_) {
     case CSSMathOperator::kAdd:
     case CSSMathOperator::kSubtract:
-    case CSSMathOperator::kMultiply:
-    case CSSMathOperator::kDivide: {
+    case CSSMathOperator::kMultiply: {
       DCHECK_EQ(operands_.size(), 2u);
 
       // As per
       // https://drafts.csswg.org/css-values-4/#sort-a-calculations-children
       // we should sort the dimensions of the sum node.
       const CSSMathExpressionOperation* operation = this;
-      if (IsAddOrSubtract()) {
-        const CSSMathExpressionNode* node = MaybeSortSumNode(this);
+      if (IsAddOrSubtract() || IsMultiplyOrDivide()) {
+        const CSSMathExpressionNode* node = MaybeSortSumOrProductNode(this);
         // Note: we can hit here, since CSS Typed OM doesn't currently follow
         // the same simplifications as CSS Values spec.
         // https://github.com/w3c/csswg-drafts/issues/9451
@@ -2627,10 +2695,20 @@ String CSSMathExpressionOperation::CustomCSSText() const {
     case CSSMathOperator::kClamp:
     case CSSMathOperator::kMod:
     case CSSMathOperator::kRem:
+    case CSSMathOperator::kExp:
+    case CSSMathOperator::kSqrt:
     case CSSMathOperator::kHypot:
     case CSSMathOperator::kAbs:
     case CSSMathOperator::kSign:
-    case CSSMathOperator::kCalcSize: {
+    case CSSMathOperator::kCalcSize:
+    case CSSMathOperator::kSin:
+    case CSSMathOperator::kCos:
+    case CSSMathOperator::kTan:
+    case CSSMathOperator::kAsin:
+    case CSSMathOperator::kAcos:
+    case CSSMathOperator::kAtan:
+    case CSSMathOperator::kAtan2:
+    case CSSMathOperator::kPow: {
       StringBuilder result;
       result.Append(ToString(operator_));
       result.Append('(');
@@ -2671,17 +2749,26 @@ String CSSMathExpressionOperation::CustomCSSText() const {
       result.Append(ToString(operator_));
       result.Append('(');
       result.Append(operands_.front()->CustomCSSText());
-      result.Append(" from ");
+      result.Append(", ");
       result.Append(operands_[1]->CustomCSSText());
-      result.Append(" to ");
+      result.Append(", ");
       result.Append(operands_.back()->CustomCSSText());
       result.Append(')');
 
       return result.ReleaseString();
     }
+    // https://drafts.csswg.org/css-values-4/#serialize-a-calculation-tree
+    case CSSMathOperator::kInvert: {
+      CHECK_EQ(operands_.size(), 1u);
+      StringBuilder result;
+      result.Append("(1 / ");
+      result.Append(operands_[0]->CustomCSSText());
+      result.Append(')');
+      return result.ReleaseString();
+    }
     case CSSMathOperator::kInvalid:
-      NOTREACHED_IN_MIGRATION();
-      return String();
+    case CSSMathOperator::kDivide:
+      NOTREACHED();
   }
 }
 
@@ -2718,8 +2805,7 @@ CSSPrimitiveValue::UnitType CSSMathExpressionOperation::ResolvedUnitType()
     case kCalcPercent:
     case kCalcResolution:
       switch (operator_) {
-        case CSSMathOperator::kMultiply:
-        case CSSMathOperator::kDivide: {
+        case CSSMathOperator::kMultiply: {
           DCHECK_EQ(operands_.size(), 2u);
           if (operands_[0]->Category() == kCalcNumber) {
             return operands_[1]->ResolvedUnitType();
@@ -2727,14 +2813,14 @@ CSSPrimitiveValue::UnitType CSSMathExpressionOperation::ResolvedUnitType()
           if (operands_[1]->Category() == kCalcNumber) {
             return operands_[0]->ResolvedUnitType();
           }
-          NOTREACHED_IN_MIGRATION();
-          return CSSPrimitiveValue::UnitType::kUnknown;
+          NOTREACHED();
         }
         case CSSMathOperator::kAdd:
         case CSSMathOperator::kSubtract:
         case CSSMathOperator::kMin:
         case CSSMathOperator::kMax:
         case CSSMathOperator::kClamp:
+        case CSSMathOperator::kSqrt:
         case CSSMathOperator::kRoundNearest:
         case CSSMathOperator::kRoundUp:
         case CSSMathOperator::kRoundDown:
@@ -2742,7 +2828,8 @@ CSSPrimitiveValue::UnitType CSSMathExpressionOperation::ResolvedUnitType()
         case CSSMathOperator::kMod:
         case CSSMathOperator::kRem:
         case CSSMathOperator::kHypot:
-        case CSSMathOperator::kAbs: {
+        case CSSMathOperator::kAbs:
+        case CSSMathOperator::kInvert: {
           CSSPrimitiveValue::UnitType first_type =
               operands_.front()->ResolvedUnitType();
           if (first_type == CSSPrimitiveValue::UnitType::kUnknown) {
@@ -2761,7 +2848,17 @@ CSSPrimitiveValue::UnitType CSSMathExpressionOperation::ResolvedUnitType()
         case CSSMathOperator::kProgress:
         case CSSMathOperator::kMediaProgress:
         case CSSMathOperator::kContainerProgress:
+        case CSSMathOperator::kPow:
+        case CSSMathOperator::kSin:
+        case CSSMathOperator::kCos:
+        case CSSMathOperator::kExp:
+        case CSSMathOperator::kTan:
           return CSSPrimitiveValue::UnitType::kNumber;
+        case CSSMathOperator::kAsin:
+        case CSSMathOperator::kAcos:
+        case CSSMathOperator::kAtan:
+        case CSSMathOperator::kAtan2:
+          return CSSPrimitiveValue::UnitType::kDegrees;
         case CSSMathOperator::kCalcSize: {
           DCHECK_EQ(operands_.size(), 2u);
           CSSPrimitiveValue::UnitType calculation_type =
@@ -2774,9 +2871,9 @@ CSSPrimitiveValue::UnitType CSSMathExpressionOperation::ResolvedUnitType()
           // 'size' keyword to produce a correct answer in more cases.
           return CSSPrimitiveValue::UnitType::kUnknown;
         }
+        case CSSMathOperator::kDivide:
         case CSSMathOperator::kInvalid:
-          NOTREACHED_IN_MIGRATION();
-          return CSSPrimitiveValue::UnitType::kUnknown;
+          NOTREACHED();
       }
     case kCalcLengthFunction:
     case kCalcIntrinsicSize:
@@ -2786,8 +2883,7 @@ CSSPrimitiveValue::UnitType CSSMathExpressionOperation::ResolvedUnitType()
       return CSSPrimitiveValue::UnitType::kIdent;
   }
 
-  NOTREACHED_IN_MIGRATION();
-  return CSSPrimitiveValue::UnitType::kUnknown;
+  NOTREACHED();
 }
 
 void CSSMathExpressionOperation::Trace(Visitor* visitor) const {
@@ -2833,8 +2929,14 @@ double CSSMathExpressionOperation::EvaluateOperator(
       DCHECK_EQ(operands.size(), 2u);
       return operands[0] * operands[1];
     case CSSMathOperator::kDivide:
+      // While kDivide should not happen during normal evaluation
+      // (it is rewritten to kInvert during parsing), this can happen
+      // during eager simplification.
       DCHECK(operands.size() == 1u || operands.size() == 2u);
       return operands[0] / operands[1];
+    case CSSMathOperator::kInvert:
+      DCHECK_EQ(operands.size(), 1u);
+      return 1.0 / operands[0];
     case CSSMathOperator::kMin: {
       if (operands.empty()) {
         return std::numeric_limits<double>::quiet_NaN();
@@ -2901,6 +3003,14 @@ double CSSMathExpressionOperation::EvaluateOperator(
       DCHECK_EQ(operands.size(), 2u);
       return EvaluateSteppedValueFunction(op, operands[0], operands[1]);
     }
+    case CSSMathOperator::kExp: {
+      DCHECK_EQ(operands.size(), 1u);
+      return std::exp(operands.front());
+    }
+    case CSSMathOperator::kSqrt: {
+      DCHECK_EQ(operands.size(), 1u);
+      return std::sqrt(operands.front());
+    }
     case CSSMathOperator::kHypot: {
       DCHECK_GE(operands.size(), 1u);
       double value = 0;
@@ -2935,11 +3045,25 @@ double CSSMathExpressionOperation::EvaluateOperator(
       // But for now just handle the simplest case.
       return operands[1];
     }
+    case CSSMathOperator::kPow: {
+      DCHECK_EQ(operands.size(), 2u);
+      return std::pow(operands[0], operands[1]);
+    }
+    case CSSMathOperator::kSin:
+    case CSSMathOperator::kCos:
+    case CSSMathOperator::kTan:
+    case CSSMathOperator::kAsin:
+    case CSSMathOperator::kAcos:
+    case CSSMathOperator::kAtan:
+      DCHECK_EQ(operands.size(), 1u);
+      return EvaluateTrigonometricFunction(op, operands.front());
+    case CSSMathOperator::kAtan2:
+      DCHECK_EQ(operands.size(), 2u);
+      return EvaluateTrigonometricFunction(op, operands.front(),
+                                           {operands.back()});
     case CSSMathOperator::kInvalid:
-      NOTREACHED_IN_MIGRATION();
-      break;
+      NOTREACHED();
   }
-  return 0;
 }
 
 const CSSMathExpressionNode& CSSMathExpressionOperation::PopulateWithTreeScope(
@@ -3112,8 +3236,7 @@ CSSMathExpressionAnchorQuery::CSSMathExpressionAnchorQuery(
       fallback_(fallback) {}
 
 double CSSMathExpressionAnchorQuery::DoubleValue() const {
-  NOTREACHED_IN_MIGRATION();
-  return 0;
+  NOTREACHED();
 }
 
 double CSSMathExpressionAnchorQuery::ComputeLengthPx(
@@ -3201,8 +3324,7 @@ CSSAnchorValue CSSValueIDToAnchorValueEnum(CSSValueID value) {
     case CSSValueID::kCenter:
       return CSSAnchorValue::kCenter;
     default:
-      NOTREACHED_IN_MIGRATION();
-      return CSSAnchorValue::kCenter;
+      NOTREACHED();
   }
 }
 
@@ -3221,8 +3343,7 @@ CSSAnchorSizeValue CSSValueIDToAnchorSizeValueEnum(CSSValueID value) {
     case CSSValueID::kSelfInline:
       return CSSAnchorSizeValue::kSelfInline;
     default:
-      NOTREACHED_IN_MIGRATION();
-      return CSSAnchorSizeValue::kImplicit;
+      NOTREACHED();
   }
 }
 
@@ -3274,7 +3395,8 @@ AnchorQuery CSSMathExpressionAnchorQuery::ToQuery(
     if (const CSSPrimitiveValue* percentage =
             DynamicTo<CSSPrimitiveValue>(*value_)) {
       DCHECK(percentage->IsPercentage());
-      return AnchorQuery(type_, anchor_specifier, percentage->GetFloatValue(),
+      return AnchorQuery(type_, anchor_specifier,
+                         percentage->ComputePercentage(length_resolver),
                          CSSAnchorValue::kPercentage);
     }
     const CSSIdentifierValue& side = To<CSSIdentifierValue>(*value_);
@@ -3353,6 +3475,8 @@ CSSValueID TransformAnchorCSSValueID(
     case CSSValueID::kSelfEnd:
       return flip_logical ? CSSValueID::kSelfStart : from;
     case CSSValueID::kCenter:
+    case CSSValueID::kOutside:
+    case CSSValueID::kInside:
       return from;
     // anchor-size()
     case CSSValueID::kWidth:
@@ -3368,15 +3492,18 @@ CSSValueID TransformAnchorCSSValueID(
     case CSSValueID::kSelfInline:
       return transform.FlippedStart() ? CSSValueID::kSelfBlock : from;
     default:
-      NOTREACHED_IN_MIGRATION();
-      return from;
+      NOTREACHED();
   }
 }
 
-float TransformAnchorPercentage(float from,
-                                LogicalAxis logical_axis,
-                                const TryTacticTransform& transform) {
-  return FlipLogical(logical_axis, transform) ? (100.0f - from) : from;
+const CSSPrimitiveValue* TransformAnchorPercentage(
+    const CSSPrimitiveValue* from,
+    LogicalAxis logical_axis,
+    const TryTacticTransform& transform) {
+  if (FlipLogical(logical_axis, transform)) {
+    return from->SubtractFrom(100.0, CSSPrimitiveValue::UnitType::kPercentage);
+  }
+  return from;
 }
 
 }  // namespace
@@ -3393,15 +3520,10 @@ const CSSMathExpressionNode* CSSMathExpressionAnchorQuery::TransformAnchors(
     if (from != to) {
       transformed_value = CSSIdentifierValue::Create(to);
     }
-  } else if (const auto* percentage =
-                 DynamicTo<CSSPrimitiveValue>(value_.Get())) {
-    DCHECK(percentage->IsPercentage());
-    float from = percentage->GetFloatValue();
-    float to = TransformAnchorPercentage(from, logical_axis, transform);
-    if (from != to) {
-      transformed_value = CSSNumericLiteralValue::Create(
-          to, CSSPrimitiveValue::UnitType::kPercentage);
-    }
+  } else if (const auto* from = DynamicTo<CSSPrimitiveValue>(value_.Get())) {
+    DCHECK(from->IsPercentage());
+    transformed_value =
+        TransformAnchorPercentage(from, logical_axis, transform);
   }
 
   // The fallback can contain anchors.
@@ -3503,6 +3625,7 @@ class CSSMathExpressionNodeParser {
       case CSSValueID::kAtan2:
       case CSSValueID::kAnchor:
       case CSSValueID::kAnchorSize:
+      case CSSValueID::kCalcSize:
         return true;
       case CSSValueID::kPow:
       case CSSValueID::kSqrt:
@@ -3518,11 +3641,14 @@ class CSSMathExpressionNodeParser {
       case CSSValueID::kSign:
         return RuntimeEnabledFeatures::CSSSignRelatedFunctionsEnabled();
       case CSSValueID::kProgress:
-      case CSSValueID::kMediaProgress:
-      case CSSValueID::kContainerProgress:
         return RuntimeEnabledFeatures::CSSProgressNotationEnabled();
-      case CSSValueID::kCalcSize:
-        return RuntimeEnabledFeatures::CSSCalcSizeFunctionEnabled();
+      case CSSValueID::kMediaProgress:
+        return RuntimeEnabledFeatures::CSSMediaProgressNotationEnabled();
+      case CSSValueID::kContainerProgress:
+        return RuntimeEnabledFeatures::CSSContainerProgressNotationEnabled();
+      case CSSValueID::kSiblingCount:
+      case CSSValueID::kSiblingIndex:
+        return RuntimeEnabledFeatures::CSSSiblingFunctionsEnabled();
       // TODO(crbug.com/1284199): Support other math functions.
       default:
         return false;
@@ -3604,21 +3730,19 @@ class CSSMathExpressionNodeParser {
         anchor_query_type, anchor_specifier, value, fallback);
   }
 
-  bool ParseProgressNotationFromTo(
+  bool ParseProgressNotationStartAndEndValues(
       CSSParserTokenStream& stream,
       State state,
       CSSMathExpressionOperation::Operands& nodes) {
-    if (stream.Peek().Id() != CSSValueID::kFrom) {
+    if (!css_parsing_utils::ConsumeCommaIncludingWhitespace(stream)) {
       return false;
     }
-    stream.ConsumeIncludingWhitespace();
     if (CSSMathExpressionNode* node = ParseValueExpression(stream, state)) {
       nodes.push_back(node);
     }
-    if (stream.Peek().Id() != CSSValueID::kTo) {
+    if (!css_parsing_utils::ConsumeCommaIncludingWhitespace(stream)) {
       return false;
     }
-    stream.ConsumeIncludingWhitespace();
     if (CSSMathExpressionNode* node = ParseValueExpression(stream, state)) {
       nodes.push_back(node);
     }
@@ -3636,7 +3760,7 @@ class CSSMathExpressionNodeParser {
         function_id != CSSValueID::kContainerProgress) {
       return nullptr;
     }
-    // <media-progress()> = media-progress(<media-feature> from <calc-sum> to
+    // <media-progress()> = media-progress(<media-feature>, <calc-sum>,
     // <calc-sum>)
     CSSMathExpressionOperation::Operands nodes;
     stream.ConsumeWhitespace();
@@ -3648,7 +3772,7 @@ class CSSMathExpressionNodeParser {
       }
     } else if (function_id == CSSValueID::kContainerProgress) {
       // <container-progress()> = container-progress(<size-feature> [ of
-      // <container-name> ]? from <calc-sum> to <calc-sum>)
+      // <container-name> ]?, <calc-sum>, <calc-sum>)
       const CSSIdentifierValue* size_feature =
           css_parsing_utils::ConsumeIdent(stream);
       if (!size_feature) {
@@ -3669,10 +3793,10 @@ class CSSMathExpressionNodeParser {
       }
     } else if (CSSMathExpressionNode* node =
                    ParseValueExpression(stream, state)) {
-      // <progress()> = progress(<calc-sum> from <calc-sum> to <calc-sum>)
+      // <progress()> = progress(<calc-sum>, <calc-sum>, <calc-sum>)
       nodes.push_back(node);
     }
-    if (!ParseProgressNotationFromTo(stream, state, nodes)) {
+    if (!ParseProgressNotationStartAndEndValues(stream, state, nodes)) {
       return nullptr;
     }
     if (nodes.size() != 3u || !stream.AtEnd() ||
@@ -3719,8 +3843,6 @@ class CSSMathExpressionNodeParser {
       return nullptr;
     }
 
-    DCHECK(RuntimeEnabledFeatures::CSSCalcSizeFunctionEnabled());
-
     stream.ConsumeWhitespace();
 
     CSSMathExpressionNode* basis = nullptr;
@@ -3742,7 +3864,7 @@ class CSSMathExpressionNodeParser {
           !css_parsing_utils::IdentMatches<
               CSSValueID::kAny, CSSValueID::kAuto, CSSValueID::kContent,
               CSSValueID::kMinContent, CSSValueID::kMaxContent,
-              CSSValueID::kFitContent>(id)) {
+              CSSValueID::kFitContent, CSSValueID::kStretch>(id)) {
         return nullptr;
       }
 
@@ -3772,6 +3894,26 @@ class CSSMathExpressionNodeParser {
                                                                calculation);
   }
 
+  CSSMathExpressionNode* ParseSiblingIndexOrCount(CSSValueID function_id,
+                                                  CSSParserTokenStream& stream,
+                                                  State state) {
+    if (function_id != CSSValueID::kSiblingCount &&
+        function_id != CSSValueID::kSiblingIndex) {
+      return nullptr;
+    }
+    if (!context_.InElementContext()) {
+      return nullptr;
+    }
+    if (!stream.AtEnd()) {
+      // These do not take any arguments.
+      return nullptr;
+    }
+    cssvalue::CSSScopedKeywordValue* scoped_function =
+        MakeGarbageCollected<cssvalue::CSSScopedKeywordValue>(function_id);
+    return MakeGarbageCollected<CSSMathExpressionSiblingFunction>(
+        scoped_function);
+  }
+
   CSSMathExpressionNode* ParseMathFunction(CSSValueID function_id,
                                            CSSParserTokenStream& stream,
                                            State state) {
@@ -3788,10 +3930,15 @@ class CSSMathExpressionNodeParser {
         return progress;
       }
     }
-    if (RuntimeEnabledFeatures::CSSCalcSizeFunctionEnabled()) {
-      if (CSSMathExpressionNode* calc_size =
-              ParseCalcSize(function_id, stream, state)) {
-        return calc_size;
+    if (CSSMathExpressionNode* calc_size =
+            ParseCalcSize(function_id, stream, state)) {
+      context_.Count(WebFeature::kCSSCalcSizeFunction);
+      return calc_size;
+    }
+    if (RuntimeEnabledFeatures::CSSSiblingFunctionsEnabled()) {
+      if (CSSMathExpressionNode* sibling_function =
+              ParseSiblingIndexOrCount(function_id, stream, state)) {
+        return sibling_function;
       }
     }
 
@@ -3926,18 +4073,29 @@ class CSSMathExpressionNodeParser {
       case CSSValueID::kAsin:
       case CSSValueID::kAcos:
       case CSSValueID::kAtan:
-      case CSSValueID::kAtan2:
-        return CSSMathExpressionOperation::
-            CreateTrigonometricFunctionSimplified(std::move(nodes),
-                                                  function_id);
+      case CSSValueID::kAtan2: {
+        CSSMathExpressionNode* node =
+            CSSMathExpressionOperation::CreateTrigonometricFunction(
+                std::move(nodes), function_id);
+        if (node) {
+          context_.Count(WebFeature::kCSSTrigFunctions);
+        }
+        return node;
+      }
       case CSSValueID::kPow:
       case CSSValueID::kSqrt:
       case CSSValueID::kHypot:
       case CSSValueID::kLog:
-      case CSSValueID::kExp:
+      case CSSValueID::kExp: {
         DCHECK(RuntimeEnabledFeatures::CSSExponentialFunctionsEnabled());
-        return CSSMathExpressionOperation::CreateExponentialFunction(
-            std::move(nodes), function_id);
+        CSSMathExpressionNode* node =
+            CSSMathExpressionOperation::CreateExponentialFunction(
+                std::move(nodes), function_id);
+        if (node) {
+          context_.Count(WebFeature::kCSSExponentialFunctions);
+        }
+        return node;
+      }
       case CSSValueID::kRound:
       case CSSValueID::kMod:
       case CSSValueID::kRem: {
@@ -3966,6 +4124,7 @@ class CSSMathExpressionNodeParser {
           op = CSSMathOperator::kRem;
         }
         DCHECK_EQ(nodes.size(), 2u);
+        context_.Count(WebFeature::kCSSRoundModRemFunctions);
         return CSSMathExpressionOperation::CreateSteppedValueFunction(
             std::move(nodes), op);
       }
@@ -3977,6 +4136,11 @@ class CSSMathExpressionNodeParser {
         DCHECK(RuntimeEnabledFeatures::CSSSignRelatedFunctionsEnabled());
         return CSSMathExpressionOperation::CreateSignRelatedFunction(
             std::move(nodes), function_id);
+
+      case CSSValueID::kSiblingIndex:
+      case CSSValueID::kSiblingCount:
+        // Handled above.
+        return nullptr;
 
       // TODO(crbug.com/1284199): Support other math functions.
       default:
@@ -3992,25 +4156,30 @@ class CSSMathExpressionNodeParser {
     whitespace_after_token = stream.Peek().GetType() == kWhitespaceToken;
     stream.ConsumeWhitespace();
     if (token.Id() == CSSValueID::kInfinity) {
+      context_.Count(WebFeature::kCSSCalcConstants);
       return CSSMathExpressionNumericLiteral::Create(
           std::numeric_limits<double>::infinity(),
           CSSPrimitiveValue::UnitType::kNumber);
     }
     if (token.Id() == CSSValueID::kNegativeInfinity) {
+      context_.Count(WebFeature::kCSSCalcConstants);
       return CSSMathExpressionNumericLiteral::Create(
           -std::numeric_limits<double>::infinity(),
           CSSPrimitiveValue::UnitType::kNumber);
     }
     if (token.Id() == CSSValueID::kNan) {
+      context_.Count(WebFeature::kCSSCalcConstants);
       return CSSMathExpressionNumericLiteral::Create(
           std::numeric_limits<double>::quiet_NaN(),
           CSSPrimitiveValue::UnitType::kNumber);
     }
     if (token.Id() == CSSValueID::kPi) {
+      context_.Count(WebFeature::kCSSCalcConstants);
       return CSSMathExpressionNumericLiteral::Create(
           M_PI, CSSPrimitiveValue::UnitType::kNumber);
     }
     if (token.Id() == CSSValueID::kE) {
+      context_.Count(WebFeature::kCSSCalcConstants);
       return CSSMathExpressionNumericLiteral::Create(
           M_E, CSSPrimitiveValue::UnitType::kNumber);
     }
@@ -4156,6 +4325,12 @@ class CSSMathExpressionNodeParser {
       }
     }
 
+    if (auto* operation = DynamicTo<CSSMathExpressionOperation>(result)) {
+      if (operation->IsMultiplyOrDivide()) {
+        result = MaybeSimplifySumOrProductNode(operation);
+      }
+    }
+
     return result;
   }
 
@@ -4204,7 +4379,7 @@ class CSSMathExpressionNodeParser {
 
     if (auto* operation = DynamicTo<CSSMathExpressionOperation>(result)) {
       if (operation->IsAddOrSubtract()) {
-        result = MaybeSimplifySumNode(operation);
+        result = MaybeSimplifySumOrProductNode(operation);
       }
     }
 
@@ -4348,10 +4523,8 @@ CSSMathExpressionNode* CSSMathExpressionNode::Create(
     }
     case CalculationOperator::kInvert: {
       DCHECK_EQ(children.size(), 1u);
-      return CSSMathExpressionOperation::CreateArithmeticOperation(
-          CSSMathExpressionNumericLiteral::Create(
-              1, CSSPrimitiveValue::UnitType::kNumber),
-          Create(*children.front()), CSSMathOperator::kDivide);
+      return CSSMathExpressionOperation::CreateInvertFunction(
+          Create(*children.front()));
     }
     case CalculationOperator::kAdd:
     case CalculationOperator::kSubtract: {
@@ -4423,6 +4596,20 @@ CSSMathExpressionNode* CSSMathExpressionNode::Create(
       return CSSMathExpressionOperation::CreateExponentialFunction(
           std::move(operands), CSSValueID::kHypot);
     }
+    case CalculationOperator::kExp: {
+      DCHECK_EQ(children.size(), 1u);
+      CSSMathExpressionOperation::Operands operands;
+      operands.push_back(Create(*children.front()));
+      return CSSMathExpressionOperation::CreateExponentialFunction(
+          std::move(operands), CSSValueID::kExp);
+    }
+    case CalculationOperator::kSqrt: {
+      DCHECK_EQ(children.size(), 1u);
+      CSSMathExpressionOperation::Operands operands;
+      operands.push_back(Create(*children.front()));
+      return CSSMathExpressionOperation::CreateExponentialFunction(
+          std::move(operands), CSSValueID::kSqrt);
+    }
     case CalculationOperator::kAbs:
     case CalculationOperator::kSign: {
       DCHECK_EQ(children.size(), 1u);
@@ -4452,9 +4639,38 @@ CSSMathExpressionNode* CSSMathExpressionNode::Create(
       return CSSMathExpressionOperation::CreateCalcSizeOperation(
           Create(*children.front()), Create(*children.back()));
     }
+    case CalculationOperator::kPow: {
+      DCHECK_EQ(children.size(), 2u);
+      CSSMathExpressionOperation::Operands operands;
+      operands.push_back(Create(*children.front()));
+      operands.push_back(Create(*children.back()));
+      return CSSMathExpressionOperation::CreateSignRelatedFunction(
+          std::move(operands), CSSValueID::kPow);
+    }
     case CalculationOperator::kInvalid:
-      NOTREACHED_IN_MIGRATION();
-      return nullptr;
+      NOTREACHED();
+    case CalculationOperator::kSin:
+    case CalculationOperator::kCos:
+    case CalculationOperator::kTan:
+    case CalculationOperator::kAsin:
+    case CalculationOperator::kAcos:
+    case CalculationOperator::kAtan: {
+      DCHECK_EQ(children.size(), 1u);
+      CSSValueID funtion_id =
+          TrigonometricCalculationOperatorToCSSValueID(calc_op);
+      CSSMathExpressionOperation::Operands operands;
+      operands.push_back(Create(*children.front()));
+      return CSSMathExpressionOperation::CreateTrigonometricFunction(
+          std::move(operands), funtion_id);
+    }
+    case CalculationOperator::kAtan2: {
+      DCHECK_EQ(children.size(), 2u);
+      CSSMathExpressionOperation::Operands operands;
+      operands.push_back(Create(*children.front()));
+      operands.push_back(Create(*children.back()));
+      return CSSMathExpressionOperation::CreateSignRelatedFunction(
+          std::move(operands), CSSValueID::kAtan2);
+    }
   }
 }
 
@@ -4474,6 +4690,78 @@ CSSMathExpressionNode* CSSMathExpressionNode::ParseMathFunction(
 
   // TODO(pjh0718): Do simplificiation for result above.
   return result;
+}
+
+String CSSMathExpressionSiblingFunction::CustomCSSText() const {
+  return function_->GetValueID() == CSSValueID::kSiblingIndex
+             ? "sibling-index()"
+             : "sibling-count()";
+}
+
+scoped_refptr<const CalculationExpressionNode>
+CSSMathExpressionSiblingFunction::ToCalculationExpression(
+    const CSSLengthResolver& length_resolver) const {
+  return base::MakeRefCounted<CalculationExpressionNumberNode>(
+      ComputeDouble(length_resolver));
+}
+
+bool CSSMathExpressionSiblingFunction::operator==(
+    const CSSMathExpressionNode& other) const {
+  return other.IsSiblingFunction() &&
+         *function_ == *To<CSSMathExpressionSiblingFunction>(other).function_;
+}
+
+double CSSMathExpressionSiblingFunction::ComputeDouble(
+    const CSSLengthResolver& length_resolver) const {
+  length_resolver.ReferenceSibling();
+  const Element* element = length_resolver.GetElement();
+  if (const TreeScope* value_scope = function_->GetTreeScope()) {
+    if (!element->GetTreeScope().IsInclusiveAncestorTreeScopeOf(*value_scope)) {
+      return 0;
+    }
+  }
+  NthIndexCache* nth_index_cache = element->ownerDocument()->GetNthIndexCache();
+  if (function_->GetValueID() == CSSValueID::kSiblingIndex) {
+    return nth_index_cache->NthChildIndex(const_cast<Element&>(*element),
+                                          /*filter=*/nullptr,
+                                          /*selector_checker=*/nullptr,
+                                          /*context=*/nullptr,
+                                          NthIndexData::kFlatTree);
+  } else {
+    return nth_index_cache->NthChildIndex(const_cast<Element&>(*element),
+                                          /*filter=*/nullptr,
+                                          /*selector_checker=*/nullptr,
+                                          /*context=*/nullptr,
+                                          NthIndexData::kFlatTree) +
+           nth_index_cache->NthLastChildIndex(const_cast<Element&>(*element),
+                                              /*filter=*/nullptr,
+                                              /*selector_checker=*/nullptr,
+                                              /*context=*/nullptr,
+                                              NthIndexData::kFlatTree) -
+           1;
+  }
+}
+
+const CSSMathExpressionNode&
+CSSMathExpressionSiblingFunction::PopulateWithTreeScope(
+    const TreeScope* tree_scope) const {
+  return *MakeGarbageCollected<CSSMathExpressionSiblingFunction>(
+      &To<cssvalue::CSSScopedKeywordValue>(
+          function_->EnsureScopedValue(tree_scope)));
+}
+
+std::optional<double>
+CSSMathExpressionSiblingFunction::ComputeValueInCanonicalUnit(
+    const CSSLengthResolver& length_resolver) const {
+  if (length_resolver.GetElement()) {
+    return ComputeDouble(length_resolver);
+  }
+  return std::nullopt;
+}
+
+void CSSMathExpressionSiblingFunction::Trace(Visitor* visitor) const {
+  visitor->Trace(function_);
+  CSSMathExpressionNode::Trace(visitor);
 }
 
 }  // namespace blink

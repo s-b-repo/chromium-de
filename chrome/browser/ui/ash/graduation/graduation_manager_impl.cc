@@ -10,6 +10,9 @@
 #include "ash/webui/system_apps/public/system_web_app_type.h"
 #include "base/check.h"
 #include "base/functional/bind.h"
+#include "base/location.h"
+#include "base/logging.h"
+#include "base/task/sequenced_task_runner.h"
 #include "base/time/clock.h"
 #include "base/time/default_clock.h"
 #include "base/time/default_tick_clock.h"
@@ -30,6 +33,8 @@
 #include "components/google/core/common/google_util.h"
 #include "components/prefs/pref_service.h"
 #include "content/public/browser/browser_context.h"
+#include "content/public/browser/storage_partition.h"
+#include "content/public/browser/storage_partition_config.h"
 
 namespace ash::graduation {
 
@@ -70,6 +75,14 @@ signin::IdentityManager* GraduationManagerImpl::GetIdentityManager(
   return identity_manager;
 }
 
+content::StoragePartition* GraduationManagerImpl::GetStoragePartition(
+    content::BrowserContext* context,
+    const content::StoragePartitionConfig& storage_partition_config) {
+  CHECK(context) << "Graduation requested identity manager before user session "
+                    "start.";
+  return context->GetStoragePartition(storage_partition_config);
+}
+
 void GraduationManagerImpl::AddObserver(GraduationManagerObserver* observer) {
   observers_.AddObserver(observer);
 }
@@ -99,13 +112,18 @@ void GraduationManagerImpl::OnUserSessionStarted(bool is_primary) {
     return;
   }
 
+  SystemWebAppManager* swa_manager = SystemWebAppManager::Get(profile_);
+  if (!swa_manager) {
+    LOG(WARNING) << "Graduation: System Web App manager does not exist on user "
+                    "session start; skipping setup.";
+    return;
+  }
+
   nudge_controller_ =
       std::make_unique<GraduationNudgeController>(profile_->GetPrefs());
 
   midnight_timer_ = std::make_unique<base::WallClockTimer>(clock_, tick_clock_);
 
-  SystemWebAppManager* swa_manager = SystemWebAppManager::Get(profile_);
-  CHECK(swa_manager);
   swa_manager->on_apps_synchronized().Post(
       FROM_HERE, base::BindOnce(&GraduationManagerImpl::OnAppsSynchronized,
                                 weak_ptr_factory_.GetWeakPtr()));
@@ -160,14 +178,24 @@ void GraduationManagerImpl::UpdateAppPinnedState() {
 }
 
 void GraduationManagerImpl::OnPrefChanged() {
-  UpdateAppPinnedState();
   MaybeScheduleAppStatusUpdate();
+
+  // Delay pin state update until after the blocked/unblocked app change has
+  // been processed.
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, base::BindOnce(&GraduationManagerImpl::UpdateAppPinnedState,
+                                base::Unretained(this)));
 }
 
 void GraduationManagerImpl::OnMidnightTimer() {
   UpdateAppReadiness();
-  UpdateAppPinnedState();
   MaybeScheduleAppStatusUpdate();
+
+  // Delay pin state update until after the blocked/unblocked app change has
+  // been processed.
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, base::BindOnce(&GraduationManagerImpl::UpdateAppPinnedState,
+                                base::Unretained(this)));
 }
 
 void GraduationManagerImpl::MaybeScheduleAppStatusUpdate() {

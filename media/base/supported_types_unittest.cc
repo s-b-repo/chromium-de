@@ -5,7 +5,6 @@
 #include "media/base/supported_types.h"
 
 #include "build/build_config.h"
-#include "build/chromeos_buildflags.h"
 #include "media/base/media_switches.h"
 #include "media/mojo/buildflags.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -62,7 +61,7 @@ TEST(SupportedTypesTest, IsDecoderSupportedVideoTypeBasics) {
                                             kUnspecifiedLevel, kColorSpace}));
 
 #if BUILDFLAG(ENABLE_PLATFORM_HEVC) && \
-    !BUILDFLAG(PLATFORM_HAS_OPTIONAL_HEVC_SUPPORT)
+    !BUILDFLAG(PLATFORM_HAS_OPTIONAL_HEVC_DECODE_SUPPORT)
   EXPECT_TRUE(IsDecoderSupportedVideoType({VideoCodec::kHEVC,
                                            VIDEO_CODEC_PROFILE_UNKNOWN,
                                            kUnspecifiedLevel, kColorSpace}));
@@ -187,8 +186,8 @@ TEST(SupportedTypesTest, IsDecoderSupportedVideoType_VP9Profiles) {
 
 // VP9 Profile2 are supported on x86, ChromeOS on ARM and Mac/Win on ARM64.
 // See third_party/libvpx/BUILD.gn.
-#if defined(ARCH_CPU_X86_FAMILY) ||                                 \
-    (defined(ARCH_CPU_ARM_FAMILY) && BUILDFLAG(IS_CHROMEOS_ASH)) || \
+#if defined(ARCH_CPU_X86_FAMILY) ||                             \
+    (defined(ARCH_CPU_ARM_FAMILY) && BUILDFLAG(IS_CHROMEOS)) || \
     (defined(ARCH_CPU_ARM64) && (BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)))
   EXPECT_TRUE(IsDecoderSupportedVideoType(
       {VideoCodec::kVP9, VP9PROFILE_PROFILE2, kUnspecifiedLevel, kColorSpace}));
@@ -338,10 +337,108 @@ TEST(SupportedTypesTest, IsDecoderSupportedVideoTypeWithHdrMetadataBasics) {
        gfx::HdrMetadataType::kSmpteSt2094_40}));
 }
 
+TEST(SupportedTypesTest, IsEncoderSupportedVideoType_H264Profiles) {
+  const bool is_h264_supported =
+      BUILDFLAG(ENABLE_OPENH264) && BUILDFLAG(USE_PROPRIETARY_CODECS);
+
+  EXPECT_EQ(
+      IsEncoderSupportedVideoType({VideoCodec::kH264, H264PROFILE_BASELINE}),
+      is_h264_supported);
+  EXPECT_EQ(IsEncoderSupportedVideoType({VideoCodec::kH264, H264PROFILE_MAIN}),
+            is_h264_supported);
+  EXPECT_EQ(IsEncoderSupportedVideoType({VideoCodec::kH264, H264PROFILE_HIGH}),
+            is_h264_supported);
+  EXPECT_EQ(
+      IsEncoderSupportedVideoType({VideoCodec::kH264, H264PROFILE_EXTENDED}),
+      is_h264_supported);
+  EXPECT_FALSE(IsEncoderSupportedVideoType(
+      {VideoCodec::kH264, H264PROFILE_HIGH10PROFILE}));
+  EXPECT_FALSE(IsEncoderSupportedVideoType(
+      {VideoCodec::kH264, H264PROFILE_HIGH422PROFILE}));
+}
+
+TEST(SupportedTypesTest, IsEncoderSupportedVideoType_VP8Profiles) {
+  EXPECT_EQ(IsEncoderSupportedVideoType({VideoCodec::kVP8, VP8PROFILE_ANY}),
+            BUILDFLAG(ENABLE_LIBVPX));
+}
+
+TEST(SupportedTypesTest, IsEncoderSupportedVideoType_HEVCProfiles) {
+  EXPECT_FALSE(
+      IsEncoderSupportedVideoType({VideoCodec::kHEVC, HEVCPROFILE_MAIN}));
+}
+
+TEST(SupportedTypesTest, IsEncoderSupportedVideoType_VP9Profiles) {
+  EXPECT_EQ(
+      IsEncoderSupportedVideoType({VideoCodec::kVP9, VP9PROFILE_PROFILE0}),
+      BUILDFLAG(ENABLE_LIBVPX));
+  EXPECT_EQ(
+      IsEncoderSupportedVideoType({VideoCodec::kVP9, VP9PROFILE_PROFILE1}),
+      BUILDFLAG(ENABLE_LIBVPX));
+
+// VP9 Profile2 are supported on x86, ChromeOS on ARM and Mac/Win on ARM64.
+// See third_party/libvpx/BUILD.gn.
+#if defined(ARCH_CPU_X86_FAMILY) ||                             \
+    (defined(ARCH_CPU_ARM_FAMILY) && BUILDFLAG(IS_CHROMEOS)) || \
+    (defined(ARCH_CPU_ARM64) && (BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)))
+  EXPECT_TRUE(
+      IsEncoderSupportedVideoType({VideoCodec::kVP9, VP9PROFILE_PROFILE2}));
+  EXPECT_TRUE(
+      IsEncoderSupportedVideoType({VideoCodec::kVP9, VP9PROFILE_PROFILE3}));
+#endif
+}
+
+TEST(SupportedTypesTest, IsEncoderSupportedVideoType_AV1Profiles) {
+  EXPECT_EQ(
+      IsEncoderSupportedVideoType({VideoCodec::kAV1, AV1PROFILE_PROFILE_MAIN}),
+      BUILDFLAG(ENABLE_LIBAOM));
+  EXPECT_EQ(
+      IsEncoderSupportedVideoType({VideoCodec::kAV1, AV1PROFILE_PROFILE_HIGH}),
+      BUILDFLAG(ENABLE_LIBAOM));
+  EXPECT_FALSE(
+      IsEncoderSupportedVideoType({VideoCodec::kAV1, AV1PROFILE_PROFILE_PRO}));
+}
+
+TEST(SupportedTypesTest, IsEncoderBuiltInVideoType) {
+  // Note that we don't test all the profile since
+  // `IsEncoderSupportedVideoType_${*}` tests should already cover this.
+  EXPECT_EQ(
+      IsEncoderBuiltInVideoType({VideoCodec::kH264, H264PROFILE_BASELINE}),
+      BUILDFLAG(ENABLE_OPENH264) && BUILDFLAG(USE_PROPRIETARY_CODECS));
+  EXPECT_EQ(
+      IsEncoderBuiltInVideoType({VideoCodec::kAV1, AV1PROFILE_PROFILE_MAIN}),
+      BUILDFLAG(ENABLE_LIBAOM));
+  EXPECT_EQ(IsEncoderBuiltInVideoType({VideoCodec::kVP9, VP9PROFILE_PROFILE0}),
+            BUILDFLAG(ENABLE_LIBVPX));
+  EXPECT_EQ(IsEncoderBuiltInVideoType({VideoCodec::kVP8, VP8PROFILE_ANY}),
+            BUILDFLAG(ENABLE_LIBVPX));
+
+  EXPECT_FALSE(
+      IsEncoderBuiltInVideoType({VideoCodec::kHEVC, HEVCPROFILE_MAIN}));
+  EXPECT_FALSE(
+      IsEncoderBuiltInVideoType({VideoCodec::kAV1, AV1PROFILE_PROFILE_PRO}));
+}
+
+TEST(SupportedTypesTest, IsEncoderOptionalVideoType) {
+  EXPECT_EQ(
+      IsEncoderOptionalVideoType({VideoCodec::kH264, H264PROFILE_BASELINE}),
+      BUILDFLAG(USE_PROPRIETARY_CODECS) && !BUILDFLAG(ENABLE_OPENH264));
+
+  EXPECT_EQ(
+      IsEncoderOptionalVideoType({VideoCodec::kAV1, AV1PROFILE_PROFILE_MAIN}),
+      !BUILDFLAG(ENABLE_LIBAOM));
+
+  EXPECT_EQ(IsEncoderOptionalVideoType({VideoCodec::kHEVC, HEVCPROFILE_MAIN}),
+            BUILDFLAG(PLATFORM_HAS_OPTIONAL_HEVC_ENCODE_SUPPORT));
+
+  EXPECT_EQ(IsEncoderOptionalVideoType({VideoCodec::kVP9, VP9PROFILE_PROFILE0}),
+            !BUILDFLAG(ENABLE_LIBVPX));
+  EXPECT_EQ(IsEncoderOptionalVideoType({VideoCodec::kVP8, VP8PROFILE_ANY}),
+            !BUILDFLAG(ENABLE_LIBVPX));
+}
+
 TEST(SupportedTypesTest, IsDecoderBuiltInVideoCodec) {
 #if BUILDFLAG(USE_PROPRIETARY_CODECS) && BUILDFLAG(ENABLE_FFMPEG_VIDEO_DECODERS)
-  EXPECT_EQ(base::FeatureList::IsEnabled(kBuiltInH264Decoder),
-            IsDecoderBuiltInVideoCodec(VideoCodec::kH264));
+  EXPECT_TRUE(IsDecoderBuiltInVideoCodec(VideoCodec::kH264));
 #else
   EXPECT_FALSE(IsDecoderBuiltInVideoCodec(VideoCodec::kH264));
 #endif  // BUILDFLAG(USE_PROPRIETARY_CODECS) &&
@@ -374,4 +471,13 @@ TEST(SupportedTypesTest, IsDecoderBuiltInVideoCodec) {
   EXPECT_FALSE(IsDecoderBuiltInVideoCodec(VideoCodec::kHEVC));
   EXPECT_FALSE(IsDecoderBuiltInVideoCodec(VideoCodec::kDolbyVision));
 }
+
+TEST(SupportedTypesTest, MayHaveAndAllowSelectOSSoftwareEncoder) {
+  EXPECT_EQ(MayHaveAndAllowSelectOSSoftwareEncoder(VideoCodec::kHEVC),
+            BUILDFLAG(IS_MAC) && BUILDFLAG(ENABLE_HEVC_PARSER_AND_HW_DECODER));
+  EXPECT_EQ(MayHaveAndAllowSelectOSSoftwareEncoder(VideoCodec::kH264),
+            (BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID)) &&
+                !BUILDFLAG(ENABLE_OPENH264));
+}
+
 }  // namespace media

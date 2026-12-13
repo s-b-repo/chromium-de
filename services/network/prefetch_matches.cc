@@ -2,8 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#ifdef UNSAFE_BUFFERS_BUILD
+// TODO(crbug.com/390223051): Remove C-library calls to fix the errors.
+#pragma allow_unsafe_libc_calls
+#endif
+
 #include "services/network/prefetch_matches.h"
 
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <iomanip>
@@ -12,6 +18,7 @@
 #include <ostream>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 
@@ -20,14 +27,16 @@
 #include "base/containers/contains.h"
 #include "base/containers/fixed_flat_map.h"
 #include "base/containers/fixed_flat_set.h"
+#include "base/containers/span.h"
 #include "base/logging.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/memory/stack_allocated.h"
 #include "base/metrics/histogram_macros.h"
-#include "base/ranges/algorithm.h"
 #include "build/buildflag.h"
+#include "net/base/load_flags.h"
 #include "net/base/load_flags_to_string.h"
 #include "net/cookies/site_for_cookies.h"
+#include "net/filter/source_stream_type.h"
 #include "net/http/http_request_headers.h"
 #include "services/network/public/cpp/data_element.h"
 #include "services/network/public/cpp/resource_request.h"
@@ -71,6 +80,7 @@ namespace {
   DO_FIELD(credentials_mode) __VA_ARGS__                       \
   DO_FIELD(redirect_mode) __VA_ARGS__                          \
   DO_FIELD(fetch_integrity) __VA_ARGS__                        \
+  DO_FIELD(expected_public_keys) __VA_ARGS__                   \
   DO_FIELD(destination) __VA_ARGS__                            \
   DO_FIELD(original_destination) __VA_ARGS__                   \
   DO_FIELD(request_body) __VA_ARGS__                           \
@@ -88,8 +98,6 @@ namespace {
   DO_FIELD(upgrade_if_insecure) __VA_ARGS__                    \
   DO_FIELD(is_revalidating) __VA_ARGS__                        \
   DO_FIELD(throttling_profile_id) __VA_ARGS__                  \
-  DO_FIELD(custom_proxy_pre_cache_headers) __VA_ARGS__         \
-  DO_FIELD(custom_proxy_post_cache_headers) __VA_ARGS__        \
   DO_FIELD(fetch_window_id) __VA_ARGS__                        \
   DO_FIELD(devtools_request_id) __VA_ARGS__                    \
   DO_FIELD(devtools_stack_id) __VA_ARGS__                      \
@@ -110,7 +118,12 @@ namespace {
   DO_FIELD(shared_dictionary_writer_enabled) __VA_ARGS__       \
   DO_FIELD(attribution_reporting_src_token) __VA_ARGS__        \
   DO_FIELD(is_ad_tagged) __VA_ARGS__                           \
-  DO_FIELD(prefetch_token)
+  DO_FIELD(client_side_content_decoding_enabled) __VA_ARGS__   \
+  DO_FIELD(prefetch_token) __VA_ARGS__                         \
+  DO_FIELD(socket_tag) __VA_ARGS__                             \
+  DO_FIELD(keepalive_token) __VA_ARGS__                        \
+  DO_FIELD(allows_device_bound_session_registration) __VA_ARGS__           \
+  DO_FIELD(permissions_policy)
 
 // clang-format on
 
@@ -184,8 +197,8 @@ enum class FieldsForUma {
   kUpgradeIfInsecure = 38,
   kIsRevalidating = 39,
   kThrottlingProfileId = 40,
-  kCustomProxyPreCacheHeaders = 41,
-  kCustomProxyPostCacheHeaders = 42,
+  // DEPRECATED: kCustomProxyPreCacheHeaders = 41,
+  // DEPRECATED: kCustomProxyPostCacheHeaders = 42,
   kFetchWindowId = 43,
   kDevtoolsRequestId = 44,
   kDevtoolsStackId = 45,
@@ -206,7 +219,11 @@ enum class FieldsForUma {
   kSharedDictionaryWriterEnabled = 60,
   kAttributionReportingSrcToken = 61,
   kIsAdTagged = 62,
-  kMaxValue = kIsAdTagged,
+  kKeepaliveToken = 63,
+  kExpectedPublicKeys = 64,
+  kPermissionsPolicy = 65,
+  kClientSideContentDecodingEnabled = 66,
+  kMaxValue = kClientSideContentDecodingEnabled,
 };
 // LINT.ThenChange(//tools/metrics/histograms/metadata/network/enums.xml:PrefetchMatchesResourceRequestField)
 
@@ -237,6 +254,7 @@ constexpr auto kUmaEnumMap = base::MakeFixedFlatMap<Fields, FieldsForUma>({
     {Fields::kcredentials_mode, FieldsForUma::kCredentialsMode},
     {Fields::kredirect_mode, FieldsForUma::kRedirectMode},
     {Fields::kfetch_integrity, FieldsForUma::kFetchIntegrity},
+    {Fields::kexpected_public_keys, FieldsForUma::kExpectedPublicKeys},
     {Fields::kdestination, FieldsForUma::kDestination},
     {Fields::koriginal_destination, FieldsForUma::kOriginalDestination},
     {Fields::krequest_body, FieldsForUma::kRequestBody},
@@ -255,10 +273,6 @@ constexpr auto kUmaEnumMap = base::MakeFixedFlatMap<Fields, FieldsForUma>({
     {Fields::kupgrade_if_insecure, FieldsForUma::kUpgradeIfInsecure},
     {Fields::kis_revalidating, FieldsForUma::kIsRevalidating},
     {Fields::kthrottling_profile_id, FieldsForUma::kThrottlingProfileId},
-    {Fields::kcustom_proxy_pre_cache_headers,
-     FieldsForUma::kCustomProxyPreCacheHeaders},
-    {Fields::kcustom_proxy_post_cache_headers,
-     FieldsForUma::kCustomProxyPostCacheHeaders},
     {Fields::kfetch_window_id, FieldsForUma::kFetchWindowId},
     {Fields::kdevtools_request_id, FieldsForUma::kDevtoolsRequestId},
     {Fields::kdevtools_stack_id, FieldsForUma::kDevtoolsStackId},
@@ -283,6 +297,10 @@ constexpr auto kUmaEnumMap = base::MakeFixedFlatMap<Fields, FieldsForUma>({
     {Fields::kattribution_reporting_src_token,
      FieldsForUma::kAttributionReportingSrcToken},
     {Fields::kis_ad_tagged, FieldsForUma::kIsAdTagged},
+    {Fields::kclient_side_content_decoding_enabled,
+     FieldsForUma::kClientSideContentDecodingEnabled},
+    {Fields::kkeepalive_token, FieldsForUma::kKeepaliveToken},
+    {Fields::kpermissions_policy, FieldsForUma::kPermissionsPolicy},
 });
 
 // Fields that should be completely ignored for the purposes of matching should
@@ -321,6 +339,9 @@ constexpr std::array kIgnoredFields = {
 
     // Currently ignored.
     Fields::kprefetch_token,
+
+    // It doesn't matter if they match.
+    Fields::ksocket_tag,
 };
 
 // These headers are completely ignored for the purposes of matching when they
@@ -512,6 +533,18 @@ struct FieldMatcher<Fields::kheaders> {
   }
 };
 
+// We ignore LOAD_PREFETCH in the `load_flags` field.
+template <>
+struct FieldMatcher<Fields::kload_flags> {
+  static bool Match(int prefetch_load_flags, int real_load_flags) {
+    static constexpr auto without_prefetch = [](int load_flags) {
+      return load_flags & ~net::LOAD_PREFETCH;
+    };
+    return without_prefetch(prefetch_load_flags) ==
+           without_prefetch(real_load_flags);
+  }
+};
+
 void LogMismatchToUma(Fields field) {
   auto it = kUmaEnumMap.find(field);
   FieldsForUma uma_field = FieldsForUma::kUnknown;
@@ -550,7 +583,12 @@ void PrintAsBinary(std::ostream& os, const T& value) {
   // values.
   std::array<uint8_t, kSize> bytes;
   // memcpy is approved by the C++ standard for type-punning to bytes.
-  base::span(bytes).copy_from(base::byte_span_from_ref(value));
+  // Using spans here is challenging, because `T` may not be trivially copyable,
+  // which means the only way to create a byte span to copy from is to
+  // `reinterpret_cast` and use `UNSAFE_BUFFERS` anyway, at which point the
+  // direct `memcpy()` is clearer. Note that in this case `memcpy()` has
+  // unspecified behavior, but it is not UB.
+  memcpy(bytes.data(), &value, kSize);
   PrintSpanifiedObject(os, bytes);
 }
 

@@ -33,8 +33,6 @@
 #import "services/metrics/public/cpp/ukm_builders.h"
 #import "ui/base/l10n/l10n_util.h"
 
-BROWSER_USER_DATA_KEY_IMPL(ReadingListBrowserAgent)
-
 ReadingListBrowserAgent::ReadingListBrowserAgent(Browser* browser) {
   browser_ = browser;
 }
@@ -89,8 +87,7 @@ void ReadingListBrowserAgent::BulkAddURLsToReadingListWithViewSnackbar(
   base::RecordAction(base::UserMetricsAction("IOSReadingListItemsAddedInBulk"));
 
   ReadingListModel* reading_list_model =
-      ReadingListModelFactory::GetInstance()->GetForProfile(
-          browser_->GetProfile());
+      ReadingListModelFactory::GetForProfile(browser_->GetProfile());
   if (!reading_list_model->loaded()) {
     return;
   }
@@ -159,8 +156,7 @@ void ReadingListBrowserAgent::BulkAddURLsToReadingListWithViewSnackbar(
 AccountInfo ReadingListBrowserAgent::GetAccountInfoFromLastAddedURL(
     const GURL& url) {
   ReadingListModel* reading_model =
-      ReadingListModelFactory::GetInstance()->GetForProfile(
-          browser_->GetProfile());
+      ReadingListModelFactory::GetForProfile(browser_->GetProfile());
   CoreAccountId account_id = reading_model->GetAccountWhereEntryIsSavedTo(url);
   signin::IdentityManager* identity_manager =
       IdentityManagerFactory::GetForProfile(
@@ -186,11 +182,11 @@ void ReadingListBrowserAgent::AddURLToReadingListwithTitle(const GURL& url,
     }
   }
 
-  RecordModuleFreshnessSignal(ContentSuggestionsModuleType::kShortcuts);
+  RecordModuleFreshnessSignal(ContentSuggestionsModuleType::kShortcuts,
+                              browser_->GetProfile()->GetPrefs());
   base::RecordAction(base::UserMetricsAction("MobileReadingListAdd"));
   ReadingListModel* reading_model =
-      ReadingListModelFactory::GetInstance()->GetForProfile(
-          browser_->GetProfile());
+      ReadingListModelFactory::GetForProfile(browser_->GetProfile());
   reading_model->AddOrReplaceEntry(url, base::SysNSStringToUTF8(title),
                                    reading_list::ADDED_VIA_CURRENT_APP,
                                    /*estimated_read_time=*/base::TimeDelta());
@@ -221,8 +217,7 @@ ReadingListBrowserAgent::CreateUndoActionWithReadingListURLs(
 void ReadingListBrowserAgent::RemoveURLsFromReadingList(
     NSArray<URLWithTitle*>* urls) {
   ReadingListModel* reading_model =
-      ReadingListModelFactory::GetInstance()->GetForProfile(
-          browser_->GetProfile());
+      ReadingListModelFactory::GetForProfile(browser_->GetProfile());
 
   for (URLWithTitle* url_with_title in urls) {
     reading_model->RemoveEntryByURL(url_with_title.URL, FROM_HERE);

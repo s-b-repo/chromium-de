@@ -4,6 +4,8 @@
 
 #include "components/ip_protection/common/ip_protection_token_manager_impl.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <map>
 #include <memory>
@@ -13,12 +15,14 @@
 #include <vector>
 
 #include "base/strings/stringprintf.h"
+#include "base/strings/to_string.h"
 #include "base/test/metrics/histogram_tester.h"
-#include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
+#include "base/time/time.h"
 #include "components/ip_protection/common/ip_protection_core.h"
 #include "components/ip_protection/common/ip_protection_data_types.h"
 #include "components/ip_protection/common/ip_protection_telemetry.h"
+#include "components/ip_protection/common/ip_protection_token_fetcher.h"
 #include "components/ip_protection/common/ip_protection_token_manager.h"
 #include "net/base/features.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -47,9 +51,6 @@ constexpr char kGetAuthTokenResultForGeoHistogram[] =
 constexpr base::TimeDelta kTokenLimitExceededDelay = base::Minutes(10);
 constexpr base::TimeDelta kTokenRateMeasurementInterval = base::Minutes(5);
 
-const bool kEnableTokenCacheByGeo = true;
-const bool kDisableTokenCacheByGeo = false;
-
 const GeoHint kMountainViewGeo = {.country_code = "US",
                                   .iso_region = "US-CA",
                                   .city_name = "MOUNTAIN VIEW"};
@@ -68,9 +69,9 @@ struct ExpectedTryGetAuthTokensCall {
   std::optional<base::Time> try_again_after;
 };
 
-class MockIpProtectionConfigGetter : public IpProtectionConfigGetter {
+class MockIpProtectionTokenFetcher : public IpProtectionTokenFetcher {
  public:
-  ~MockIpProtectionConfigGetter() override = default;
+  ~MockIpProtectionTokenFetcher() override = default;
 
   // Register an expectation of a call to `TryGetAuthTokens()` returning the
   // given tokens.
@@ -105,8 +106,6 @@ class MockIpProtectionConfigGetter : public IpProtectionConfigGetter {
   // Reset all test expectations.
   void Reset() { expected_try_get_auth_token_calls_.clear(); }
 
-  bool IsAvailable() override { return true; }
-
   void TryGetAuthTokens(uint32_t batch_size,
                         ProxyLayer proxy_layer,
                         TryGetAuthTokensCallback callback) override {
@@ -116,10 +115,6 @@ class MockIpProtectionConfigGetter : public IpProtectionConfigGetter {
     EXPECT_EQ(batch_size, exp.batch_size);
     std::move(callback).Run(std::move(exp.bsa_tokens), exp.try_again_after);
     expected_try_get_auth_token_calls_.pop_front();
-  }
-
-  void GetProxyConfig(GetProxyConfigCallback callback) override {
-    NOTREACHED();
   }
 
  protected:
@@ -139,15 +134,31 @@ class MockIpProtectionCore : public IpProtectionCore {
   }
   bool IsIpProtectionEnabled() override { return true; }
   bool AreAuthTokensAvailable() override { return false; }
+  bool IsProbabilisticRevealTokenAvailable() override { NOTREACHED(); }
   bool WereTokenCachesEverFilled() override { return false; }
   std::optional<BlindSignedAuthToken> GetAuthToken(
       size_t chain_index) override {
     return std::nullopt;
   }
+  std::optional<std::string> GetProbabilisticRevealToken(
+      const std::string& top_level,
+      const std::string& third_party) override {
+    NOTREACHED();
+  }
   bool IsProxyListAvailable() override { return false; }
   void QuicProxiesFailed() override {}
   std::vector<net::ProxyChain> GetProxyChainList() override { return {}; }
   void RequestRefreshProxyList() override {}
+  bool HasTrackingProtectionException(
+      const GURL& first_party_url) const override {
+    return false;
+  }
+  void SetTrackingProtectionContentSetting(
+      const ContentSettingsForOneType& settings) override {}
+  bool ShouldRequestIncludeProbabilisticRevealToken(
+      const GURL& request_url) override {
+    return false;
+  }
 };
 
 struct HistogramState {
@@ -161,19 +172,13 @@ struct HistogramState {
 
 class IpProtectionTokenManagerImplTest : public testing::Test {
  protected:
-  IpProtectionTokenManagerImplTest()
-      : task_environment_(base::test::TaskEnvironment::TimeSource::MOCK_TIME),
-        mock_() {}
-
-  // In order to test geo caching feature, the initialization of the token cache
-  // manager must be after the feature value is set.
-  void SetUpIpProtectionTokenManager(bool enable_cache_by_geo) {
-    // Set token caching by geo param value.
-    std::map<std::string, std::string> parameters;
-    parameters[net::features::kIpPrivacyCacheTokensByGeo.name] =
-        enable_cache_by_geo ? "true" : "false";
-    scoped_feature_list_.InitAndEnableFeatureWithParameters(
-        net::features::kEnableIpProtectionProxy, std::move(parameters));
+  IpProtectionTokenManagerImplTest() {
+    auto ipp_proxy_a_token_fetcher =
+        std::make_unique<MockIpProtectionTokenFetcher>();
+    ipp_proxy_a_token_fetcher_ = ipp_proxy_a_token_fetcher.get();
+    auto ipp_proxy_b_token_fetcher =
+        std::make_unique<MockIpProtectionTokenFetcher>();
+    ipp_proxy_b_token_fetcher_ = ipp_proxy_b_token_fetcher.get();
 
     // Default behavior for `GeoObserved`. The default is defined here
     // (instead of in the mock) to allow access to the local instances of the
@@ -189,10 +194,10 @@ class IpProtectionTokenManagerImplTest : public testing::Test {
         });
 
     ipp_proxy_a_token_manager_ = std::make_unique<IpProtectionTokenManagerImpl>(
-        &mock_core_, &mock_, ProxyLayer::kProxyA,
+        &mock_core_, std::move(ipp_proxy_a_token_fetcher), ProxyLayer::kProxyA,
         /* disable_cache_management_for_testing=*/true);
     ipp_proxy_b_token_manager_ = std::make_unique<IpProtectionTokenManagerImpl>(
-        &mock_core_, &mock_, ProxyLayer::kProxyB,
+        &mock_core_, std::move(ipp_proxy_b_token_fetcher), ProxyLayer::kProxyB,
         /* disable_cache_management_for_testing=*/true);
 
     // Default to disabling token expiration fuzzing.
@@ -261,39 +266,23 @@ class IpProtectionTokenManagerImplTest : public testing::Test {
   const base::Time kFutureExpiration = base::Time::Now() + base::Hours(1);
   const base::Time kPastExpiration = base::Time::Now() - base::Hours(1);
 
-  MockIpProtectionConfigGetter mock_;
-
   testing::NiceMock<MockIpProtectionCore> mock_core_;
 
   std::unique_ptr<IpProtectionTokenManagerImpl> ipp_proxy_a_token_manager_;
-
   std::unique_ptr<IpProtectionTokenManagerImpl> ipp_proxy_b_token_manager_;
 
-  base::HistogramTester histogram_tester_;
+  raw_ptr<MockIpProtectionTokenFetcher> ipp_proxy_a_token_fetcher_;
+  raw_ptr<MockIpProtectionTokenFetcher> ipp_proxy_b_token_fetcher_;
 
- private:
-  base::test::ScopedFeatureList scoped_feature_list_;
+  base::HistogramTester histogram_tester_;
 };
 
-// `IsAuthTokenAvailable()` returns false on an empty cache. Geo Caching
-// disabled.
+// `IsAuthTokenAvailable()` returns false on an empty cache.
 TEST_F(IpProtectionTokenManagerImplTest, IsAuthTokenAvailableFalseEmpty) {
-  SetUpIpProtectionTokenManager(kDisableTokenCacheByGeo);
-
-  EXPECT_FALSE(ipp_proxy_a_token_manager_->IsAuthTokenAvailable());
-  EXPECT_FALSE(ipp_proxy_a_token_manager_->WasTokenCacheEverFilled());
-}
-
-// `IsAuthTokenAvailable()` returns false on an empty cache. Geo Caching
-// enabled.
-TEST_F(IpProtectionTokenManagerImplTest,
-       IsAuthTokenAvailableFalseEmptyGeoCachingEnabled) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
-
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_, TokenBatch(1, kFutureExpiration, kSunnyvaleGeo));
   CallTryGetAuthTokensAndWait(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   // Looking for geo that is not found in the token. In this case, only
   // sunnyvale tokens are available, thus, a check for Mountain View will be
@@ -308,60 +297,26 @@ TEST_F(IpProtectionTokenManagerImplTest,
 
 // `IsAuthTokenAvailable()` returns true on a cache containing unexpired
 // tokens.
-TEST_F(IpProtectionTokenManagerImplTest, IsAuthTokenAvailableTrue) {
-  SetUpIpProtectionTokenManager(kDisableTokenCacheByGeo);
-
-  mock_.ExpectTryGetAuthTokensCall(expected_batch_size_,
-                                   TokenBatch(1, kFutureExpiration));
-  CallTryGetAuthTokensAndWait(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
-
-  EXPECT_TRUE(ipp_proxy_a_token_manager_->IsAuthTokenAvailable());
-  EXPECT_TRUE(ipp_proxy_a_token_manager_->WasTokenCacheEverFilled());
-}
-
-// `IsAuthTokenAvailable()` returns true on a cache containing unexpired
-// tokens. Geo caching is enabled.
-TEST_F(IpProtectionTokenManagerImplTest,
-       IsAuthTokenAvailableTrueGeoCachingEnabled) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
-
-  mock_.ExpectTryGetAuthTokensCall(
+TEST_F(IpProtectionTokenManagerImplTest, IsAuthTokenAvailable_ReturnsTrue) {
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_, TokenBatch(1, kFutureExpiration, kMountainViewGeo));
   CallTryGetAuthTokensAndWait(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   EXPECT_TRUE(
       ipp_proxy_a_token_manager_->IsAuthTokenAvailable(kMountainViewGeoId));
   EXPECT_TRUE(ipp_proxy_a_token_manager_->WasTokenCacheEverFilled());
 }
 
-// `IsAuthTokenAvailable()` returns false on a cache containing expired
-// tokens.
-TEST_F(IpProtectionTokenManagerImplTest, IsAuthTokenAvailableFalseExpired) {
-  SetUpIpProtectionTokenManager(kDisableTokenCacheByGeo);
-
-  mock_.ExpectTryGetAuthTokensCall(expected_batch_size_,
-                                   TokenBatch(1, kPastExpiration));
-  CallTryGetAuthTokensAndWait(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
-  EXPECT_FALSE(ipp_proxy_a_token_manager_->IsAuthTokenAvailable());
-
-  // The cache has been filled at some point despite the tokens being expired.
-  EXPECT_TRUE(ipp_proxy_a_token_manager_->WasTokenCacheEverFilled());
-}
-
 // `IsAuthTokenAvailable()` returns false on a geo's cache containing expired
 // tokens.
 TEST_F(IpProtectionTokenManagerImplTest,
-       IsAuthTokenAvailableGeoCachingExpiration) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
-
+       IsAuthTokenAvailable_TokensExpired_ReturnsFalse) {
   // Expired tokens added
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_, TokenBatch(1, kPastExpiration, kMountainViewGeo));
   CallTryGetAuthTokensAndWait(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   EXPECT_FALSE(
       ipp_proxy_a_token_manager_->IsAuthTokenAvailable(kMountainViewGeoId));
@@ -370,20 +325,9 @@ TEST_F(IpProtectionTokenManagerImplTest,
   EXPECT_TRUE(ipp_proxy_a_token_manager_->WasTokenCacheEverFilled());
 }
 
-// `GetAuthToken()` returns nullopt on an empty cache.
-TEST_F(IpProtectionTokenManagerImplTest, GetAuthTokenEmpty) {
-  SetUpIpProtectionTokenManager(kDisableTokenCacheByGeo);
-
-  EXPECT_FALSE(ipp_proxy_a_token_manager_->GetAuthToken());
-  ExpectHistogramState(HistogramState{.success = 0, .failure = 1});
-  // No sample taken since geo caching is disabled.
-  histogram_tester_.ExpectTotalCount(kGetAuthTokenResultForGeoHistogram, 0);
-}
-
 // `GetAuthToken()` returns nullopt on an empty cache for specified geo.
-TEST_F(IpProtectionTokenManagerImplTest, GetAuthTokenEmptyForGeo) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
-
+TEST_F(IpProtectionTokenManagerImplTest,
+       GetAuthToken_EmptyCache_ReturnsEmptyOptional) {
   EXPECT_FALSE(ipp_proxy_a_token_manager_->GetAuthToken(kMountainViewGeoId));
   ExpectHistogramState(HistogramState{.success = 0, .failure = 1});
   histogram_tester_.ExpectUniqueSample(
@@ -391,36 +335,14 @@ TEST_F(IpProtectionTokenManagerImplTest, GetAuthTokenEmptyForGeo) {
       AuthTokenResultForGeo::kUnavailableCacheEmpty, 1);
 }
 
-// `GetAuthToken()` returns a token on a cache containing unexpired tokens.
-TEST_F(IpProtectionTokenManagerImplTest, GetAuthTokenSuccessful) {
-  SetUpIpProtectionTokenManager(kDisableTokenCacheByGeo);
-
-  mock_.ExpectTryGetAuthTokensCall(
-      expected_batch_size_, TokenBatch(1, kFutureExpiration, kMountainViewGeo));
-  CallTryGetAuthTokensAndWait(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
-  std::optional<BlindSignedAuthToken> token =
-      ipp_proxy_a_token_manager_->GetAuthToken();
-  ASSERT_TRUE(token);
-  EXPECT_EQ(token->token, "token-0");
-  EXPECT_EQ(token->expiration, kFutureExpiration);
-  EXPECT_EQ(token->geo_hint, kMountainViewGeo);
-  ExpectHistogramState(
-      HistogramState{.success = 1, .failure = 0, .generated = 1});
-  // No sample taken since geo caching is disabled.
-  histogram_tester_.ExpectTotalCount(kGetAuthTokenResultForGeoHistogram, 0);
-}
-
 // `GetAuthToken()` returns a token cached by geo.
-TEST_F(IpProtectionTokenManagerImplTest, GetAuthTokenForGeoSuccessful) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
-
+TEST_F(IpProtectionTokenManagerImplTest, GetAuthToken_ReturnsToken) {
   EXPECT_CALL(mock_core_, GeoObserved(testing::_)).Times(1);
 
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_, TokenBatch(1, kFutureExpiration, kMountainViewGeo));
   CallTryGetAuthTokensAndWait(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   std::optional<BlindSignedAuthToken> token =
       ipp_proxy_a_token_manager_->GetAuthToken(kMountainViewGeoId);
@@ -438,16 +360,15 @@ TEST_F(IpProtectionTokenManagerImplTest, GetAuthTokenForGeoSuccessful) {
 
 // `GetAuthToken()` requested for geo not available while other tokens are
 // available.
-TEST_F(IpProtectionTokenManagerImplTest, GetAuthTokenForUnavailableGeo) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
-
+TEST_F(IpProtectionTokenManagerImplTest,
+       GetAuthToken_TokenForGeoNotAvailable_ReturnsEmptyOptional) {
   EXPECT_CALL(mock_core_, GeoObserved(testing::_)).Times(1);
 
   // Cache contains Mountain view geo tokens.
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_, TokenBatch(1, kFutureExpiration, kMountainViewGeo));
   CallTryGetAuthTokensAndWait(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   // Requesting token from geo that is not Mountain View.
   std::optional<BlindSignedAuthToken> token =
@@ -461,47 +382,24 @@ TEST_F(IpProtectionTokenManagerImplTest, GetAuthTokenForUnavailableGeo) {
       AuthTokenResultForGeo::kUnavailableButCacheContainsTokens, 1);
 }
 
-// `GetAuthToken()` returns nullopt on a cache containing expired tokens.
-TEST_F(IpProtectionTokenManagerImplTest, GetAuthTokenFalseExpired) {
-  SetUpIpProtectionTokenManager(kDisableTokenCacheByGeo);
-
-  mock_.ExpectTryGetAuthTokensCall(expected_batch_size_,
-                                   TokenBatch(1, kPastExpiration));
-  CallTryGetAuthTokensAndWait(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
-  EXPECT_FALSE(ipp_proxy_a_token_manager_->GetAuthToken());
-  ExpectHistogramState(
-      HistogramState{.success = 0, .failure = 1, .generated = 1});
-}
-
 // `GetAuthToken()` returns nullopt for particular geo where tokens are
 // expired.
-TEST_F(IpProtectionTokenManagerImplTest, GetAuthTokenForGeoFalseExpired) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
-
+TEST_F(IpProtectionTokenManagerImplTest,
+       GetAuthToken_TokensExpired_ReturnsEmptyOptional) {
   // Expired tokens added.
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_, TokenBatch(1, kPastExpiration, kMountainViewGeo));
   CallTryGetAuthTokensAndWait(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
   EXPECT_FALSE(ipp_proxy_a_token_manager_->GetAuthToken(kMountainViewGeoId));
   ExpectHistogramState(
       HistogramState{.success = 0, .failure = 1, .generated = 1});
 }
 
-// `CurrentGeo()` returns "EARTH" when token caching by geo is disabled.
-TEST_F(IpProtectionTokenManagerImplTest, CurrentGeoNoGeoCachingReturnsEarth) {
-  SetUpIpProtectionTokenManager(kDisableTokenCacheByGeo);
-
-  EXPECT_FALSE(ipp_proxy_a_token_manager_->GetAuthToken());
-  EXPECT_EQ(ipp_proxy_a_token_manager_->CurrentGeo(), "EARTH");
-}
-
 // `CurrentGeo()` should return empty if no tokens have been requested yet and
 // token caching by geo is enabled.
 TEST_F(IpProtectionTokenManagerImplTest,
-       CurrentGeoTokensNotRequestedGeoCachingEnabledReturnsEmpty) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
+       CurrentGeo_TokensNeverFilled_ReturnsEmpty) {
   // If no tokens have been added, this should not be called.
   EXPECT_CALL(mock_core_, GeoObserved(testing::_)).Times(0);
 
@@ -510,14 +408,11 @@ TEST_F(IpProtectionTokenManagerImplTest,
 
 // `CurrentGeo()` should return the current geo of the most recently returned
 // tokens.
-TEST_F(IpProtectionTokenManagerImplTest,
-       CurrentGeoTokensFilledGeoCachingEnabledReturnsGeo) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
-
-  mock_.ExpectTryGetAuthTokensCall(
+TEST_F(IpProtectionTokenManagerImplTest, CurrentGeo_TokensFilled_ReturnsGeo) {
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_, TokenBatch(1, kFutureExpiration, kMountainViewGeo));
   CallTryGetAuthTokensAndWait(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   EXPECT_EQ(ipp_proxy_a_token_manager_->CurrentGeo(), kMountainViewGeoId);
 }
@@ -525,13 +420,11 @@ TEST_F(IpProtectionTokenManagerImplTest,
 // If `TryGetAuthTokens()` returns a batch smaller than the low-water mark,
 // the cache does not immediately refill.
 TEST_F(IpProtectionTokenManagerImplTest, SmallBatch) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
-
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_,
       TokenBatch(cache_low_water_mark_ - 1, kFutureExpiration));
   CallTryGetAuthTokensAndWait(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   ASSERT_TRUE(
       ipp_proxy_a_token_manager_->IsAuthTokenAvailable(kMountainViewGeoId));
@@ -547,15 +440,13 @@ TEST_F(IpProtectionTokenManagerImplTest, SmallBatch) {
 // If `TryGetAuthTokens()` returns an backoff due to an error, the cache
 // remains empty.
 TEST_F(IpProtectionTokenManagerImplTest, ErrorBatch) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
-
   EXPECT_CALL(mock_core_, GeoObserved(testing::_)).Times(0);
 
   const base::TimeDelta kBackoff = base::Seconds(10);
-  mock_.ExpectTryGetAuthTokensCall(expected_batch_size_,
-                                   base::Time::Now() + kBackoff);
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
+      expected_batch_size_, base::Time::Now() + kBackoff);
   CallTryGetAuthTokensAndWait(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   ASSERT_FALSE(
       ipp_proxy_a_token_manager_->IsAuthTokenAvailable(kMountainViewGeoId));
@@ -571,16 +462,15 @@ TEST_F(IpProtectionTokenManagerImplTest, ErrorBatch) {
 // `GetAuthToken()` skips expired tokens and returns a non-expired token, if
 // one is found in the cache.
 TEST_F(IpProtectionTokenManagerImplTest, SkipExpiredTokens) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
-
   std::vector<BlindSignedAuthToken> tokens =
       TokenBatch(10, kPastExpiration, kMountainViewGeo);
   tokens.emplace_back(BlindSignedAuthToken{.token = "good-token",
                                            .expiration = kFutureExpiration,
                                            .geo_hint = kMountainViewGeo});
-  mock_.ExpectTryGetAuthTokensCall(expected_batch_size_, std::move(tokens));
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(expected_batch_size_,
+                                                         std::move(tokens));
   CallTryGetAuthTokensAndWait(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   auto got_token = ipp_proxy_a_token_manager_->GetAuthToken(kMountainViewGeoId);
   EXPECT_EQ(got_token.value().token, "good-token");
@@ -591,14 +481,14 @@ TEST_F(IpProtectionTokenManagerImplTest, SkipExpiredTokens) {
 }
 
 TEST_F(IpProtectionTokenManagerImplTest, TokenExpirationFuzzed) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
   ipp_proxy_a_token_manager_->EnableTokenExpirationFuzzingForTesting(true);
 
   std::vector<BlindSignedAuthToken> tokens =
       TokenBatch(1, kFutureExpiration, kMountainViewGeo);
-  mock_.ExpectTryGetAuthTokensCall(expected_batch_size_, std::move(tokens));
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(expected_batch_size_,
+                                                         std::move(tokens));
   CallTryGetAuthTokensAndWait(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   auto got_token = ipp_proxy_a_token_manager_->GetAuthToken(kMountainViewGeoId);
   EXPECT_EQ(got_token.value().token, "token-0");
@@ -629,14 +519,13 @@ TEST_F(IpProtectionTokenManagerImplTest, NullGetter) {
 
 // Verify that the token spend rate for ProxyA is measured correctly.
 TEST_F(IpProtectionTokenManagerImplTest, ProxyATokenSpendRate) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
   std::vector<BlindSignedAuthToken> tokens;
 
   // Fill the cache with 5 tokens.
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_, TokenBatch(5, kFutureExpiration, kMountainViewGeo));
   CallTryGetAuthTokensAndWait(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   // Get four tokens from the batch.
   for (int i = 0; i < 4; i++) {
@@ -668,15 +557,14 @@ TEST_F(IpProtectionTokenManagerImplTest, ProxyATokenSpendRate) {
 // Verify that the token expiration rate for ProxyA is measured correctly.
 TEST_F(IpProtectionTokenManagerImplTest, ProxyATokenExpirationRate) {
   std::vector<BlindSignedAuthToken> tokens;
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
 
   // Fill the cache with 1024 expired tokens. An entire batch expiring
   // in one 5-minute interval is a very likely event.
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_,
       TokenBatch(1024, kPastExpiration, kMountainViewGeo));
   CallTryGetAuthTokensAndWait(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   // Try to get a token, which will incidentally record the expired tokens.
   auto got_token = ipp_proxy_a_token_manager_->GetAuthToken(kMountainViewGeoId);
@@ -700,14 +588,13 @@ TEST_F(IpProtectionTokenManagerImplTest, ProxyATokenExpirationRate) {
 
 // Verify that the token spend rate for ProxyB is measured correctly.
 TEST_F(IpProtectionTokenManagerImplTest, ProxyBTokenSpendRate) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
   std::vector<BlindSignedAuthToken> tokens;
 
   // Fill the cache with 5 tokens.
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_b_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_, TokenBatch(5, kFutureExpiration, kMountainViewGeo));
   CallTryGetAuthTokensAndWait(ProxyLayer::kProxyB);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_b_token_fetcher_->GotAllExpectedMockCalls());
 
   // Get four tokens from the batch.
   for (int i = 0; i < 4; i++) {
@@ -738,16 +625,15 @@ TEST_F(IpProtectionTokenManagerImplTest, ProxyBTokenSpendRate) {
 
 // Verify that the token expiration rate for ProxyB is measured correctly.
 TEST_F(IpProtectionTokenManagerImplTest, ProxyBTokenExpirationRate) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
   std::vector<BlindSignedAuthToken> tokens;
 
   // Fill the cache with 1024 expired tokens. An entire batch expiring
   // in one 5-minute interval is a very likely event.
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_b_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_,
       TokenBatch(1024, kPastExpiration, kMountainViewGeo));
   CallTryGetAuthTokensAndWait(ProxyLayer::kProxyB);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_b_token_fetcher_->GotAllExpectedMockCalls());
 
   // Try to get a token, which will incidentally record the expired tokens.
   auto got_token = ipp_proxy_b_token_manager_->GetAuthToken(kMountainViewGeoId);
@@ -771,16 +657,14 @@ TEST_F(IpProtectionTokenManagerImplTest, ProxyBTokenExpirationRate) {
 
 // The cache will pre-fill itself with a batch of tokens after a startup delay
 TEST_F(IpProtectionTokenManagerImplTest, Prefill) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
-
   EXPECT_CALL(mock_core_, GeoObserved(testing::_)).Times(1);
 
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_,
       TokenBatch(expected_batch_size_, kFutureExpiration, kMountainViewGeo));
   ipp_proxy_a_token_manager_->EnableCacheManagementForTesting();
   WaitForTryGetAuthTokensCompletion(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
   EXPECT_TRUE(
       ipp_proxy_a_token_manager_->IsAuthTokenAvailable(kMountainViewGeoId));
 
@@ -790,28 +674,26 @@ TEST_F(IpProtectionTokenManagerImplTest, Prefill) {
 
 // The cache will initiate a refill when it reaches the low-water mark.
 TEST_F(IpProtectionTokenManagerImplTest, RefillLowWaterMark) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
-
   // A refill with tokens from the same geo should not trigger this function a
   // second time.
   EXPECT_CALL(mock_core_, GeoObserved(testing::_)).Times(1);
 
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_,
       TokenBatch(expected_batch_size_, kFutureExpiration, kMountainViewGeo));
   ipp_proxy_a_token_manager_->EnableCacheManagementForTesting();
   WaitForTryGetAuthTokensCompletion(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   // Spend tokens down to (but not below) the low-water mark.
   for (int i = expected_batch_size_ - 1; i > cache_low_water_mark_; i--) {
     ASSERT_TRUE(
         ipp_proxy_a_token_manager_->IsAuthTokenAvailable(kMountainViewGeoId));
     ASSERT_TRUE(ipp_proxy_a_token_manager_->GetAuthToken(kMountainViewGeoId));
-    ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+    ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
   }
 
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_,
       TokenBatch(expected_batch_size_, kFutureExpiration, kMountainViewGeo));
 
@@ -821,28 +703,29 @@ TEST_F(IpProtectionTokenManagerImplTest, RefillLowWaterMark) {
   ASSERT_TRUE(ipp_proxy_a_token_manager_->GetAuthToken(kMountainViewGeoId));
   task_environment_.RunUntilQuit();
 
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 }
 
 // If a fill results in a backoff request, the cache will try again after that
 // time.
 TEST_F(IpProtectionTokenManagerImplTest, RefillAfterBackoff) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
-
   base::Time try_again_at = base::Time::Now() + base::Seconds(20);
-  mock_.ExpectTryGetAuthTokensCall(expected_batch_size_, try_again_at);
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(expected_batch_size_,
+                                                         try_again_at);
   ipp_proxy_a_token_manager_->EnableCacheManagementForTesting();
   WaitForTryGetAuthTokensCompletion(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   base::Time try_again_at_2 = base::Time::Now() + base::Seconds(20);
-  mock_.ExpectTryGetAuthTokensCall(expected_batch_size_, try_again_at_2);
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(expected_batch_size_,
+                                                         try_again_at_2);
   WaitForTryGetAuthTokensCompletion(ProxyLayer::kProxyA);
   EXPECT_EQ(base::Time::Now(), try_again_at);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   base::Time try_again_at_3 = base::Time::Now() + base::Seconds(20);
-  mock_.ExpectTryGetAuthTokensCall(expected_batch_size_, try_again_at_3);
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(expected_batch_size_,
+                                                         try_again_at_3);
   WaitForTryGetAuthTokensCompletion(ProxyLayer::kProxyA);
   EXPECT_EQ(base::Time::Now(), try_again_at_2);
 }
@@ -850,8 +733,6 @@ TEST_F(IpProtectionTokenManagerImplTest, RefillAfterBackoff) {
 // When enough tokens expire to bring the cache size below the low water mark,
 // it will automatically refill.
 TEST_F(IpProtectionTokenManagerImplTest, RefillAfterExpiration) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
-
   // A refill with tokens from the same geo should not trigger this function a
   // second time.
   EXPECT_CALL(mock_core_, GeoObserved(testing::_)).Times(1);
@@ -876,10 +757,11 @@ TEST_F(IpProtectionTokenManagerImplTest, RefillAfterExpiration) {
                                            .expiration = expiration1,
                                            .geo_hint = kMountainViewGeo});
 
-  mock_.ExpectTryGetAuthTokensCall(expected_batch_size_, std::move(tokens));
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(expected_batch_size_,
+                                                         std::move(tokens));
   ipp_proxy_a_token_manager_->EnableCacheManagementForTesting();
   WaitForTryGetAuthTokensCompletion(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   // After the first expiration, tokens should still be available and no
   // refill should have begun (which would have caused an error).
@@ -889,7 +771,7 @@ TEST_F(IpProtectionTokenManagerImplTest, RefillAfterExpiration) {
 
   // After the second expiration, tokens should still be available, and
   // a second batch should have been requested.
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_,
       TokenBatch(expected_batch_size_, kFutureExpiration, kMountainViewGeo));
   task_environment_.FastForwardBy(expiration2 - base::Time::Now());
@@ -908,8 +790,6 @@ TEST_F(IpProtectionTokenManagerImplTest, RefillAfterExpiration) {
 // Once a geo changes, the new geo will have a key in the cache map meaning
 // tokens are now available to be retrieved for new geo.
 TEST_F(IpProtectionTokenManagerImplTest, GeoChangeNewGeoAvailableForGetToken) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
-
   // We have to re-mock this behavior b/c the default behavior mocks both proxy
   // A and B which would lead to incorrect histogram sampling.
   // A geo change means this is called twice: once for prefill and once for
@@ -923,24 +803,24 @@ TEST_F(IpProtectionTokenManagerImplTest, GeoChangeNewGeoAvailableForGetToken) {
       });
 
   // First batch should contain tokens for Mountain View geo.
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_,
       TokenBatch(expected_batch_size_, kFutureExpiration, kMountainViewGeo));
   ipp_proxy_a_token_manager_->EnableCacheManagementForTesting();
   WaitForTryGetAuthTokensCompletion(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   // Spend tokens down to (but not below) the low-water mark.
   for (int i = expected_batch_size_ - 1; i > cache_low_water_mark_; i--) {
     ASSERT_TRUE(
         ipp_proxy_a_token_manager_->IsAuthTokenAvailable(kMountainViewGeoId));
     ASSERT_TRUE(ipp_proxy_a_token_manager_->GetAuthToken(kMountainViewGeoId));
-    ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+    ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
   }
 
   // New Geo (Sunnyvale) that should be retrieved once the next
   // `GetAuthToken`is called.
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_,
       TokenBatch(expected_batch_size_, kFutureExpiration, kSunnyvaleGeo));
 
@@ -949,7 +829,7 @@ TEST_F(IpProtectionTokenManagerImplTest, GeoChangeNewGeoAvailableForGetToken) {
 
   // Tokens should contain the new geo.
   CallTryGetAuthTokensAndWait(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   // New geo should return a valid token.
   ASSERT_TRUE(ipp_proxy_a_token_manager_->GetAuthToken(kSunnyvaleGeoId));
@@ -962,30 +842,28 @@ TEST_F(IpProtectionTokenManagerImplTest, GeoChangeNewGeoAvailableForGetToken) {
 // Once a geo changes, the map will contain multiple geo's. Tokens from a
 // prior geo are still valid to use as long as they are not expired.
 TEST_F(IpProtectionTokenManagerImplTest, GeoChangeOldGeoTokensStillUsable) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
-
   // A geo change means this is called twice: once for prefill and once for
   // second batch.
   EXPECT_CALL(mock_core_, GeoObserved(testing::_)).Times(2);
 
   // First geo will be Mountain View.
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_,
       TokenBatch(expected_batch_size_, kFutureExpiration, kMountainViewGeo));
   ipp_proxy_a_token_manager_->EnableCacheManagementForTesting();
   WaitForTryGetAuthTokensCompletion(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   // Spend tokens down to (but not below) the low-water mark.
   for (int i = expected_batch_size_ - 1; i > cache_low_water_mark_; i--) {
     ASSERT_TRUE(
         ipp_proxy_a_token_manager_->IsAuthTokenAvailable(kMountainViewGeoId));
     ASSERT_TRUE(ipp_proxy_a_token_manager_->GetAuthToken(kMountainViewGeoId));
-    ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+    ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
   }
 
   // New Geo (Sunnyvale).
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_,
       TokenBatch(expected_batch_size_, kFutureExpiration, kSunnyvaleGeo));
 
@@ -994,7 +872,7 @@ TEST_F(IpProtectionTokenManagerImplTest, GeoChangeOldGeoTokensStillUsable) {
 
   // New tokens should contain new geo.
   CallTryGetAuthTokensAndWait(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   // Old Geo can still be used if tokens are available.
   ASSERT_TRUE(ipp_proxy_a_token_manager_->GetAuthToken(kMountainViewGeoId));
@@ -1011,8 +889,6 @@ TEST_F(IpProtectionTokenManagerImplTest, GeoChangeOldGeoTokensStillUsable) {
 // contain tokens from the new geo.
 TEST_F(IpProtectionTokenManagerImplTest,
        SetCurrentGeoDifferentGeoRetrievesNewTokens) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
-
   // We have to re-mock this behavior b/c the default behavior mocks both proxy
   // A and B which would lead to incorrect histogram sampling.
   // The geo change to Sunnyvale occurs through a call to `SetCurrentGeo`
@@ -1027,25 +903,25 @@ TEST_F(IpProtectionTokenManagerImplTest,
       });
 
   // Original geo will be Mountain View.
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_,
       TokenBatch(expected_batch_size_, kFutureExpiration, kMountainViewGeo));
   ipp_proxy_a_token_manager_->EnableCacheManagementForTesting();
   WaitForTryGetAuthTokensCompletion(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   // Contains Valid Tokens.
   ASSERT_TRUE(ipp_proxy_a_token_manager_->GetAuthToken(kMountainViewGeoId));
 
   // New geo introduced by `SetCurrentGeo` (Sunnyvale).
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_,
       TokenBatch(expected_batch_size_, kFutureExpiration, kSunnyvaleGeo));
 
   // Trigger refill.
   ipp_proxy_a_token_manager_->SetCurrentGeo(kSunnyvaleGeoId);
 
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   // New geo should return a valid token.
   ASSERT_TRUE(ipp_proxy_a_token_manager_->GetAuthToken(kSunnyvaleGeoId));
@@ -1059,8 +935,6 @@ TEST_F(IpProtectionTokenManagerImplTest,
 // an extended backoff timer should stop more refills until the system can
 // stabilize.
 TEST_F(IpProtectionTokenManagerImplTest, SetCurrentGeoNewTokensHaveSameGeo) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
-
   // Expected 2 times:
   // 1. Original geo observed when first batch of tokens are filled ("" ->
   //    Mountain View).
@@ -1070,28 +944,28 @@ TEST_F(IpProtectionTokenManagerImplTest, SetCurrentGeoNewTokensHaveSameGeo) {
   EXPECT_CALL(mock_core_, GeoObserved(testing::_)).Times(2);
 
   // Mountain View geo that will be maintained from token refill requests.
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_,
       TokenBatch(expected_batch_size_, kFutureExpiration, kMountainViewGeo));
   ipp_proxy_a_token_manager_->EnableCacheManagementForTesting();
   WaitForTryGetAuthTokensCompletion(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   // Cache should have valid tokens now. New Sunnyvale geo will be set to
   // trigger token refill. Next batch of token will still return the Mountain
   // View geo in this test case.
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_,
       TokenBatch(expected_batch_size_, kFutureExpiration, kMountainViewGeo));
   ipp_proxy_a_token_manager_->SetCurrentGeo(kSunnyvaleGeoId);
 
   // New tokens will still contain the old geo.
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   // Cache should have valid tokens now. New Sunnyvale geo will be set to
   // trigger token refill. Next batch of token will still return the Mountain
   // View geo in this test case.
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_,
       TokenBatch(expected_batch_size_, kFutureExpiration, kMountainViewGeo));
   ipp_proxy_a_token_manager_->SetCurrentGeo(kSunnyvaleGeoId);
@@ -1099,21 +973,11 @@ TEST_F(IpProtectionTokenManagerImplTest, SetCurrentGeoNewTokensHaveSameGeo) {
   // Due to the repeated triggers to refill tokens, the token limit exceeded
   // delay would have prevented an additional call to get more tokens. Thus,
   // this should return false.
-  ASSERT_FALSE(mock_.GotAllExpectedMockCalls());
+  ASSERT_FALSE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
   ASSERT_TRUE(
       ipp_proxy_a_token_manager_->try_get_auth_tokens_after_for_testing() -
           base::Time::Now() ==
       kTokenLimitExceededDelay);
-}
-
-// When the feature for geo caching is disabled, setting the current geo does
-// not change the underlying current geo.
-TEST_F(IpProtectionTokenManagerImplTest,
-       GeoCachingFeatureDisabledSetCurrentGeoShortCircuits) {
-  SetUpIpProtectionTokenManager(kDisableTokenCacheByGeo);
-
-  ipp_proxy_a_token_manager_->SetCurrentGeo(kMountainViewGeoId);
-  ASSERT_NE(ipp_proxy_a_token_manager_->CurrentGeo(), kMountainViewGeoId);
 }
 
 // Testing the existence of tokens in the cache when a new geo matches a
@@ -1121,8 +985,6 @@ TEST_F(IpProtectionTokenManagerImplTest,
 // a token refill from within the class.
 TEST_F(IpProtectionTokenManagerImplTest,
        GeoChangeFromWithinTokenManagerNewGeoAlreadyHasTokensPresent) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
-
   // We have to re-mock this behavior b/c the default behavior mocks both proxy
   // A and B which would lead to incorrect histogram sampling.
   // A geo change means this is called three times: once for prefill and twice
@@ -1136,46 +998,46 @@ TEST_F(IpProtectionTokenManagerImplTest,
       });
 
   // First batch should contain tokens for Mountain View geo.
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_,
       TokenBatch(expected_batch_size_, kFutureExpiration, kMountainViewGeo));
   ipp_proxy_a_token_manager_->EnableCacheManagementForTesting();
   WaitForTryGetAuthTokensCompletion(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   // Spend tokens down to (but not below) the low-water mark.
   for (int i = expected_batch_size_ - 1; i > cache_low_water_mark_; i--) {
     ASSERT_TRUE(ipp_proxy_a_token_manager_->GetAuthToken(kMountainViewGeoId));
-    ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+    ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
   }
 
   // New Geo (Sunnyvale) that should be retrieved once the next
   // `GetAuthToken`is called.
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_,
       TokenBatch(expected_batch_size_, kFutureExpiration, kSunnyvaleGeo));
   // Triggers new token retrieval.
   ASSERT_TRUE(ipp_proxy_a_token_manager_->GetAuthToken(kMountainViewGeoId));
   // Tokens should contain the new geo.
   CallTryGetAuthTokensAndWait(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   // Spend tokens down to (but not below) the low-water mark.
   for (int i = expected_batch_size_ - 1; i > cache_low_water_mark_; i--) {
     ASSERT_TRUE(ipp_proxy_a_token_manager_->GetAuthToken(kSunnyvaleGeoId));
-    ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+    ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
   }
 
   // New Geo (Mountain View) that should be retrieved once the next
   // `GetAuthToken`is called.
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_,
       TokenBatch(expected_batch_size_, kFutureExpiration, kMountainViewGeo));
   // Triggers new token retrieval.
   ASSERT_TRUE(ipp_proxy_a_token_manager_->GetAuthToken(kSunnyvaleGeoId));
   // Tokens should contain the new geo.
   CallTryGetAuthTokensAndWait(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   // There was a two geo changes not counting the prefill: Mountain View ->
   // Sunnyvale and Sunnyvale -> Mountain View. When the geo changed to Sunnyvale
@@ -1190,8 +1052,6 @@ TEST_F(IpProtectionTokenManagerImplTest,
 // outside of this class.
 TEST_F(IpProtectionTokenManagerImplTest,
        GeoChangeFromOutsideTokenManagerNewGeoAlreadyHasTokensPresent) {
-  SetUpIpProtectionTokenManager(kEnableTokenCacheByGeo);
-
   // We have to re-mock this behavior b/c the default behavior mocks both proxy
   // A and B which would lead to incorrect histogram sampling.
   // The geo change to Sunnyvale and Mountain View (second time) occurs through
@@ -1206,32 +1066,32 @@ TEST_F(IpProtectionTokenManagerImplTest,
       });
 
   // Original geo will be Mountain View.
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_,
       TokenBatch(expected_batch_size_, kFutureExpiration, kMountainViewGeo));
   ipp_proxy_a_token_manager_->EnableCacheManagementForTesting();
   WaitForTryGetAuthTokensCompletion(ProxyLayer::kProxyA);
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   // Contains Valid Tokens.
   ASSERT_TRUE(ipp_proxy_a_token_manager_->GetAuthToken(kMountainViewGeoId));
 
   // New geo introduced by `SetCurrentGeo` (Sunnyvale).
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_,
       TokenBatch(expected_batch_size_, kFutureExpiration, kSunnyvaleGeo));
 
   // Trigger refill.
   ipp_proxy_a_token_manager_->SetCurrentGeo(kSunnyvaleGeoId);
 
-  ASSERT_TRUE(mock_.GotAllExpectedMockCalls());
+  ASSERT_TRUE(ipp_proxy_a_token_fetcher_->GotAllExpectedMockCalls());
 
   // New geo should return a valid token.
   ASSERT_TRUE(ipp_proxy_a_token_manager_->GetAuthToken(kSunnyvaleGeoId));
 
   // Another new geo introduced by `SetCurrentGeo` but this time, the geo was
   // previously stored in our cache (Mountain View).
-  mock_.ExpectTryGetAuthTokensCall(
+  ipp_proxy_a_token_fetcher_->ExpectTryGetAuthTokensCall(
       expected_batch_size_,
       TokenBatch(expected_batch_size_, kFutureExpiration, kMountainViewGeo));
 

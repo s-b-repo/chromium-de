@@ -5,13 +5,16 @@
 package org.chromium.chrome.browser.autofill.settings;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
 
 import android.content.Context;
 import android.content.DialogInterface;
+import android.os.Build;
 import android.view.KeyEvent;
 import android.view.View;
 import android.widget.EditText;
@@ -34,14 +37,17 @@ import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
 
 import org.chromium.base.ThreadUtils;
+import org.chromium.base.test.util.Batch;
+import org.chromium.base.test.util.CommandLineFlags;
 import org.chromium.base.test.util.Criteria;
 import org.chromium.base.test.util.CriteriaHelper;
+import org.chromium.base.test.util.DisableIf;
 import org.chromium.base.test.util.Feature;
-import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.chrome.browser.autofill.AutofillTestHelper;
 import org.chromium.chrome.browser.autofill.editors.EditorDialogView;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
+import org.chromium.chrome.browser.flags.ChromeSwitches;
 import org.chromium.chrome.browser.settings.SettingsActivity;
 import org.chromium.chrome.browser.settings.SettingsActivityTestRule;
 import org.chromium.chrome.browser.signin.services.IdentityServicesProvider;
@@ -49,6 +55,7 @@ import org.chromium.chrome.browser.sync.SyncServiceFactory;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
 import org.chromium.chrome.test.R;
 import org.chromium.components.autofill.AutofillProfile;
+import org.chromium.components.autofill.FieldType;
 import org.chromium.components.autofill.RecordType;
 import org.chromium.components.signin.base.CoreAccountInfo;
 import org.chromium.components.signin.identitymanager.ConsentLevel;
@@ -65,14 +72,13 @@ import java.util.concurrent.TimeoutException;
 
 /** Unit test suite for AutofillProfilesFragment. */
 @RunWith(ChromeJUnit4ClassRunner.class)
-@EnableFeatures({
-    ChromeFeatureList.SYNC_ENABLE_CONTACT_INFO_DATA_TYPE_IN_TRANSPORT_MODE,
-    ChromeFeatureList.PLUS_ADDRESSES_ENABLED
-})
-// TODO(crbug.com/344657376): Failing when batched, batch this again.
+@EnableFeatures({ChromeFeatureList.PLUS_ADDRESSES_ENABLED})
+@Batch(Batch.PER_CLASS)
+@CommandLineFlags.Add({ChromeSwitches.DISABLE_FIRST_RUN_EXPERIENCE})
 public class AutofillProfilesFragmentTest {
     private static final AutofillProfile sLocalOrSyncProfile =
             AutofillProfile.builder()
+                    .setRecordType(RecordType.LOCAL_OR_SYNCABLE)
                     .setFullName("Seb Doe")
                     .setCompanyName("Google")
                     .setStreetAddress("111 First St")
@@ -124,6 +130,7 @@ public class AutofillProfilesFragmentTest {
         mHelper.setProfile(sLocalOrSyncProfile);
         mHelper.setProfile(
                 AutofillProfile.builder()
+                        .setRecordType(RecordType.ACCOUNT_HOME)
                         .setFullName("John Doe")
                         .setCompanyName("Google")
                         .setStreetAddress("111 Second St")
@@ -182,6 +189,7 @@ public class AutofillProfilesFragmentTest {
         AutofillProfileEditorPreference addProfile =
                 autofillProfileFragment.findPreference(AutofillProfilesFragment.PREF_NEW_PROFILE);
         assertNotNull(addProfile);
+        assertFalse(addProfile.getRecordType().isPresent());
 
         // Add a profile.
         updatePreferencesAndWait(
@@ -247,6 +255,7 @@ public class AutofillProfilesFragmentTest {
         AutofillProfileEditorPreference addProfile =
                 findPreference(AutofillProfilesFragment.PREF_NEW_PROFILE);
         assertNotNull(addProfile);
+        assertFalse(addProfile.getRecordType().isPresent());
 
         // Add an incomplete profile.
         updatePreferencesAndWait(
@@ -274,6 +283,7 @@ public class AutofillProfilesFragmentTest {
         AutofillProfileEditorPreference addProfile =
                 autofillProfileFragment.findPreference(AutofillProfilesFragment.PREF_NEW_PROFILE);
         assertNotNull(addProfile);
+        assertFalse(addProfile.getRecordType().isPresent());
 
         // Try to add a profile with invalid phone.
         updatePreferencesAndWait(
@@ -395,6 +405,7 @@ public class AutofillProfilesFragmentTest {
 
     @Test
     @MediumTest
+    @EnableFeatures(ChromeFeatureList.AUTOFILL_ENABLE_SUPPORT_FOR_HOME_AND_WORK)
     @Feature({"Preferences"})
     public void testEditProfile() throws Exception {
         AutofillProfilesFragment autofillProfileFragment = sSettingsActivityTestRule.getFragment();
@@ -406,6 +417,14 @@ public class AutofillProfilesFragmentTest {
                 autofillProfileFragment.findPreference("John Doe");
         assertNotNull(johnProfile);
         assertEquals("John Doe", johnProfile.getTitle());
+        assertTrue(johnProfile.getIcon().isVisible());
+        assertEquals(RecordType.ACCOUNT_HOME, johnProfile.getRecordType().getAsInt());
+
+        // Make sure that the icon is visible for non-HW profiles too.
+        AutofillProfileEditorPreference billProfile =
+                autofillProfileFragment.findPreference("Bill Doe");
+        assertNotNull(billProfile);
+        assertTrue(billProfile.getIcon().isVisible());
 
         // Edit a profile.
         ThreadUtils.runOnUiThreadBlocking(johnProfile::performClick);
@@ -618,11 +637,15 @@ public class AutofillProfilesFragmentTest {
     @Test
     @MediumTest
     @Feature({"Preferences"})
+    @DisableIf.Build(
+            sdk_is_less_than = Build.VERSION_CODES.TIRAMISU,
+            message = "https://crbug.com/381982174")
     public void testKeyboardShownOnDpadCenter() throws TimeoutException {
         AutofillProfilesFragment fragment = sSettingsActivityTestRule.getFragment();
         AutofillProfileEditorPreference addProfile =
                 fragment.findPreference(AutofillProfilesFragment.PREF_NEW_PROFILE);
         assertNotNull(addProfile);
+        assertFalse(addProfile.getRecordType().isPresent());
 
         // Open AutofillProfileEditorPreference.
         ThreadUtils.runOnUiThreadBlocking(addProfile::performClick);
@@ -671,25 +694,19 @@ public class AutofillProfilesFragmentTest {
 
         // Trigger address profile list rebuild.
         mHelper.setProfile(sAccountProfile);
-        assertEquals(0, findPreference(sAccountProfile.getFullName()).getWidgetLayoutResource());
-        assertEquals(
-                0, findPreference(sLocalOrSyncProfile.getFullName()).getWidgetLayoutResource());
-    }
+        AutofillProfileEditorPreference accountProfilePreference =
+                findPreference(sAccountProfile.getInfo(FieldType.NAME_FULL));
+        assertFalse(accountProfilePreference.shouldShowLocalProfileIcon());
+        assertTrue(accountProfilePreference.getRecordType().isPresent());
+        assertEquals(RecordType.ACCOUNT, accountProfilePreference.getRecordType().getAsInt());
 
-    /** Cloud off icons are shown conditionally depending on the 2 feature flags being turned on. */
-    @Test
-    @MediumTest
-    @Feature({"Preferences"})
-    @DisableFeatures({ChromeFeatureList.SYNC_ENABLE_CONTACT_INFO_DATA_TYPE_IN_TRANSPORT_MODE})
-    public void testLocalProfiles_NoRequiredFeatureFlags() throws Exception {
-        setUpMockPrimaryAccount("test@account.com");
-        setUpMockSyncService(false, new HashSet());
-
-        // Trigger address profile list rebuild.
-        mHelper.setProfile(sAccountProfile);
-        assertEquals(0, findPreference(sAccountProfile.getFullName()).getWidgetLayoutResource());
+        AutofillProfileEditorPreference localOrSyncProfilePreference =
+                findPreference(sLocalOrSyncProfile.getInfo(FieldType.NAME_FULL));
+        assertFalse(localOrSyncProfilePreference.shouldShowLocalProfileIcon());
+        assertTrue(localOrSyncProfilePreference.getRecordType().isPresent());
         assertEquals(
-                0, findPreference(sLocalOrSyncProfile.getFullName()).getWidgetLayoutResource());
+                RecordType.LOCAL_OR_SYNCABLE,
+                localOrSyncProfilePreference.getRecordType().getAsInt());
     }
 
     @Test
@@ -701,10 +718,19 @@ public class AutofillProfilesFragmentTest {
 
         // Trigger address profile list rebuild.
         mHelper.setProfile(sAccountProfile);
-        assertEquals(0, findPreference(sAccountProfile.getFullName()).getWidgetLayoutResource());
+        AutofillProfileEditorPreference accountProfilePreference =
+                findPreference(sAccountProfile.getInfo(FieldType.NAME_FULL));
+        assertFalse(accountProfilePreference.shouldShowLocalProfileIcon());
+        assertTrue(accountProfilePreference.getRecordType().isPresent());
+        assertEquals(RecordType.ACCOUNT, accountProfilePreference.getRecordType().getAsInt());
+
+        AutofillProfileEditorPreference localOrSyncProfilePreference =
+                findPreference(sLocalOrSyncProfile.getInfo(FieldType.NAME_FULL));
+        assertTrue(localOrSyncProfilePreference.shouldShowLocalProfileIcon());
+        assertTrue(localOrSyncProfilePreference.getRecordType().isPresent());
         assertEquals(
-                R.layout.autofill_local_profile_icon,
-                findPreference(sLocalOrSyncProfile.getFullName()).getWidgetLayoutResource());
+                RecordType.LOCAL_OR_SYNCABLE,
+                localOrSyncProfilePreference.getRecordType().getAsInt());
     }
 
     @Test
@@ -716,10 +742,19 @@ public class AutofillProfilesFragmentTest {
 
         // Trigger address profile list rebuild.
         mHelper.setProfile(sAccountProfile);
-        assertEquals(0, findPreference(sAccountProfile.getFullName()).getWidgetLayoutResource());
+        AutofillProfileEditorPreference accountProfilePreference =
+                findPreference(sAccountProfile.getInfo(FieldType.NAME_FULL));
+        assertFalse(accountProfilePreference.shouldShowLocalProfileIcon());
+        assertTrue(accountProfilePreference.getRecordType().isPresent());
+        assertEquals(RecordType.ACCOUNT, accountProfilePreference.getRecordType().getAsInt());
+
+        AutofillProfileEditorPreference localOrSyncProfilePreference =
+                findPreference(sLocalOrSyncProfile.getInfo(FieldType.NAME_FULL));
+        assertTrue(localOrSyncProfilePreference.shouldShowLocalProfileIcon());
+        assertTrue(localOrSyncProfilePreference.getRecordType().isPresent());
         assertEquals(
-                R.layout.autofill_local_profile_icon,
-                findPreference(sLocalOrSyncProfile.getFullName()).getWidgetLayoutResource());
+                RecordType.LOCAL_OR_SYNCABLE,
+                localOrSyncProfilePreference.getRecordType().getAsInt());
     }
 
     @Test
@@ -731,9 +766,19 @@ public class AutofillProfilesFragmentTest {
 
         // Trigger address profile list rebuild.
         mHelper.setProfile(sAccountProfile);
-        assertEquals(0, findPreference(sAccountProfile.getFullName()).getWidgetLayoutResource());
+        AutofillProfileEditorPreference accountProfilePreference =
+                findPreference(sAccountProfile.getInfo(FieldType.NAME_FULL));
+        assertFalse(accountProfilePreference.shouldShowLocalProfileIcon());
+        assertTrue(accountProfilePreference.getRecordType().isPresent());
+        assertEquals(RecordType.ACCOUNT, accountProfilePreference.getRecordType().getAsInt());
+
+        AutofillProfileEditorPreference localOrSyncProfilePreference =
+                findPreference(sLocalOrSyncProfile.getInfo(FieldType.NAME_FULL));
+        assertFalse(localOrSyncProfilePreference.shouldShowLocalProfileIcon());
+        assertTrue(localOrSyncProfilePreference.getRecordType().isPresent());
         assertEquals(
-                0, findPreference(sLocalOrSyncProfile.getFullName()).getWidgetLayoutResource());
+                RecordType.LOCAL_OR_SYNCABLE,
+                localOrSyncProfilePreference.getRecordType().getAsInt());
     }
 
     private void checkPreferenceCount(int expectedPreferenceCount) {

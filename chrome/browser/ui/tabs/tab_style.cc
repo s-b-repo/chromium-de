@@ -2,12 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-// TODO(crbug.com/40285824): Remove this and convert code to safer constructs.
-#pragma allow_unsafe_buffers
-#endif
-
 #include "chrome/browser/ui/tabs/tab_style.h"
+
+#include <array>
 
 #include "chrome/browser/ui/layout_constants.h"
 #include "chrome/browser/ui/tabs/features.h"
@@ -30,10 +27,14 @@ constexpr int kChromeRefreshSeparatorHeight = 16;
 constexpr int kChromeRefreshTabVerticalPadding = 6;
 constexpr int kChromeRefreshTabHorizontalPadding = 8;
 
+// The standard tab width is 232 DIP, excluding separators and overlap.
+constexpr int kTabWidth = 232;
+
 class ChromeRefresh2023TabStyle : public TabStyle {
  public:
   ~ChromeRefresh2023TabStyle() override = default;
   int GetStandardWidth() const override;
+  int GetStandardSplitWidth() const override;
   int GetPinnedWidth() const override;
   int GetMinimumActiveWidth() const override;
   int GetMinimumInactiveWidth() const override;
@@ -59,10 +60,14 @@ class ChromeRefresh2023TabStyle : public TabStyle {
 TabStyle::~TabStyle() = default;
 
 int ChromeRefresh2023TabStyle::GetStandardWidth() const {
-  // The standard tab width is 240 DIP including both separators.
-  constexpr int kTabWidth = 240;
-  // The overlap includes one separator, so subtract it here.
-  return kTabWidth + GetTabOverlap() - GetSeparatorSize().width();
+  // The full width includes two extensions with the bottom corner radius.
+  return kTabWidth + 2 * GetBottomCornerRadius();
+}
+
+int ChromeRefresh2023TabStyle::GetStandardSplitWidth() const {
+  // Split tabs appear as half width with one bottom extension. They also must
+  // include half the tab overlap as the tabs fill the space between them.
+  return kTabWidth / 2 + GetBottomCornerRadius() + GetTabOverlap() / 2;
 }
 
 int ChromeRefresh2023TabStyle::GetPinnedWidth() const {
@@ -155,25 +160,25 @@ SkColor ChromeRefresh2023TabStyle::GetTabBackgroundColor(
     const ui::ColorProvider& color_provider) const {
   switch (state) {
     case TabStyle::TabSelectionState::kActive: {
-      constexpr ui::ColorId kActiveColorIds[2] = {
+      constexpr std::array<ui::ColorId, 2> kActiveColorIds = {
           kColorTabBackgroundActiveFrameInactive,
           kColorTabBackgroundActiveFrameActive};
       return color_provider.GetColor(kActiveColorIds[frame_active]);
     }
     case TabStyle::TabSelectionState::kSelected: {
-      constexpr ui::ColorId kSelectedColorIds[2][2] = {
-          {kColorTabBackgroundSelectedFrameInactive,
-           kColorTabBackgroundSelectedFrameActive},
-          {kColorTabBackgroundSelectedHoverFrameInactive,
-           kColorTabBackgroundSelectedHoverFrameActive}};
+      constexpr std::array<std::array<ui::ColorId, 2>, 2> kSelectedColorIds = {
+          {{kColorTabBackgroundSelectedFrameInactive,
+            kColorTabBackgroundSelectedFrameActive},
+           {kColorTabBackgroundSelectedHoverFrameInactive,
+            kColorTabBackgroundSelectedHoverFrameActive}}};
       return color_provider.GetColor(kSelectedColorIds[hovered][frame_active]);
     }
     case TabStyle::TabSelectionState::kInactive: {
-      constexpr ui::ColorId kInactiveColorIds[2][2] = {
-          {kColorTabBackgroundInactiveFrameInactive,
-           kColorTabBackgroundInactiveFrameActive},
-          {kColorTabBackgroundInactiveHoverFrameInactive,
-           kColorTabBackgroundInactiveHoverFrameActive}};
+      constexpr std::array<std::array<ui::ColorId, 2>, 2> kInactiveColorIds = {
+          {{kColorTabBackgroundInactiveFrameInactive,
+            kColorTabBackgroundInactiveFrameActive},
+           {kColorTabBackgroundInactiveHoverFrameInactive,
+            kColorTabBackgroundInactiveHoverFrameActive}}};
       return color_provider.GetColor(kInactiveColorIds[hovered][frame_active]);
     }
     default:

@@ -230,6 +230,12 @@ bool ContentRendererClient::IsDecoderSupportedVideoType(
   return ::media::IsDefaultDecoderSupportedVideoType(type);
 }
 
+bool ContentRendererClient::IsEncoderSupportedVideoType(
+    const media::VideoType& type) {
+  // Defer to media's default support.
+  return ::media::IsDefaultEncoderSupportedVideoType(type);
+}
+
 media::ExternalMemoryAllocator* ContentRendererClient::GetMediaAllocator() {
   return nullptr;
 }
@@ -320,7 +326,7 @@ ContentRendererClient::GetAudioRendererAlgorithmParameters(
 
 void ContentRendererClient::AppendContentSecurityPolicy(
     const blink::WebURL& url,
-    blink::WebVector<blink::WebContentSecurityPolicyHeader>* csp) {}
+    std::vector<blink::WebContentSecurityPolicyHeader>* csp) {}
 
 std::unique_ptr<media::RendererFactory>
 ContentRendererClient::GetBaseRendererFactory(

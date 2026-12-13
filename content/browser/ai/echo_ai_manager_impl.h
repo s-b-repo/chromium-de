@@ -13,8 +13,8 @@
 #include "mojo/public/cpp/bindings/pending_receiver.h"
 #include "mojo/public/cpp/bindings/receiver_set.h"
 #include "mojo/public/cpp/bindings/remote_set.h"
-#include "third_party/blink/public/mojom/ai/ai_assistant.mojom-forward.h"
-#include "third_party/blink/public/mojom/ai/ai_assistant.mojom.h"
+#include "third_party/blink/public/mojom/ai/ai_language_model.mojom-forward.h"
+#include "third_party/blink/public/mojom/ai/ai_language_model.mojom.h"
 #include "third_party/blink/public/mojom/ai/ai_manager.mojom.h"
 #include "third_party/blink/public/mojom/ai/model_download_progress_observer.mojom.h"
 
@@ -25,16 +25,16 @@ namespace content {
 // will be set using the default value.
 class EchoAIManagerImpl : public blink::mojom::AIManager {
  public:
-  using ReceiverContext =
-      std::variant<RenderFrameHost*, base::SupportsUserData*>;
+  // The context size for EchoAIManagerImpl is intentionally set to a small
+  // value so we can easily simulate the context overflow scenario.
+  static constexpr int kMaxContextSizeInTokens = 1000;
 
   EchoAIManagerImpl(const EchoAIManagerImpl&) = delete;
   EchoAIManagerImpl& operator=(const EchoAIManagerImpl&) = delete;
 
   ~EchoAIManagerImpl() override;
 
-  static void Create(ReceiverContext context,
-                     mojo::PendingReceiver<blink::mojom::AIManager> receiver);
+  static void Create(mojo::PendingReceiver<blink::mojom::AIManager> receiver);
 
  private:
   friend base::NoDestructor<EchoAIManagerImpl>;
@@ -42,22 +42,26 @@ class EchoAIManagerImpl : public blink::mojom::AIManager {
   EchoAIManagerImpl();
 
   // `blink::mojom::AIManager` implementation.
-  void CanCreateAssistant(CanCreateAssistantCallback callback) override;
-
-  void CreateAssistant(
-      mojo::PendingRemote<blink::mojom::AIManagerCreateAssistantClient> client,
-      blink::mojom::AIAssistantCreateOptionsPtr options) override;
-
-  void CanCreateSummarizer(CanCreateSummarizerCallback callback) override;
-
+  void CanCreateLanguageModel(
+      blink::mojom::AILanguageModelCreateOptionsPtr options,
+      CanCreateLanguageModelCallback callback) override;
+  void CreateLanguageModel(
+      mojo::PendingRemote<blink::mojom::AIManagerCreateLanguageModelClient>
+          client,
+      blink::mojom::AILanguageModelCreateOptionsPtr options) override;
+  void CanCreateSummarizer(blink::mojom::AISummarizerCreateOptionsPtr options,
+                           CanCreateSummarizerCallback callback) override;
   void CreateSummarizer(
       mojo::PendingRemote<blink::mojom::AIManagerCreateSummarizerClient> client,
       blink::mojom::AISummarizerCreateOptionsPtr options) override;
-
-  void GetModelInfo(GetModelInfoCallback callback) override;
+  void GetLanguageModelParams(GetLanguageModelParamsCallback callback) override;
+  void CanCreateWriter(blink::mojom::AIWriterCreateOptionsPtr options,
+                       CanCreateWriterCallback callback) override;
   void CreateWriter(
       mojo::PendingRemote<blink::mojom::AIManagerCreateWriterClient> client,
       blink::mojom::AIWriterCreateOptionsPtr options) override;
+  void CanCreateRewriter(blink::mojom::AIRewriterCreateOptionsPtr options,
+                         CanCreateRewriterCallback callback) override;
   void CreateRewriter(
       mojo::PendingRemote<blink::mojom::AIManagerCreateRewriterClient> client,
       blink::mojom::AIRewriterCreateOptionsPtr options) override;
@@ -65,15 +69,25 @@ class EchoAIManagerImpl : public blink::mojom::AIManager {
       mojo::PendingRemote<blink::mojom::ModelDownloadProgressObserver>
           observer_remote) override;
 
-  void ReturnAIAssistantCreationResult(
-      mojo::Remote<blink::mojom::AIManagerCreateAssistantClient> client_remote);
-  void DoMockDownloadingAndReturn(
-      mojo::Remote<blink::mojom::AIManagerCreateAssistantClient> client_remote);
+  void ReturnAILanguageModelCreationResult(
+      mojo::Remote<blink::mojom::AIManagerCreateLanguageModelClient>
+          client_remote,
+      blink::mojom::AILanguageModelSamplingParamsPtr sampling_params,
+      base::flat_set<blink::mojom::AILanguageModelPromptType>
+          enabled_input_types);
+  void ReturnAISummarizerCreationResult(
+      mojo::Remote<blink::mojom::AIManagerCreateSummarizerClient>
+          client_remote);
+
+  void DoMockDownloadingAndReturn(base::OnceClosure callback);
+
+  // The mocked download status of an imagined foundational model.
+  bool model_downloaded_ = false;
 
   mojo::RemoteSet<blink::mojom::ModelDownloadProgressObserver>
       download_progress_observers_;
 
-  mojo::ReceiverSet<blink::mojom::AIManager, ReceiverContext> receivers_;
+  mojo::ReceiverSet<blink::mojom::AIManager> receivers_;
 
   base::WeakPtrFactory<EchoAIManagerImpl> weak_ptr_factory_{this};
 };
